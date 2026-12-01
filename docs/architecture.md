@@ -1,0 +1,52 @@
+# AURA AI — Architecture Decisions (Initial Baseline)
+
+## Product objective
+
+AURA is a Windows 11 personal AI desktop assistant. It will understand user requests, plan work, and perform only operations exposed through tested, permission-controlled interfaces.
+
+## Initial architecture
+
+```text
+PySide6 Desktop UI (planned)
+        |
+Application Core
+        |
+Conversation / Agent Orchestration (planned)
+        |
+Policy and Approval Engine  <---- deterministic; outside the LLM
+        |
+Registered Tool Interfaces
+        |
+Execution, Verification, and Audit
+
+Supporting services:
+- Provider adapters: local Ollama and optional cloud providers
+- Configuration and logging
+- SQLite persistence, introduced with the database milestone
+- Knowledge, memory, voice, scheduling, and integrations in later phases
+```
+
+## Decisions
+
+1. **Runtime:** official, Authenticode-signed CPython 3.14.10 on this Windows machine. The unsigned uv-managed interpreter was blocked by Windows Application Control, so it is not the project runtime.
+2. **Dependency management:** uv with a committed `uv.lock`; project dependencies are declared in `pyproject.toml`.
+3. **Layout:** `src/aura` package layout, with tests outside the application package.
+4. **Configuration:** Pydantic Settings with the `AURA_` environment-variable prefix. `.env` is optional, ignored by Git, and must not contain secrets.
+5. **Persistent data:** `%LOCALAPPDATA%\AURA AI`, outside the repository. Logs are stored under `logs` and are rotated.
+6. **AI providers:** provider-independent adapters. Ollama is optional; cloud providers are optional. No model is loaded automatically at startup.
+7. **Trust boundary:** model output is untrusted. It cannot grant permissions, approve its own plan, or bypass deterministic policy checks.
+8. **Computer operations:** only registered tools with validated schemas and explicit policy checks may perform actions. No unrestricted shell tool and no arbitrary generated-code execution.
+9. **High-impact operations:** preview and explicit user approval are required before irreversible or sensitive actions.
+10. **Incremental dependencies:** install a library when its phase uses it. PySide6, SQLAlchemy/Alembic, HTTPX/provider SDKs, voice packages, and PyInstaller were compatibility-smoke-tested in a temporary environment but are not all included in the initial project environment.
+
+## Hardware constraints
+
+Development machine: Intel Core i5-13420H, 16 GB RAM, Intel UHD integrated graphics. A Qwen 2.5 3B Q4_K_M benchmark ran on CPU at approximately 9.34–11.67 generated tokens/second in two short tests. The tests reduced available memory by roughly 1.9 GB. Local inference must therefore be opt-in, resource-aware, and unloadable; GPU acceleration must not be assumed.
+
+## Deferred decisions
+
+- Exact desktop UI structure and Qt threading model: before the UI milestone.
+- Database schema and SQLite concurrency strategy: before persistence implementation.
+- Provider/model routing policy: before AI provider implementation.
+- Voice model selection: after separate compatibility and resource testing.
+- Installer and signing strategy: before packaging and deployment.
