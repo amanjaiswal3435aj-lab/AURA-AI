@@ -68,3 +68,65 @@ class LifecycleShutdownError(LifecycleError):
         details = "; ".join(f"{name}: {error}" for name, error in cleanup_errors)
 
         super().__init__(f"Shutdown failed for {len(cleanup_errors)} component(s): {details}")
+
+
+class ServiceRegistryError(AuraError):
+    """Base exception for service registry failures."""
+
+
+class DuplicateServiceRegistrationError(ServiceRegistryError):
+    """Raised when a service key is registered more than once."""
+
+
+class ServiceNotRegisteredError(ServiceRegistryError):
+    """Raised when a requested service has not been registered."""
+
+    def __init__(self, service_key: type[object]) -> None:
+        self.service_key = service_key
+
+        super().__init__(f"Service '{service_key.__qualname__}' is not registered.")
+
+
+class MissingServiceDependencyError(ServiceRegistryError):
+    """Raised when a registered service depends on an unknown service."""
+
+    def __init__(
+        self,
+        service_key: type[object],
+        dependency_key: type[object],
+    ) -> None:
+        self.service_key = service_key
+        self.dependency_key = dependency_key
+
+        super().__init__(
+            f"Service '{service_key.__qualname__}' requires "
+            f"unregistered dependency '{dependency_key.__qualname__}'."
+        )
+
+
+class CircularServiceDependencyError(ServiceRegistryError):
+    """Raised when service dependencies contain a cycle."""
+
+    def __init__(
+        self,
+        dependency_path: tuple[type[object], ...],
+    ) -> None:
+        self.dependency_path = dependency_path
+
+        path = " -> ".join(service.__qualname__ for service in dependency_path)
+
+        super().__init__(f"Circular service dependency detected: {path}.")
+
+
+class ServiceInitializationError(ServiceRegistryError):
+    """Raised when a service factory fails during construction."""
+
+    def __init__(
+        self,
+        service_key: type[object],
+        cause: Exception,
+    ) -> None:
+        self.service_key = service_key
+        self.cause = cause
+
+        super().__init__(f"Failed to initialize service '{service_key.__qualname__}': {cause}")

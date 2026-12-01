@@ -4,6 +4,8 @@ import asyncio
 import logging
 import sys
 import traceback
+from collections.abc import Callable
+from typing import TypeVar
 
 from aura.core.config import Settings, get_settings
 from aura.core.lifecycle import (
@@ -12,6 +14,9 @@ from aura.core.lifecycle import (
     LifecycleState,
 )
 from aura.core.logging import configure_logging
+from aura.core.service_registry import ServiceRegistry
+
+T = TypeVar("T")
 
 
 def _report_failure(
@@ -38,7 +43,7 @@ def _report_shutdown_failure(logger: logging.Logger | None) -> None:
 
 
 class Application:
-    """Coordinate application components and their lifecycle."""
+    """Coordinate configuration, services, and application component lifecycle."""
 
     def __init__(
         self,
@@ -47,22 +52,103 @@ class Application:
     ) -> None:
         self._settings = settings
         self._logger = logger
+
         self._lifecycle = LifecycleManager()
+        self._services = ServiceRegistry()
+
+        self._component_service_keys: set[type[object]] = set()
+        self._registered_component_ids: set[int] = set()
+
+        # Core application dependencies are available by default.
+        self._services.register_instance(Settings, settings)
+        self._services.register_instance(logging.Logger, logger)
 
     @property
     def state(self) -> LifecycleState:
         """Return the current application lifecycle state."""
         return self._lifecycle.state
 
+    @property
+    def registered_service_keys(self) -> tuple[type[object], ...]:
+        """Return registered service keys."""
+        return self._services.registered_keys
+
+    @property
+    def resolved_service_keys(self) -> tuple[type[object], ...]:
+        """Return service keys whose instances have been constructed."""
+        return self._services.resolved_keys
+
     def register_component(self, component: LifecycleComponent) -> None:
-        """Register a component before application startup."""
+        """Register an existing lifecycle component."""
         self._lifecycle.register(component)
+        self._registered_component_ids.add(id(component))
+
+    def register_service_instance(
+        self,
+        key: type[T],
+        instance: T,
+    ) -> None:
+        """Register an existing service instance."""
+        self._services.register_instance(key, instance)
+
+    def register_service_factory(
+        self,
+        key: type[T],
+        factory: Callable[..., T],
+        *,
+        dependencies: tuple[type[object], ...] = (),
+    ) -> None:
+        """Register a service factory and its dependencies."""
+        self._services.register_factory(
+            key,
+            factory,
+            dependencies=dependencies,
+        )
+
+    def register_component_factory(
+        self,
+        key: type[LifecycleComponent],
+        factory: Callable[..., LifecycleComponent],
+        *,
+        dependencies: tuple[type[object], ...] = (),
+    ) -> None:
+        """Register a factory-created service that participates in lifecycle."""
+        self._services.register_factory(
+            key,
+            factory,
+            dependencies=dependencies,
+        )
+
+        self._component_service_keys.add(key)
+
+    def resolve_service(self, key: type[T]) -> T:
+        """Resolve a registered application service."""
+        return self._services.resolve(key)
 
     async def start(self) -> None:
-        """Start the application and initialize registered components."""
+        """Resolve services and initialize registered application components."""
         self._logger.info("Starting %s", self._settings.app_name)
         self._logger.info("Environment: %s", self._settings.environment)
         self._logger.info("Data directory: %s", self._settings.data_dir)
+
+        # Validate the complete dependency graph before constructing services.
+        resolved_services = self._services.resolve_all()
+
+        # Register factory-created lifecycle components in dependency order.
+        for key, service in resolved_services.items():
+            if key not in self._component_service_keys:
+                continue
+
+            if id(service) in self._registered_component_ids:
+                continue
+
+            self._lifecycle.register(service)
+            self._registered_component_ids.add(id(service))
+
+        self._logger.info(
+            "Resolved %d application services.",
+            len(resolved_services),
+        )
 
         await self._lifecycle.start()
 
@@ -92,8 +178,7 @@ async def _run_application(
     except Exception:
         _report_startup_failure(logger)
 
-        # LifecycleManager already attempts startup rollback.
-        # This call retries any cleanup operations that previously failed.
+        # Retry cleanup operations that failed during startup rollback.
         try:
             await application.shutdown()
         except Exception:

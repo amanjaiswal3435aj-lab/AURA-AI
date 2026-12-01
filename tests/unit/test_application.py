@@ -235,3 +235,168 @@ async def test_application_bootstrap_reports_shutdown_failure(
     ]
 
     assert "AURA shutdown failed" in caplog.text
+
+
+def test_application_registers_core_services(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.core_services")
+    application = Application(settings, logger)
+
+    assert application.resolve_service(Settings) is settings
+    assert application.resolve_service(logging.Logger) is logger
+
+    assert Settings in application.registered_service_keys
+    assert logging.Logger in application.registered_service_keys
+
+
+def test_application_injects_service_dependencies(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.service_injection")
+    application = Application(settings, logger)
+
+    class DatabaseService:
+        def __init__(
+            self,
+            config: Settings,
+            service_logger: logging.Logger,
+        ) -> None:
+            self.config = config
+            self.logger = service_logger
+
+    application.register_service_factory(
+        DatabaseService,
+        DatabaseService,
+        dependencies=(Settings, logging.Logger),
+    )
+
+    database = application.resolve_service(DatabaseService)
+
+    assert database.config is settings
+    assert database.logger is logger
+
+
+@pytest.mark.asyncio
+async def test_application_initializes_factory_created_components(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.component_factory")
+    application = Application(settings, logger)
+
+    events: list[str] = []
+
+    class DatabaseComponent(RecordingComponent):
+        def __init__(self, config: Settings) -> None:
+            super().__init__("database", events)
+            self.config = config
+
+    application.register_component_factory(
+        DatabaseComponent,
+        DatabaseComponent,
+        dependencies=(Settings,),
+    )
+
+    await application.start()
+
+    database = application.resolve_service(DatabaseComponent)
+
+    assert isinstance(database, DatabaseComponent)
+    assert database.config is settings
+    assert application.state is LifecycleState.RUNNING
+
+    assert events == ["database.start"]
+
+    await application.shutdown()
+
+    assert application.state is LifecycleState.STOPPED
+    assert events == [
+        "database.start",
+        "database.stop",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_application_validates_services_before_component_startup(
+    tmp_path: Path,
+) -> None:
+    from aura.core.exceptions import MissingServiceDependencyError
+
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.dependency_validation")
+    application = Application(settings, logger)
+
+    events: list[str] = []
+
+    class MissingDependency:
+        pass
+
+    class DatabaseService:
+        def __init__(self, dependency: MissingDependency) -> None:
+            self.dependency = dependency
+
+    application.register_component(RecordingComponent("configuration", events))
+
+    application.register_service_factory(
+        DatabaseService,
+        DatabaseService,
+        dependencies=(MissingDependency,),
+    )
+
+    with pytest.raises(MissingServiceDependencyError):
+        await application.start()
+
+    assert events == []
+    assert application.state is LifecycleState.CREATED
+
+
+@pytest.mark.asyncio
+async def test_application_rejects_invalid_component_factory(
+    tmp_path: Path,
+) -> None:
+    from aura.core.exceptions import ComponentRegistrationError
+
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.invalid_component")
+    application = Application(settings, logger)
+
+    class InvalidComponent:
+        pass
+
+    application.register_component_factory(
+        InvalidComponent,
+        InvalidComponent,
+    )
+
+    with pytest.raises(ComponentRegistrationError):
+        await application.start()
+
+    assert application.state is LifecycleState.CREATED

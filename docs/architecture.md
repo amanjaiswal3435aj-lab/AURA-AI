@@ -50,3 +50,46 @@ Development machine: Intel Core i5-13420H, 16 GB RAM, Intel UHD integrated graph
 - Provider/model routing policy: before AI provider implementation.
 - Voice model selection: after separate compatibility and resource testing.
 - Installer and signing strategy: before packaging and deployment.
+
+## Phase 2 — Configuration and Service Architecture
+
+### Configuration
+
+The existing Pydantic Settings implementation remains the central
+configuration source.
+
+Settings and the application logger are registered as core services.
+
+### Dependency Injection
+
+ServiceRegistry provides:
+
+- Type-based service registration.
+- Existing-instance registration.
+- Factory-based registration.
+- Explicit dependency declarations.
+- Dependency graph validation.
+- Singleton instance resolution.
+- Thread-safe resolution.
+
+### Lifecycle Integration
+
+Application coordinates ServiceRegistry and LifecycleManager.
+
+Startup sequence:
+
+1. Validate service dependencies.
+2. Resolve registered services.
+3. Register factory-created lifecycle components.
+4. Initialize lifecycle components.
+
+Shutdown uses reverse component initialization order.
+
+### Architectural Boundaries
+
+Ordinary services and lifecycle-managed components are distinct.
+
+Services requiring startup and shutdown operations must explicitly
+implement the LifecycleComponent contract.
+
+Service registration becomes immutable after the first resolution attempt.
