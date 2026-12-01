@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TypeVar
 
 from aura.core.config import Settings, get_settings
+from aura.core.event_bus import EventBus
 from aura.core.lifecycle import (
     LifecycleComponent,
     LifecycleManager,
@@ -63,10 +64,23 @@ class Application:
         self._services.register_instance(Settings, settings)
         self._services.register_instance(logging.Logger, logger)
 
+        # The Event Bus is a core service and the first lifecycle component.
+        self._event_bus = EventBus()
+        self._services.register_instance(EventBus, self._event_bus)
+        self._component_service_keys.add(EventBus)
+
+        self._lifecycle.register(self._event_bus)
+        self._registered_component_ids.add(id(self._event_bus))
+
     @property
     def state(self) -> LifecycleState:
         """Return the current application lifecycle state."""
         return self._lifecycle.state
+
+    @property
+    def event_bus(self) -> EventBus:
+        """Return the application's shared Event Bus."""
+        return self._event_bus
 
     @property
     def registered_service_keys(self) -> tuple[type[object], ...]:

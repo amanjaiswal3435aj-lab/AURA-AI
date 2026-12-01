@@ -93,3 +93,23 @@ Services requiring startup and shutdown operations must explicitly
 implement the LifecycleComponent contract.
 
 Service registration becomes immutable after the first resolution attempt.
+
+## Phase 2 — Event Bus and Internal Messaging
+
+AURA uses a shared asynchronous EventBus instance registered
+through ServiceRegistry and managed by LifecycleManager.
+
+The Event Bus provides typed subscriptions, sequential handler
+execution, inherited event subscriptions, failure aggregation,
+and graceful shutdown.
+
+The Event Bus starts before other lifecycle components and stops
+after them.
+
+Internal messaging contracts use generic immutable MessageEnvelope
+objects with message IDs, UTC timestamps, optional correlation IDs,
+causation IDs, and sender metadata.
+
+The current implementation provides in-process communication.
+Distributed messaging and persistent event delivery remain outside
+this milestone.

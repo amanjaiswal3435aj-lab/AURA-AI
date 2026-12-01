@@ -1,13 +1,21 @@
 """Tests for application bootstrap and lifecycle integration."""
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from aura.core.application import Application, _run_application, main
 from aura.core.config import Settings
+from aura.core.event_bus import EventBus, EventBusState
+from aura.core.events import Event
 from aura.core.lifecycle import LifecycleState
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationTestEvent(Event):
+    message: str
 
 
 class RecordingComponent:
@@ -400,3 +408,165 @@ async def test_application_rejects_invalid_component_factory(
         await application.start()
 
     assert application.state is LifecycleState.CREATED
+
+
+def test_application_exposes_shared_event_bus(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.event_bus")
+    application = Application(settings, logger)
+
+    assert isinstance(application.event_bus, EventBus)
+
+    assert application.event_bus is application.resolve_service(EventBus)
+
+    assert EventBus in application.registered_service_keys
+
+    assert application.event_bus.state is EventBusState.CREATED
+
+
+@pytest.mark.asyncio
+async def test_event_bus_starts_before_application_components(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.event_startup")
+    application = Application(settings, logger)
+
+    received: list[str] = []
+
+    async def event_handler(event: ApplicationTestEvent) -> None:
+        received.append(event.message)
+
+    application.event_bus.subscribe(
+        ApplicationTestEvent,
+        event_handler,
+    )
+
+    class PublishingComponent:
+        name = "publishing_component"
+
+        async def start(self) -> None:
+            assert application.event_bus.state is EventBusState.RUNNING
+
+            await application.event_bus.publish(ApplicationTestEvent(message="component started"))
+
+        async def stop(self) -> None:
+            pass
+
+    application.register_component(PublishingComponent())
+
+    await application.start()
+
+    assert received == ["component started"]
+    assert application.event_bus.state is EventBusState.RUNNING
+
+    await application.shutdown()
+
+    assert application.event_bus.state is EventBusState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_event_bus_stops_after_other_components(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.event_shutdown")
+    application = Application(settings, logger)
+
+    received: list[str] = []
+
+    async def event_handler(event: ApplicationTestEvent) -> None:
+        received.append(event.message)
+
+    application.event_bus.subscribe(
+        ApplicationTestEvent,
+        event_handler,
+    )
+
+    class ShutdownPublishingComponent:
+        name = "shutdown_publisher"
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            assert application.event_bus.state is EventBusState.RUNNING
+
+            await application.event_bus.publish(ApplicationTestEvent(message="component stopping"))
+
+    application.register_component(ShutdownPublishingComponent())
+
+    await application.start()
+    await application.shutdown()
+
+    assert received == ["component stopping"]
+    assert application.event_bus.state is EventBusState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_event_bus_is_rolled_back_when_component_startup_fails(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.event_rollback")
+    application = Application(settings, logger)
+
+    class FailingComponent:
+        name = "failing_component"
+
+        async def start(self) -> None:
+            raise RuntimeError("Simulated component failure")
+
+        async def stop(self) -> None:
+            pass
+
+    application.register_component(FailingComponent())
+
+    from aura.core.exceptions import LifecycleStartupError
+
+    with pytest.raises(LifecycleStartupError):
+        await application.start()
+
+    assert application.event_bus.state is EventBusState.STOPPED
+    assert application.state is LifecycleState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_event_bus_rejects_publishing_before_application_startup(
+    tmp_path: Path,
+) -> None:
+    from aura.core.exceptions import EventBusStateError
+
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.event_before_start")
+    application = Application(settings, logger)
+
+    with pytest.raises(EventBusStateError):
+        await application.event_bus.publish(ApplicationTestEvent(message="too early"))

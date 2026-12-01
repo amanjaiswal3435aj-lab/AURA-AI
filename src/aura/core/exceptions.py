@@ -130,3 +130,37 @@ class ServiceInitializationError(ServiceRegistryError):
         self.cause = cause
 
         super().__init__(f"Failed to initialize service '{service_key.__qualname__}': {cause}")
+
+
+class EventBusError(AuraError):
+    """Base exception for event bus failures."""
+
+
+class EventBusStateError(EventBusError):
+    """Raised when an operation is invalid for the event bus state."""
+
+
+class EventSubscriptionError(EventBusError):
+    """Raised when an event subscription is invalid."""
+
+
+class DuplicateEventSubscriptionError(EventSubscriptionError):
+    """Raised when an identical handler is subscribed more than once."""
+
+
+class EventDispatchError(EventBusError):
+    """Raised after event delivery when one or more handlers fail."""
+
+    def __init__(
+        self,
+        event_type: type[object],
+        failures: tuple[tuple[str, Exception], ...],
+    ) -> None:
+        self.event_type = event_type
+        self.failures = failures
+
+        details = "; ".join(f"{handler}: {error!r}" for handler, error in failures)
+
+        super().__init__(
+            f"Event '{event_type.__qualname__}' failed in {len(failures)} handler(s): {details}"
+        )
