@@ -164,3 +164,32 @@ class EventDispatchError(EventBusError):
         super().__init__(
             f"Event '{event_type.__qualname__}' failed in {len(failures)} handler(s): {details}"
         )
+
+
+class StateManagerError(AuraError):
+    """Base exception for application state management failures."""
+
+
+class StateManagerStateError(StateManagerError):
+    """Raised when a state operation is invalid for the manager lifecycle."""
+
+
+class InvalidStateKeyError(StateManagerError):
+    """Raised when an invalid application state key is supplied."""
+
+
+class StateVersionConflictError(StateManagerError):
+    """Raised when an update is based on an outdated state version."""
+
+    def __init__(
+        self,
+        expected_version: int,
+        current_version: int,
+    ) -> None:
+        self.expected_version = expected_version
+        self.current_version = current_version
+
+        super().__init__(
+            f"State version conflict: expected {expected_version}, "
+            f"but current version is {current_version}."
+        )

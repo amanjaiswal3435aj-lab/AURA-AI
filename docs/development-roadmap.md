@@ -38,18 +38,47 @@ Status: Complete — 2026-11-19.
 
 ## Phase 2 — Application Core
 
-Status: Pending.
+Status: In Progress.
 
-- Application lifecycle management.
-- Service registration.
-- Dependency injection.
-- Internal event system.
-- Application state management.
-- Session management.
-- Task management.
-- Background execution.
-- Graceful shutdown.
-- Centralized error handling.
+### Completed Milestones
+
+- [x] Application lifecycle management.
+- [x] Lifecycle component contracts.
+- [x] Startup, shutdown, rollback, and cleanup handling.
+- [x] Cancellation handling for lifecycle operations.
+- [x] Pydantic configuration management.
+- [x] Component and service registration.
+- [x] Dependency injection.
+- [x] Dependency graph validation.
+- [x] Singleton service resolution.
+- [x] Internal asynchronous Event Bus.
+- [x] Typed event contracts.
+- [x] Internal messaging contracts.
+- [x] Event subscription and unsubscription.
+- [x] Event handler failure aggregation.
+- [x] Graceful Event Bus shutdown.
+- [x] Centralized application exception hierarchy.
+- [x] Application state management.
+- [x] Atomic state updates.
+- [x] State versioning and optimistic concurrency.
+- [x] Read-only detached state snapshots.
+- [x] State-change event publication.
+- [x] State Manager lifecycle integration.
+- [x] State Manager shutdown and notification safety.
+- [x] Automated tests and engineering verification for M2.1–M2.4.
+
+### Remaining Work
+
+- [ ] Session management.
+- [ ] Session lifecycle and ownership.
+- [ ] Task manager.
+- [ ] Task registration and tracking.
+- [ ] Background task execution.
+- [ ] Task cancellation.
+- [ ] Task shutdown coordination.
+- [ ] Integration of session and task services with the application core.
+- [ ] Complete Phase 2 integration testing.
+- [ ] Final Phase 2 documentation and engineering review.
 
 ## Phase 3 — AI Provider Engine
 

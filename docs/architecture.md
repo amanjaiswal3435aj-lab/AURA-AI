@@ -113,3 +113,76 @@ causation IDs, and sender metadata.
 The current implementation provides in-process communication.
 Distributed messaging and persistent event delivery remain outside
 this milestone.
+
+## Phase 2 — Application State Management
+
+Application runtime state is managed by a dedicated StateManager.
+
+The State Manager is distinct from Pydantic Settings:
+
+- Settings provides application configuration.
+- StateManager provides mutable runtime application state.
+- ServiceRegistry provides dependency registration and resolution.
+- LifecycleManager coordinates component startup and shutdown.
+
+### State Management Capabilities
+
+StateManager provides:
+
+- Centralized key-based state storage.
+- Controlled asynchronous reads and writes.
+- Atomic multi-key updates.
+- Defensive copying of state values.
+- Versioned state snapshots.
+- Optimistic concurrency through expected_version.
+- State deletion.
+- Typed StateChanged event publication.
+- Graceful notification-aware shutdown.
+
+### Concurrency
+
+An asynchronous lock protects state mutations, version checks, snapshots, and notification tracking.
+
+The lock is released before event handlers execute.
+
+This prevents event handlers from blocking the state manager's internal critical section.
+
+State-change notifications contain the resulting state version and a detached snapshot.
+
+Concurrent publications are independent; consumers should inspect event versions rather than assume global notification ordering.
+
+### Trust and Persistence Boundaries
+
+Runtime state is stored in memory.
+
+It is not a persistent database, conversation history, or long-term memory implementation.
+
+State values are copied on input and output. Snapshots expose a read-only top-level mapping, but nested mutable values are not deeply immutable.
+
+The State Manager does not make AI-generated values trusted or grant permissions.
+
+Future policy and approval decisions must remain under deterministic application-controlled mechanisms.
+
+### Lifecycle Integration
+
+Application owns one shared StateManager instance.
+
+It is registered through ServiceRegistry and exposed through:
+
+    application.state_manager
+
+It can also be resolved through:
+
+    application.resolve_service(StateManager)
+
+The core lifecycle registration order is:
+
+1. EventBus
+2. StateManager
+3. Other application components
+
+Shutdown reverses this order.
+
+Consequently, application components can publish events and access runtime state during their shutdown operations.
+
+The State Manager completes notification cleanup before the Event Bus shuts down.

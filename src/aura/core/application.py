@@ -16,6 +16,7 @@ from aura.core.lifecycle import (
 )
 from aura.core.logging import configure_logging
 from aura.core.service_registry import ServiceRegistry
+from aura.core.state import StateManager
 
 T = TypeVar("T")
 
@@ -64,13 +65,23 @@ class Application:
         self._services.register_instance(Settings, settings)
         self._services.register_instance(logging.Logger, logger)
 
-        # The Event Bus is a core service and the first lifecycle component.
+        # The Event Bus is the first core lifecycle component.
         self._event_bus = EventBus()
         self._services.register_instance(EventBus, self._event_bus)
         self._component_service_keys.add(EventBus)
 
         self._lifecycle.register(self._event_bus)
         self._registered_component_ids.add(id(self._event_bus))
+
+        # State Manager depends on the Event Bus.
+        # Register it immediately after the Event Bus so lifecycle ordering
+        # guarantees that the Event Bus starts first and stops last.
+        self._state_manager = StateManager(self._event_bus)
+        self._services.register_instance(StateManager, self._state_manager)
+        self._component_service_keys.add(StateManager)
+
+        self._lifecycle.register(self._state_manager)
+        self._registered_component_ids.add(id(self._state_manager))
 
     @property
     def state(self) -> LifecycleState:
@@ -81,6 +92,11 @@ class Application:
     def event_bus(self) -> EventBus:
         """Return the application's shared Event Bus."""
         return self._event_bus
+
+    @property
+    def state_manager(self) -> StateManager:
+        """Return the application's shared State Manager."""
+        return self._state_manager
 
     @property
     def registered_service_keys(self) -> tuple[type[object], ...]:

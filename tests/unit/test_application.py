@@ -11,6 +11,7 @@ from aura.core.config import Settings
 from aura.core.event_bus import EventBus, EventBusState
 from aura.core.events import Event
 from aura.core.lifecycle import LifecycleState
+from aura.core.state import StateChanged, StateManager, StateManagerStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +552,7 @@ async def test_event_bus_is_rolled_back_when_component_startup_fails(
 
     assert application.event_bus.state is EventBusState.STOPPED
     assert application.state is LifecycleState.FAILED
+    assert application.state_manager.status is StateManagerStatus.STOPPED
 
 
 @pytest.mark.asyncio
@@ -570,3 +572,122 @@ async def test_event_bus_rejects_publishing_before_application_startup(
 
     with pytest.raises(EventBusStateError):
         await application.event_bus.publish(ApplicationTestEvent(message="too early"))
+
+
+def test_application_exposes_shared_state_manager(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.state_manager")
+    application = Application(settings, logger)
+
+    assert isinstance(application.state_manager, StateManager)
+
+    assert application.state_manager is application.resolve_service(StateManager)
+
+    assert StateManager in application.registered_service_keys
+
+    assert application.state_manager.status is StateManagerStatus.CREATED
+
+
+@pytest.mark.asyncio
+async def test_state_manager_starts_after_event_bus_before_application_components(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.state_startup")
+    application = Application(settings, logger)
+
+    received_events: list[StateChanged] = []
+
+    async def handle_state_changed(event: StateChanged) -> None:
+        received_events.append(event)
+
+    application.event_bus.subscribe(
+        StateChanged,
+        handle_state_changed,
+    )
+
+    class StateCheckingComponent:
+        name = "state_checking_component"
+
+        async def start(self) -> None:
+            assert application.event_bus.state is EventBusState.RUNNING
+            assert application.state_manager.status is StateManagerStatus.RUNNING
+
+            await application.state_manager.set("application.ready", True)
+
+        async def stop(self) -> None:
+            pass
+
+    application.register_component(StateCheckingComponent())
+
+    await application.start()
+
+    assert application.state is LifecycleState.RUNNING
+    assert len(received_events) == 1
+    assert received_events[0].snapshot.values["application.ready"] is True
+
+    await application.shutdown()
+
+    assert application.state_manager.status is StateManagerStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_state_manager_stops_after_application_components(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.state_shutdown")
+    application = Application(settings, logger)
+
+    received_events: list[StateChanged] = []
+
+    async def handle_state_changed(event: StateChanged) -> None:
+        received_events.append(event)
+
+    application.event_bus.subscribe(
+        StateChanged,
+        handle_state_changed,
+    )
+
+    class ShutdownStateComponent:
+        name = "shutdown_state_component"
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            assert application.state_manager.status is StateManagerStatus.RUNNING
+            assert application.event_bus.state is EventBusState.RUNNING
+
+            await application.state_manager.set(
+                "application.shutdown_requested",
+                True,
+            )
+
+    application.register_component(ShutdownStateComponent())
+
+    await application.start()
+    await application.shutdown()
+
+    assert len(received_events) == 1
+    assert received_events[0].snapshot.values["application.shutdown_requested"] is True
+
+    assert application.state_manager.status is StateManagerStatus.STOPPED
+    assert application.event_bus.state is EventBusState.STOPPED
