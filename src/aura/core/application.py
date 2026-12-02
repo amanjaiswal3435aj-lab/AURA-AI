@@ -16,6 +16,7 @@ from aura.core.lifecycle import (
 )
 from aura.core.logging import configure_logging
 from aura.core.service_registry import ServiceRegistry
+from aura.core.session_manager import SessionManager
 from aura.core.state import StateManager
 
 T = TypeVar("T")
@@ -82,6 +83,15 @@ class Application:
 
         self._lifecycle.register(self._state_manager)
         self._registered_component_ids.add(id(self._state_manager))
+        # Session Manager depends on the shared Event Bus.
+        # It starts after StateManager and stops before StateManager,
+        # allowing session closure events during application shutdown.
+        self._session_manager = SessionManager(self._event_bus)
+        self._services.register_instance(SessionManager, self._session_manager)
+        self._component_service_keys.add(SessionManager)
+
+        self._lifecycle.register(self._session_manager)
+        self._registered_component_ids.add(id(self._session_manager))
 
     @property
     def state(self) -> LifecycleState:
@@ -97,6 +107,11 @@ class Application:
     def state_manager(self) -> StateManager:
         """Return the application's shared State Manager."""
         return self._state_manager
+
+    @property
+    def session_manager(self) -> SessionManager:
+        """Return the application's shared Session Manager."""
+        return self._session_manager
 
     @property
     def registered_service_keys(self) -> tuple[type[object], ...]:

@@ -193,3 +193,57 @@ class StateVersionConflictError(StateManagerError):
             f"State version conflict: expected {expected_version}, "
             f"but current version is {current_version}."
         )
+
+
+class SessionManagerError(AuraError):
+    """Base exception for session management failures."""
+
+
+class SessionManagerStateError(SessionManagerError):
+    """Raised when an operation is invalid for the manager lifecycle."""
+
+
+class SessionNotFoundError(SessionManagerError):
+    """Raised when an active session cannot be found."""
+
+    def __init__(self, session_id: object) -> None:
+        self.session_id = session_id
+
+        super().__init__(f"Active session '{session_id}' was not found.")
+
+
+class InvalidSessionMetadataError(SessionManagerError):
+    """Raised when session metadata is invalid."""
+
+
+class SessionVersionConflictError(SessionManagerError):
+    """Raised when an update uses an outdated session version."""
+
+    def __init__(
+        self,
+        expected_version: int,
+        current_version: int,
+    ) -> None:
+        self.expected_version = expected_version
+        self.current_version = current_version
+
+        super().__init__(
+            f"Session version conflict: expected {expected_version}, "
+            f"but current version is {current_version}."
+        )
+
+
+class SessionShutdownError(SessionManagerError):
+    """Raised when session closure notifications fail during shutdown."""
+
+    def __init__(
+        self,
+        failures: tuple[tuple[object, Exception], ...],
+    ) -> None:
+        self.failures = failures
+
+        details = "; ".join(f"{session_id}: {error!r}" for session_id, error in failures)
+
+        super().__init__(
+            f"Session shutdown encountered {len(failures)} notification failure(s): {details}"
+        )

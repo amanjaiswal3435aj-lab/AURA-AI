@@ -186,3 +186,75 @@ Shutdown reverses this order.
 Consequently, application components can publish events and access runtime state during their shutdown operations.
 
 The State Manager completes notification cleanup before the Event Bus shuts down.
+
+## Phase 2 — Session Management
+
+AURA uses a dedicated SessionManager to manage independent interaction sessions.
+
+SessionManager is distinct from StateManager:
+
+- StateManager manages shared application-wide runtime state.
+- SessionManager manages independent interaction contexts.
+- EventBus handles session lifecycle notifications.
+
+### Session Model
+
+Each session has:
+
+- A UUID4 identifier.
+- An ACTIVE or CLOSED lifecycle status.
+- Creation and last-activity timestamps.
+- An optional closure timestamp.
+- A monotonically increasing session version.
+- Independent metadata.
+
+Session metadata is defensively copied and exposed through detached session snapshots.
+
+### Concurrency and Isolation
+
+Session metadata updates are atomic.
+
+Optimistic concurrency uses expected_version to reject stale updates.
+
+The session manager protects internal storage using asynchronous synchronization.
+
+Session notifications are published after releasing the internal lock.
+
+### Session Events
+
+The EventBus receives:
+
+- SessionCreated
+- SessionMetadataUpdated
+- SessionClosed
+
+Session changes are represented through immutable event contracts and detached session snapshots.
+
+### Lifecycle Integration
+
+Application owns one shared SessionManager.
+
+It is registered through ServiceRegistry and exposed through:
+
+    application.session_manager
+
+The core lifecycle registration order is:
+
+1. EventBus
+2. StateManager
+3. SessionManager
+4. Other application components
+
+Shutdown reverses this order.
+
+The Session Manager closes remaining active sessions and attempts their closure notifications before StateManager and EventBus stop.
+
+### Persistence and Trust Boundaries
+
+The current session implementation is in-memory.
+
+It does not provide authentication, multi-user authorization, persistent session restoration, or conversation history.
+
+Session metadata does not grant permissions or make AI-generated content trusted.
+
+Deterministic application policy and approval mechanisms remain outside the session subsystem.

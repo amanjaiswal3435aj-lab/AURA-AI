@@ -11,6 +11,8 @@ from aura.core.config import Settings
 from aura.core.event_bus import EventBus, EventBusState
 from aura.core.events import Event
 from aura.core.lifecycle import LifecycleState
+from aura.core.session import SessionClosed, SessionCreated
+from aura.core.session_manager import SessionManager, SessionManagerStatus
 from aura.core.state import StateChanged, StateManager, StateManagerStatus
 
 
@@ -553,6 +555,7 @@ async def test_event_bus_is_rolled_back_when_component_startup_fails(
     assert application.event_bus.state is EventBusState.STOPPED
     assert application.state is LifecycleState.FAILED
     assert application.state_manager.status is StateManagerStatus.STOPPED
+    assert application.session_manager.status is SessionManagerStatus.STOPPED
 
 
 @pytest.mark.asyncio
@@ -688,6 +691,143 @@ async def test_state_manager_stops_after_application_components(
 
     assert len(received_events) == 1
     assert received_events[0].snapshot.values["application.shutdown_requested"] is True
+
+    assert application.state_manager.status is StateManagerStatus.STOPPED
+    assert application.event_bus.state is EventBusState.STOPPED
+
+
+def test_application_exposes_shared_session_manager(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.session_manager")
+    application = Application(settings, logger)
+
+    assert isinstance(application.session_manager, SessionManager)
+
+    assert application.session_manager is application.resolve_service(SessionManager)
+
+    assert SessionManager in application.registered_service_keys
+
+    assert application.session_manager.status is SessionManagerStatus.CREATED
+
+
+@pytest.mark.asyncio
+async def test_session_manager_starts_after_core_services(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.session_startup")
+    application = Application(settings, logger)
+
+    received_events: list[SessionCreated] = []
+
+    async def handle_session_created(event: SessionCreated) -> None:
+        received_events.append(event)
+
+    application.event_bus.subscribe(
+        SessionCreated,
+        handle_session_created,
+    )
+
+    class SessionCheckingComponent:
+        name = "session_checking_component"
+
+        async def start(self) -> None:
+            assert application.event_bus.state is EventBusState.RUNNING
+
+            assert application.state_manager.status is StateManagerStatus.RUNNING
+
+            assert application.session_manager.status is SessionManagerStatus.RUNNING
+
+            await application.session_manager.create_session({"source": "startup_component"})
+
+        async def stop(self) -> None:
+            pass
+
+    application.register_component(SessionCheckingComponent())
+
+    await application.start()
+
+    assert application.state is LifecycleState.RUNNING
+    assert len(received_events) == 1
+
+    assert received_events[0].session.metadata["source"] == "startup_component"
+
+    await application.shutdown()
+
+    assert application.session_manager.status is SessionManagerStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_session_manager_closes_sessions_before_event_bus_shutdown(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.session_shutdown")
+    application = Application(settings, logger)
+
+    received_events: list[SessionClosed] = []
+
+    async def handle_session_closed(event: SessionClosed) -> None:
+        received_events.append(event)
+
+    application.event_bus.subscribe(
+        SessionClosed,
+        handle_session_closed,
+    )
+
+    class ActiveSessionComponent:
+        name = "active_session_component"
+
+        async def start(self) -> None:
+            self.session = await application.session_manager.create_session(
+                {"purpose": "application_test"}
+            )
+
+        async def stop(self) -> None:
+            assert application.session_manager.status is SessionManagerStatus.RUNNING
+            assert application.state_manager.status is StateManagerStatus.RUNNING
+            assert application.event_bus.state is EventBusState.RUNNING
+
+            # The session must still be active while this component shuts down.
+            active_session = await application.session_manager.get_session(self.session.session_id)
+
+            assert active_session.status.value == "active"
+
+    component = ActiveSessionComponent()
+    application.register_component(component)
+
+    await application.start()
+
+    assert application.session_manager.active_session_count == 1
+
+    await application.shutdown()
+
+    assert len(received_events) == 1
+
+    closed_session = received_events[0].session
+
+    assert closed_session.session_id == component.session.session_id
+    assert closed_session.status.value == "closed"
+
+    assert application.session_manager.active_session_count == 0
+    assert application.session_manager.status is SessionManagerStatus.STOPPED
 
     assert application.state_manager.status is StateManagerStatus.STOPPED
     assert application.event_bus.state is EventBusState.STOPPED
