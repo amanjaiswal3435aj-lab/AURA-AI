@@ -258,3 +258,52 @@ It does not provide authentication, multi-user authorization, persistent session
 Session metadata does not grant permissions or make AI-generated content trusted.
 
 Deterministic application policy and approval mechanisms remain outside the session subsystem.
+## Phase 2 — Task Management
+
+Application owns one shared TaskManager, registered as a lifecycle-managed service.
+TaskManager depends on the shared EventBus and SessionManager. It starts after
+SessionManager and stops before it, so task lifecycle notifications and
+session-closure coordination remain available throughout task shutdown.
+
+### Task model and lifecycle
+
+Tasks use immutable snapshots with UUID identifiers, a name, optional session
+ownership, UTC lifecycle timestamps, a monotonically increasing version, and
+one of five states: PENDING, RUNNING, COMPLETED, FAILED, or CANCELLED.
+Valid transitions are PENDING to RUNNING or CANCELLED, and RUNNING to
+COMPLETED, FAILED, or CANCELLED. Terminal states do not transition again.
+
+### Admission and execution
+
+TaskManager accepts application-defined, zero-argument asynchronous callables.
+It bounds concurrent execution and pending admission. The default capacity is
+two concurrent operations and fifty pending tasks; both limits are configurable.
+Accepted operations execute in the background. Results, original operation
+exceptions, and notification failures are retained separately in memory.
+
+### Events and failure isolation
+
+TaskSubmitted, TaskStarted, TaskCompleted, TaskFailed, and TaskCancelled are
+published through EventBus. Committed task state is authoritative even when
+an event subscriber fails. Notification failures do not rewrite task outcomes.
+
+### Session ownership
+
+A session-scoped task must reference an active session when submitted. When a
+session closes, only non-terminal tasks owned by that session are cancelled.
+Unscoped tasks and tasks associated with other sessions remain independent.
+
+### Cancellation and shutdown
+
+Individual tasks can be cancelled. Shutdown supports DRAIN, CANCEL_PENDING,
+and CANCEL_ALL policies. New submissions are rejected after shutdown begins,
+and shutdown coordinates accepted operations, cancellation cleanup, and task
+lifecycle notifications before the manager reaches STOPPED.
+
+### Trust and persistence boundaries
+
+TaskManager is not an unrestricted command executor. It does not interpret
+shell commands, arbitrary source strings, or LLM-generated instructions as
+executable work. Deterministic permission checks and approval decisions remain
+outside the task engine. Task records, results, exceptions, and closed-session
+identifiers are in-memory; persistence and process recovery are deferred.

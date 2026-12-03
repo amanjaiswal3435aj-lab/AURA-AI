@@ -18,6 +18,7 @@ from aura.core.logging import configure_logging
 from aura.core.service_registry import ServiceRegistry
 from aura.core.session_manager import SessionManager
 from aura.core.state import StateManager
+from aura.core.task_manager import TaskManager
 
 T = TypeVar("T")
 
@@ -93,6 +94,16 @@ class Application:
         self._lifecycle.register(self._session_manager)
         self._registered_component_ids.add(id(self._session_manager))
 
+        # Task Manager depends on both EventBus and SessionManager. It starts
+        # after SessionManager and stops before it, preserving event delivery
+        # during task cancellation and draining.
+        self._task_manager = TaskManager(self._event_bus, self._session_manager)
+        self._services.register_instance(TaskManager, self._task_manager)
+        self._component_service_keys.add(TaskManager)
+
+        self._lifecycle.register(self._task_manager)
+        self._registered_component_ids.add(id(self._task_manager))
+
     @property
     def state(self) -> LifecycleState:
         """Return the current application lifecycle state."""
@@ -112,6 +123,11 @@ class Application:
     def session_manager(self) -> SessionManager:
         """Return the application's shared Session Manager."""
         return self._session_manager
+
+    @property
+    def task_manager(self) -> TaskManager:
+        """Return the application's shared Task Manager."""
+        return self._task_manager
 
     @property
     def registered_service_keys(self) -> tuple[type[object], ...]:

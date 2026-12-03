@@ -38,7 +38,7 @@ Status: Complete — 2026-11-19.
 
 ## Phase 2 — Application Core
 
-Status: In Progress.
+Status: Complete — 2026-12-03.
 
 ### Completed Milestones
 
@@ -75,14 +75,18 @@ Status: In Progress.
 
 ### Remaining Work
 
-- [ ] M2.6 — Task Manager.
-- [ ] Task registration and tracking.
-- [ ] Background task execution.
-- [ ] Task cancellation.
-- [ ] Task shutdown coordination.
-- [ ] Integration of Task Manager with sessions and the application core.
-- [ ] Complete Phase 2 integration testing.
-- [ ] Final Phase 2 documentation and engineering review.
+- [x] M2.6 — Task Manager.
+- [x] M2.6.1 — Task contracts and lifecycle events.
+- [x] M2.6.2 — Task registration and tracking.
+- [x] M2.6.3 — Background execution and bounded concurrency.
+- [x] M2.6.4 — Individual task cancellation and lifecycle coordination.
+- [x] M2.6.5 — Graceful shutdown policies and task coordination.
+- [x] M2.6.6 — Session ownership and Application lifecycle integration.
+- [x] Session closure cancels tasks owned by that session.
+- [x] TaskManager application service registration and lifecycle ordering.
+- [x] M2.6.7 — Final Task Manager testing, documentation and engineering review.
+- [x] Complete Phase 2 integration testing.
+- [x] Final Phase 2 documentation and engineering review.
 
 ## Phase 3 — AI Provider Engine
 

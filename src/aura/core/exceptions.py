@@ -247,3 +247,48 @@ class SessionShutdownError(SessionManagerError):
         super().__init__(
             f"Session shutdown encountered {len(failures)} notification failure(s): {details}"
         )
+
+
+class TaskManagerError(AuraError):
+    """Base exception for task management failures."""
+
+
+class InvalidTaskDefinitionError(TaskManagerError):
+    """Raised when a task definition contains invalid data."""
+
+
+class TaskManagerStateError(TaskManagerError):
+    """Raised when an operation is invalid for the Task Manager lifecycle."""
+
+
+class TaskNotFoundError(TaskManagerError):
+    """Raised when a requested task does not exist."""
+
+    def __init__(self, task_id: object) -> None:
+        self.task_id = task_id
+
+        super().__init__(f"Task '{task_id}' was not found.")
+
+
+class TaskCapacityError(TaskManagerError):
+    """Raised when the maximum pending task capacity is reached."""
+
+    def __init__(
+        self,
+        max_pending_tasks: int,
+    ) -> None:
+        self.max_pending_tasks = max_pending_tasks
+
+        super().__init__(f"Task capacity reached. Maximum pending tasks: {max_pending_tasks}.")
+
+
+class TaskResultNotAvailableError(TaskManagerError):
+    """Raised when a task result or error is not yet available."""
+
+    def __init__(self, task_id: object, status: object) -> None:
+        self.task_id = task_id
+        self.status = status
+        status_value = getattr(status, "value", str(status))
+        super().__init__(
+            f"No terminal result is available for task '{task_id}' in '{status_value}' state."
+        )
