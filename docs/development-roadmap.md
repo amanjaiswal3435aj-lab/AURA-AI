@@ -90,16 +90,15 @@ Status: Complete — 2026-12-03.
 
 ## Phase 3 — AI Provider Engine
 
-Status: Pending.
+Status: Complete — 2026-12-04.
 
-- Provider abstraction.
-- Ollama integration.
-- Cloud provider adapters.
-- Model management.
-- Streaming.
-- Structured responses.
-- Timeout and retry handling.
-- Provider failure recovery.
+- [x] M3.1 — Provider-independent contracts, capabilities, exceptions, and `AIProvider` protocol.
+- [x] M3.2 — `AIProviderManager` registration, model selection, and coalesced lazy initialization.
+- [x] M3.3 — Local-only `OllamaProviderConfig` and read-only runtime/model discovery (`GET /api/version`, `GET /api/tags`).
+- [x] M3.4 — Local Ollama text generation, NDJSON streaming with cancellation, Pydantic structured output, and model unloading (`keep_alive=0`).
+- [x] M3.5 — Bounded `RetryPolicy`, per-call deadlines, opt-in safe `FallbackPolicy`, pre-first-chunk stream safety, and provider cleanup.
+- [x] M3.6 — HTTPS-only OpenAI-compatible cloud provider adapter (`SecretStr`, SSE streaming, structured JSON schema) and `LifecycleComponent` hooks.
+- [x] M3.7 — `Settings` AI configuration and lazy `Application` lifecycle integration.
 
 ## Phase 4 — Conversation Engine
 

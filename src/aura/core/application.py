@@ -7,6 +7,9 @@ import traceback
 from collections.abc import Callable
 from typing import TypeVar
 
+from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
+from aura.ai.manager import AIProviderManager
+from aura.ai.providers.ollama import OllamaProvider
 from aura.core.config import Settings, get_settings
 from aura.core.event_bus import EventBus
 from aura.core.lifecycle import (
@@ -84,6 +87,7 @@ class Application:
 
         self._lifecycle.register(self._state_manager)
         self._registered_component_ids.add(id(self._state_manager))
+
         # Session Manager depends on the shared Event Bus.
         # It starts after StateManager and stops before StateManager,
         # allowing session closure events during application shutdown.
@@ -94,9 +98,42 @@ class Application:
         self._lifecycle.register(self._session_manager)
         self._registered_component_ids.add(id(self._session_manager))
 
+        # AI Provider Manager is registered before TaskManager so in-flight
+        # tasks finish draining before AI provider clients are closed.
+        # Provider initialization remains strictly lazy.
+        self._ai_manager = AIProviderManager(
+            default_retry_policy=settings.to_retry_policy(),
+        )
+        ollama_provider = OllamaProvider(settings.to_ollama_config())
+        self._ai_manager.register_provider(ollama_provider)
+        if settings.ai_default_model is not None:
+            self._ai_manager.register_model(
+                ModelMetadata(
+                    provider_id=ollama_provider.provider_id,
+                    model_id=settings.ai_default_model,
+                    display_name=settings.ai_default_model,
+                    capabilities=ProviderCapabilities(
+                        text_generation=True,
+                        streaming=True,
+                        structured_output=True,
+                    ),
+                )
+            )
+            self._ai_manager.set_default_model(
+                ollama_provider.provider_id,
+                settings.ai_default_model,
+            )
+            self._ai_manager.select_default_model()
+
+        self._services.register_instance(AIProviderManager, self._ai_manager)
+        self._component_service_keys.add(AIProviderManager)
+
+        self._lifecycle.register(self._ai_manager)
+        self._registered_component_ids.add(id(self._ai_manager))
+
         # Task Manager depends on both EventBus and SessionManager. It starts
-        # after SessionManager and stops before it, preserving event delivery
-        # during task cancellation and draining.
+        # after AIProviderManager and stops before it, preserving provider
+        # availability during task cancellation and draining.
         self._task_manager = TaskManager(self._event_bus, self._session_manager)
         self._services.register_instance(TaskManager, self._task_manager)
         self._component_service_keys.add(TaskManager)
@@ -123,6 +160,11 @@ class Application:
     def session_manager(self) -> SessionManager:
         """Return the application's shared Session Manager."""
         return self._session_manager
+
+    @property
+    def ai_manager(self) -> AIProviderManager:
+        """Return the application's shared AI Provider Manager."""
+        return self._ai_manager
 
     @property
     def task_manager(self) -> TaskManager:
@@ -254,7 +296,7 @@ async def _run_application(
         _report_shutdown_failure(logger)
         return 1
 
-    logger.info("Phase 2 application lifecycle completed.")
+    logger.info("Application lifecycle completed.")
 
     return 0
 

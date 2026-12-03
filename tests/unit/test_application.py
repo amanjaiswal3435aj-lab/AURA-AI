@@ -55,7 +55,7 @@ def test_main_initializes_application_and_log_file(
     assert "Starting AURA AI" in log_content
     assert "Application lifecycle entered RUNNING state." in log_content
     assert "Application lifecycle entered STOPPED state." in log_content
-    assert "Phase 2 application lifecycle completed." in log_content
+    assert "Application lifecycle completed." in log_content
 
 
 @pytest.mark.asyncio
