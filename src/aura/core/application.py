@@ -1,38 +1,361 @@
-"""Application bootstrap for the Phase 1 foundation."""
+"""Application bootstrap and runtime coordination for AURA AI."""
 
+import asyncio
 import logging
 import sys
 import traceback
+from collections.abc import Callable
+from typing import TypeVar
 
-from aura.core.config import get_settings
+from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
+from aura.ai.manager import AIProviderManager
+from aura.ai.providers.ollama import OllamaProvider
+from aura.conversation.engine import ConversationEngine
+from aura.core.config import Settings, get_settings
+from aura.core.event_bus import EventBus
+from aura.core.lifecycle import (
+    LifecycleComponent,
+    LifecycleManager,
+    LifecycleState,
+)
 from aura.core.logging import configure_logging
+from aura.core.service_registry import ServiceRegistry
+from aura.core.session_manager import SessionManager
+from aura.core.state import StateManager
+from aura.core.task_manager import TaskManager
+from aura.storage.database import DatabaseManager
+from aura.storage.repositories import ConversationRepository
+
+T = TypeVar("T")
 
 
-def _report_startup_failure(logger: logging.Logger | None) -> None:
-    """Report startup failures, including failures before logging is ready."""
+def _report_failure(
+    logger: logging.Logger | None,
+    message: str,
+) -> None:
+    """Report an application failure, including logging initialization failures."""
     target_logger = logger if logger is not None else logging.getLogger()
 
     try:
-        target_logger.exception("AURA startup failed")
+        target_logger.exception(message)
     except Exception:
-        # Last-resort reporting if the logging system itself fails.
         traceback.print_exc(file=sys.stderr)
 
 
+def _report_startup_failure(logger: logging.Logger | None) -> None:
+    """Report application startup failures."""
+    _report_failure(logger, "AURA startup failed")
+
+
+def _report_shutdown_failure(logger: logging.Logger | None) -> None:
+    """Report application shutdown failures."""
+    _report_failure(logger, "AURA shutdown failed")
+
+
+class Application:
+    """Coordinate configuration, services, and application component lifecycle."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        logger: logging.Logger,
+    ) -> None:
+        self._settings = settings
+        self._logger = logger
+
+        self._lifecycle = LifecycleManager()
+        self._services = ServiceRegistry()
+
+        self._component_service_keys: set[type[object]] = set()
+        self._registered_component_ids: set[int] = set()
+
+        # Core application dependencies are available by default.
+        self._services.register_instance(Settings, settings)
+        self._services.register_instance(logging.Logger, logger)
+
+        # The Event Bus is the first core lifecycle component.
+        self._event_bus = EventBus()
+        self._services.register_instance(EventBus, self._event_bus)
+        self._component_service_keys.add(EventBus)
+
+        self._lifecycle.register(self._event_bus)
+        self._registered_component_ids.add(id(self._event_bus))
+
+        # State Manager depends on the Event Bus.
+        # Register it immediately after the Event Bus so lifecycle ordering
+        # guarantees that the Event Bus starts first and stops last.
+        self._state_manager = StateManager(self._event_bus)
+        self._services.register_instance(StateManager, self._state_manager)
+        self._component_service_keys.add(StateManager)
+
+        self._lifecycle.register(self._state_manager)
+        self._registered_component_ids.add(id(self._state_manager))
+
+        # Session Manager depends on the shared Event Bus.
+        # It starts after StateManager and stops before StateManager,
+        # allowing session closure events during application shutdown.
+        self._session_manager = SessionManager(self._event_bus)
+        self._services.register_instance(SessionManager, self._session_manager)
+        self._component_service_keys.add(SessionManager)
+
+        self._lifecycle.register(self._session_manager)
+        self._registered_component_ids.add(id(self._session_manager))
+
+        # Local SQLite database starts before ConversationEngine and TaskManager,
+        # and stops after them so persistence remains available during shutdown.
+        self._database_manager = DatabaseManager(settings.to_database_config())
+        self._services.register_instance(DatabaseManager, self._database_manager)
+        self._component_service_keys.add(DatabaseManager)
+
+        self._lifecycle.register(self._database_manager)
+        self._registered_component_ids.add(id(self._database_manager))
+
+        self._conversation_repository = ConversationRepository(self._database_manager)
+        self._services.register_instance(
+            ConversationRepository,
+            self._conversation_repository,
+        )
+
+        # AI Provider Manager is registered before ConversationEngine and TaskManager
+        # so in-flight turns and tasks finish draining before provider clients close.
+        # Provider initialization remains strictly lazy.
+        self._ai_manager = AIProviderManager(
+            default_retry_policy=settings.to_retry_policy(),
+        )
+        ollama_provider = OllamaProvider(settings.to_ollama_config())
+        self._ai_manager.register_provider(ollama_provider)
+        if settings.ai_default_model is not None:
+            self._ai_manager.register_model(
+                ModelMetadata(
+                    provider_id=ollama_provider.provider_id,
+                    model_id=settings.ai_default_model,
+                    display_name=settings.ai_default_model,
+                    capabilities=ProviderCapabilities(
+                        text_generation=True,
+                        streaming=True,
+                        structured_output=True,
+                    ),
+                )
+            )
+            self._ai_manager.set_default_model(
+                ollama_provider.provider_id,
+                settings.ai_default_model,
+            )
+            self._ai_manager.select_default_model()
+
+        self._services.register_instance(AIProviderManager, self._ai_manager)
+        self._component_service_keys.add(AIProviderManager)
+
+        self._lifecycle.register(self._ai_manager)
+        self._registered_component_ids.add(id(self._ai_manager))
+
+        # Conversation Engine depends on ConversationRepository and AIProviderManager.
+        self._conversation_engine = ConversationEngine(
+            repository=self._conversation_repository,
+            ai_manager=self._ai_manager,
+            config=settings.to_conversation_engine_config(),
+        )
+        self._services.register_instance(ConversationEngine, self._conversation_engine)
+        self._component_service_keys.add(ConversationEngine)
+
+        self._lifecycle.register(self._conversation_engine)
+        self._registered_component_ids.add(id(self._conversation_engine))
+
+        # Task Manager starts last among core components and stops first,
+        # preserving database, provider, and conversation services during draining.
+        self._task_manager = TaskManager(self._event_bus, self._session_manager)
+        self._services.register_instance(TaskManager, self._task_manager)
+        self._component_service_keys.add(TaskManager)
+
+        self._lifecycle.register(self._task_manager)
+        self._registered_component_ids.add(id(self._task_manager))
+
+    @property
+    def state(self) -> LifecycleState:
+        """Return the current application lifecycle state."""
+        return self._lifecycle.state
+
+    @property
+    def event_bus(self) -> EventBus:
+        """Return the application's shared Event Bus."""
+        return self._event_bus
+
+    @property
+    def state_manager(self) -> StateManager:
+        """Return the application's shared State Manager."""
+        return self._state_manager
+
+    @property
+    def session_manager(self) -> SessionManager:
+        """Return the application's shared Session Manager."""
+        return self._session_manager
+
+    @property
+    def database_manager(self) -> DatabaseManager:
+        """Return the application's local SQLite Database Manager."""
+        return self._database_manager
+
+    @property
+    def conversation_repository(self) -> ConversationRepository:
+        """Return the application's Conversation Repository."""
+        return self._conversation_repository
+
+    @property
+    def ai_manager(self) -> AIProviderManager:
+        """Return the application's shared AI Provider Manager."""
+        return self._ai_manager
+
+    @property
+    def conversation_engine(self) -> ConversationEngine:
+        """Return the application's shared Conversation Engine."""
+        return self._conversation_engine
+
+    @property
+    def task_manager(self) -> TaskManager:
+        """Return the application's shared Task Manager."""
+        return self._task_manager
+
+    @property
+    def registered_service_keys(self) -> tuple[type[object], ...]:
+        """Return registered service keys."""
+        return self._services.registered_keys
+
+    @property
+    def resolved_service_keys(self) -> tuple[type[object], ...]:
+        """Return service keys whose instances have been constructed."""
+        return self._services.resolved_keys
+
+    def register_component(self, component: LifecycleComponent) -> None:
+        """Register an existing lifecycle component."""
+        self._lifecycle.register(component)
+        self._registered_component_ids.add(id(component))
+
+    def register_service_instance(
+        self,
+        key: type[T],
+        instance: T,
+    ) -> None:
+        """Register an existing service instance."""
+        self._services.register_instance(key, instance)
+
+    def register_service_factory(
+        self,
+        key: type[T],
+        factory: Callable[..., T],
+        *,
+        dependencies: tuple[type[object], ...] = (),
+    ) -> None:
+        """Register a service factory and its dependencies."""
+        self._services.register_factory(
+            key,
+            factory,
+            dependencies=dependencies,
+        )
+
+    def register_component_factory(
+        self,
+        key: type[LifecycleComponent],
+        factory: Callable[..., LifecycleComponent],
+        *,
+        dependencies: tuple[type[object], ...] = (),
+    ) -> None:
+        """Register a factory-created service that participates in lifecycle."""
+        self._services.register_factory(
+            key,
+            factory,
+            dependencies=dependencies,
+        )
+
+        self._component_service_keys.add(key)
+
+    def resolve_service(self, key: type[T]) -> T:
+        """Resolve a registered application service."""
+        return self._services.resolve(key)
+
+    async def start(self) -> None:
+        """Resolve services and initialize registered application components."""
+        self._logger.info("Starting %s", self._settings.app_name)
+        self._logger.info("Environment: %s", self._settings.environment)
+        self._logger.info("Data directory: %s", self._settings.data_dir)
+
+        # Validate the complete dependency graph before constructing services.
+        resolved_services = self._services.resolve_all()
+
+        # Register factory-created lifecycle components in dependency order.
+        for key, service in resolved_services.items():
+            if key not in self._component_service_keys:
+                continue
+
+            if id(service) in self._registered_component_ids:
+                continue
+
+            self._lifecycle.register(service)
+            self._registered_component_ids.add(id(service))
+
+        self._logger.info(
+            "Resolved %d application services.",
+            len(resolved_services),
+        )
+
+        await self._lifecycle.start()
+
+        self._logger.info(
+            "Application lifecycle entered %s state.",
+            self.state.value.upper(),
+        )
+
+    async def shutdown(self) -> None:
+        """Shut down the application and release component resources."""
+        await self._lifecycle.shutdown()
+
+        self._logger.info(
+            "Application lifecycle entered %s state.",
+            self.state.value.upper(),
+        )
+
+
+async def _run_application(
+    application: Application,
+    logger: logging.Logger,
+) -> int:
+    """Execute one application lifecycle and report its outcome."""
+    try:
+        await application.start()
+
+    except Exception:
+        _report_startup_failure(logger)
+
+        # Retry cleanup operations that failed during startup rollback.
+        try:
+            await application.shutdown()
+        except Exception:
+            _report_shutdown_failure(logger)
+
+        return 1
+
+    try:
+        await application.shutdown()
+
+    except Exception:
+        _report_shutdown_failure(logger)
+        return 1
+
+    logger.info("Application lifecycle completed.")
+
+    return 0
+
+
 def main() -> int:
-    """Initialize the application foundation and report startup status."""
+    """Initialize and execute the AURA application."""
     logger: logging.Logger | None = None
 
     try:
         settings = get_settings()
         logger = configure_logging(settings)
 
-        logger.info("Starting %s", settings.app_name)
-        logger.info("Environment: %s", settings.environment)
-        logger.info("Data directory: %s", settings.data_dir)
-        logger.info("Phase 1 foundation bootstrap completed.")
+        application = Application(settings, logger)
 
-        return 0
+        return asyncio.run(_run_application(application, logger))
 
     except Exception:
         _report_startup_failure(logger)

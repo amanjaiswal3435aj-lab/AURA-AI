@@ -38,43 +38,77 @@ Status: Complete — 2026-11-19.
 
 ## Phase 2 — Application Core
 
-Status: Pending.
+Status: Complete — 2026-12-03.
 
-- Application lifecycle management.
-- Service registration.
-- Dependency injection.
-- Internal event system.
-- Application state management.
-- Session management.
-- Task management.
-- Background execution.
-- Graceful shutdown.
-- Centralized error handling.
+### Completed Milestones
+
+- [x] M2.1 — Application lifecycle management.
+- [x] Lifecycle component contracts.
+- [x] Startup, shutdown, rollback, and cleanup handling.
+- [x] Cancellation handling for lifecycle operations.
+- [x] M2.2 — Configuration and Service Registry.
+- [x] Dependency injection and dependency graph validation.
+- [x] Singleton service resolution.
+- [x] M2.3 — Event Bus and internal messaging.
+- [x] Typed event contracts and subscriptions.
+- [x] Event handler failure aggregation.
+- [x] Graceful Event Bus shutdown.
+- [x] Centralized application exception hierarchy.
+- [x] M2.4 — Application State Management.
+- [x] Atomic state updates and versioning.
+- [x] Optimistic concurrency control.
+- [x] Detached state snapshots.
+- [x] State-change event publication.
+- [x] State Manager lifecycle integration.
+- [x] State Manager shutdown and notification safety.
+- [x] M2.5 — Session Management.
+- [x] Session contracts and lifecycle states.
+- [x] UUID-based session identification.
+- [x] Session creation, lookup, tracking, and closure.
+- [x] Session metadata isolation and defensive copying.
+- [x] Session metadata versioning and optimistic concurrency.
+- [x] Typed session lifecycle events.
+- [x] Session shutdown and cancellation handling.
+- [x] SessionManager application integration.
+- [x] Session lifecycle and integration tests.
+- [x] Automated tests and engineering verification for M2.1–M2.5.
+
+### Remaining Work
+
+- [x] M2.6 — Task Manager.
+- [x] M2.6.1 — Task contracts and lifecycle events.
+- [x] M2.6.2 — Task registration and tracking.
+- [x] M2.6.3 — Background execution and bounded concurrency.
+- [x] M2.6.4 — Individual task cancellation and lifecycle coordination.
+- [x] M2.6.5 — Graceful shutdown policies and task coordination.
+- [x] M2.6.6 — Session ownership and Application lifecycle integration.
+- [x] Session closure cancels tasks owned by that session.
+- [x] TaskManager application service registration and lifecycle ordering.
+- [x] M2.6.7 — Final Task Manager testing, documentation and engineering review.
+- [x] Complete Phase 2 integration testing.
+- [x] Final Phase 2 documentation and engineering review.
 
 ## Phase 3 — AI Provider Engine
 
-Status: Pending.
+Status: Complete — 2026-12-04.
 
-- Provider abstraction.
-- Ollama integration.
-- Cloud provider adapters.
-- Model management.
-- Streaming.
-- Structured responses.
-- Timeout and retry handling.
-- Provider failure recovery.
+- [x] M3.1 — Provider-independent contracts, capabilities, exceptions, and `AIProvider` protocol.
+- [x] M3.2 — `AIProviderManager` registration, model selection, and coalesced lazy initialization.
+- [x] M3.3 — Local-only `OllamaProviderConfig` and read-only runtime/model discovery (`GET /api/version`, `GET /api/tags`).
+- [x] M3.4 — Local Ollama text generation, NDJSON streaming with cancellation, Pydantic structured output, and model unloading (`keep_alive=0`).
+- [x] M3.5 — Bounded `RetryPolicy`, per-call deadlines, opt-in safe `FallbackPolicy`, pre-first-chunk stream safety, and provider cleanup.
+- [x] M3.6 — HTTPS-only OpenAI-compatible cloud provider adapter (`SecretStr`, SSE streaming, structured JSON schema) and `LifecycleComponent` hooks.
+- [x] M3.7 — `Settings` AI configuration and lazy `Application` lifecycle integration.
 
 ## Phase 4 — Conversation Engine
 
-Status: Pending.
+Status: Complete — 2026-12-04.
 
-- Conversation management.
-- Message history.
-- Context management.
-- Session persistence.
-- Conversation summarization.
-- Follow-up understanding.
-- Streaming responses.
+- [x] M4.1 — SQLite + SQLAlchemy `DatabaseManager` (WAL, FK cascades), Alembic baseline migration `0001_initial_conversations`, immutable contracts, and async `ConversationRepository` (CRUD, search, deletion).
+- [x] M4.2 — Token-budgeted `ContextWindowBuilder` and checkpointed rolling `ConversationSummarizer`.
+- [x] M4.3 — Configurable `ResponsePreferences` and deterministic `TurnAnalyzer` (follow-up grounding, advisory intent classification, ambiguity & clarification detection).
+- [x] M4.4 — `ConversationEngine` (`LifecycleComponent`) with non-streamed & streamed turns, per-conversation locking, cancellation safety, and automatic summarization.
+- [x] M4.5 — `Settings` storage/conversation configuration, `Application` lifecycle integration, restart-persistence tests, and documentation.
 
 ## Phase 5 — Agent and Tool Engine
 

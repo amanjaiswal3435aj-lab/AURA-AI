@@ -5,8 +5,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from aura.ai.providers.ollama.config import OllamaProviderConfig
+from aura.ai.resilience import RetryPolicy
+from aura.conversation.context import ContextWindowConfig
+from aura.conversation.engine import ConversationEngineConfig
+from aura.storage.database import DatabaseConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -34,12 +40,89 @@ class Settings(BaseSettings):
     environment: Literal["development", "testing", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     data_dir: Path = Field(default_factory=default_data_dir)
+    database_filename: str = Field(default="aura.db", min_length=1, max_length=120)
+
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_connect_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
+    ollama_read_timeout_seconds: float = Field(default=120.0, gt=0.0, le=600.0)
+    ai_default_model: str | None = Field(default=None, max_length=200)
+    ai_retry_max_attempts: int = Field(default=1, ge=1, le=5)
+
+    conversation_max_context_tokens: int = Field(default=4096, ge=256, le=200000)
+    conversation_reserve_output_tokens: int = Field(default=512, ge=64, le=65536)
+    conversation_auto_summarize: bool = True
+    conversation_clarify_on_ambiguity: bool = True
 
     @field_validator("data_dir")
     @classmethod
     def normalize_data_dir(cls, value: Path) -> Path:
         """Expand user notation and normalize the data directory to an absolute path."""
         return value.expanduser().resolve()
+
+    @field_validator("database_filename")
+    @classmethod
+    def validate_database_filename(cls, value: str) -> str:
+        """Require a plain filename confined inside data_dir without path traversal."""
+        cleaned = value.strip()
+        if not cleaned or cleaned in {".", ".."}:
+            raise ValueError("database_filename must be a valid filename.")
+        if "/" in cleaned or "\\" in cleaned or Path(cleaned).name != cleaned:
+            raise ValueError("database_filename must not contain directory separators.")
+        return cleaned
+
+    @field_validator("ai_default_model")
+    @classmethod
+    def normalize_default_model(cls, value: str | None) -> str | None:
+        """Strip whitespace and reject blank model names when configured."""
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("ai_default_model must not be empty.")
+        return stripped
+
+    @model_validator(mode="after")
+    def validate_runtime_settings(self) -> Settings:
+        """Validate derived AI, storage, and conversation settings eagerly."""
+        ollama_config = self.to_ollama_config()
+        self.ollama_base_url = ollama_config.base_url
+        self.to_retry_policy()
+        self.to_database_config()
+        self.to_conversation_engine_config()
+        return self
+
+    def to_ollama_config(self) -> OllamaProviderConfig:
+        """Build validated local-only Ollama provider configuration."""
+        return OllamaProviderConfig(
+            base_url=self.ollama_base_url,
+            connect_timeout_seconds=self.ollama_connect_timeout_seconds,
+            read_timeout_seconds=self.ollama_read_timeout_seconds,
+        )
+
+    def to_retry_policy(self) -> RetryPolicy:
+        """Build validated default retry policy for AI provider execution."""
+        return RetryPolicy(max_attempts=self.ai_retry_max_attempts)
+
+    def to_database_config(self) -> DatabaseConfig:
+        """Build validated local SQLite database configuration under data_dir."""
+        return DatabaseConfig(db_path=self.data_dir / self.database_filename)
+
+    def to_conversation_engine_config(self) -> ConversationEngineConfig:
+        """Build validated ConversationEngine configuration."""
+        available = (
+            self.conversation_max_context_tokens - self.conversation_reserve_output_tokens
+        )
+        summary_cap = min(512, max(32, available // 4))
+        context_window = ContextWindowConfig(
+            max_context_tokens=self.conversation_max_context_tokens,
+            reserve_output_tokens=self.conversation_reserve_output_tokens,
+            max_summary_tokens=summary_cap,
+        )
+        return ConversationEngineConfig(
+            context_window=context_window,
+            auto_summarize=self.conversation_auto_summarize,
+            clarify_on_ambiguity=self.conversation_clarify_on_ambiguity,
+        )
 
 
 @lru_cache(maxsize=1)

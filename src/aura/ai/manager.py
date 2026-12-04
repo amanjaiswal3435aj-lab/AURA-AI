@@ -1,0 +1,588 @@
+"""Provider registry, model selection, execution orchestration, and lifecycle."""
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import TypeVar
+
+from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
+from aura.ai.contracts import (
+    GenerationRequest,
+    GenerationResponse,
+    StreamingChunk,
+    StructuredGenerationRequest,
+    StructuredGenerationResponse,
+)
+from aura.ai.exceptions import (
+    AIProviderError,
+    ModelNotFoundError,
+    ProviderConfigurationError,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+    UnsupportedProviderCapabilityError,
+)
+from aura.ai.provider import AIProvider
+from aura.ai.resilience import (
+    FallbackPolicy,
+    RetryPolicy,
+    is_transient_provider_error,
+)
+
+T = TypeVar("T")
+SleepFunc = Callable[[float], Awaitable[None]]
+
+
+class AIProviderManager:
+    """Manage providers, registered models, resilient execution, and resource cleanup.
+
+    Registration and selection are side-effect free. Providers are initialized
+    lazily only through explicit asynchronous methods.
+    """
+
+    _MODEL_CAPABILITIES = (
+        "text_generation",
+        "streaming",
+        "structured_output",
+    )
+
+    def __init__(
+        self,
+        *,
+        default_retry_policy: RetryPolicy | None = None,
+        default_fallback_policy: FallbackPolicy | None = None,
+        sleep: SleepFunc = asyncio.sleep,
+    ) -> None:
+        if default_retry_policy is not None and not isinstance(default_retry_policy, RetryPolicy):
+            raise ProviderConfigurationError("default_retry_policy must be a RetryPolicy.")
+        if default_fallback_policy is not None and not isinstance(
+            default_fallback_policy,
+            FallbackPolicy,
+        ):
+            raise ProviderConfigurationError("default_fallback_policy must be a FallbackPolicy.")
+
+        self._providers: dict[str, AIProvider] = {}
+        self._models: dict[tuple[str, str], ModelMetadata] = {}
+        self._initialization_locks: dict[str, asyncio.Lock] = {}
+        self._initialized: set[str] = set()
+        self._selected_model: tuple[str, str] | None = None
+        self._default_model: tuple[str, str] | None = None
+        self._default_retry_policy = default_retry_policy or RetryPolicy()
+        self._default_fallback_policy = default_fallback_policy or FallbackPolicy()
+        self._sleep = sleep
+
+    @property
+    def provider_ids(self) -> tuple[str, ...]:
+        """Return registered provider IDs in registration order."""
+        return tuple(self._providers)
+
+    @property
+    def selected_model(self) -> ModelMetadata | None:
+        """Return selected model metadata, if configured."""
+        if self._selected_model is None:
+            return None
+        return self._models[self._selected_model]
+
+    @property
+    def default_model(self) -> ModelMetadata | None:
+        """Return default model metadata, if configured."""
+        if self._default_model is None:
+            return None
+        return self._models[self._default_model]
+
+    @property
+    def default_retry_policy(self) -> RetryPolicy:
+        """Return the default retry policy applied to execution calls."""
+        return self._default_retry_policy
+
+    @property
+    def default_fallback_policy(self) -> FallbackPolicy:
+        """Return the default fallback policy applied to execution calls."""
+        return self._default_fallback_policy
+
+    def is_initialized(self, provider_id: str) -> bool:
+        """Return whether a provider initialized successfully."""
+        return provider_id in self._initialized
+
+    def register_provider(self, provider: AIProvider) -> None:
+        """Register a provider without initializing it."""
+        if not isinstance(provider, AIProvider):
+            raise ProviderConfigurationError("Object does not implement the AIProvider protocol.")
+
+        provider_id = provider.provider_id
+        if (
+            not isinstance(provider_id, str)
+            or not provider_id
+            or provider_id != provider_id.strip()
+        ):
+            raise ProviderConfigurationError(
+                "Provider ID must be a non-empty string without surrounding whitespace."
+            )
+
+        if provider_id in self._providers:
+            raise ProviderConfigurationError(f"Provider '{provider_id}' is already registered.")
+
+        capabilities = provider.capabilities
+        if not isinstance(capabilities, ProviderCapabilities):
+            raise ProviderConfigurationError(
+                f"Provider '{provider_id}' exposes invalid capabilities."
+            )
+
+        self._providers[provider_id] = provider
+        self._initialization_locks[provider_id] = asyncio.Lock()
+
+    def get_provider(self, provider_id: str) -> AIProvider:
+        """Return a registered provider."""
+        try:
+            return self._providers[provider_id]
+        except KeyError as exc:
+            raise ProviderConfigurationError(
+                f"Provider '{provider_id}' is not registered."
+            ) from exc
+
+    def register_model(self, metadata: ModelMetadata) -> None:
+        """Register model metadata for an existing provider."""
+        if not isinstance(metadata, ModelMetadata):
+            raise ProviderConfigurationError("Model registration requires ModelMetadata.")
+
+        provider = self.get_provider(metadata.provider_id)
+        key = (metadata.provider_id, metadata.model_id)
+
+        if key in self._models:
+            raise ProviderConfigurationError(
+                f"Model '{metadata.model_id}' is already registered "
+                f"for provider '{metadata.provider_id}'."
+            )
+
+        for capability in self._MODEL_CAPABILITIES:
+            model_supports = getattr(metadata.capabilities, capability)
+            provider_supports = getattr(provider.capabilities, capability)
+            if model_supports and not provider_supports:
+                raise ProviderConfigurationError(
+                    f"Model '{metadata.model_id}' declares unsupported "
+                    f"provider capability '{capability}'."
+                )
+
+        self._models[key] = metadata
+
+    def get_model(self, provider_id: str, model_id: str) -> ModelMetadata:
+        """Return metadata for a registered provider/model pair."""
+        key = (provider_id, model_id)
+        try:
+            return self._models[key]
+        except KeyError as exc:
+            raise ModelNotFoundError(
+                f"Model '{model_id}' is not registered for provider '{provider_id}'."
+            ) from exc
+
+    def list_models(
+        self,
+        provider_id: str | None = None,
+    ) -> tuple[ModelMetadata, ...]:
+        """List registered metadata without contacting a provider."""
+        if provider_id is not None:
+            self.get_provider(provider_id)
+
+        return tuple(
+            metadata
+            for metadata in self._models.values()
+            if provider_id is None or metadata.provider_id == provider_id
+        )
+
+    def select_model(self, provider_id: str, model_id: str) -> ModelMetadata:
+        """Select a registered model without initializing its provider."""
+        metadata = self.get_model(provider_id, model_id)
+        self._selected_model = (provider_id, model_id)
+        return metadata
+
+    def set_default_model(self, provider_id: str, model_id: str) -> ModelMetadata:
+        """Configure the default model without initializing its provider."""
+        metadata = self.get_model(provider_id, model_id)
+        self._default_model = (provider_id, model_id)
+        return metadata
+
+    def select_default_model(self) -> ModelMetadata:
+        """Select the configured default model."""
+        if self._default_model is None:
+            raise ProviderConfigurationError("No default model has been configured.")
+        provider_id, model_id = self._default_model
+        return self.select_model(provider_id, model_id)
+
+    async def initialize_provider(self, provider_id: str) -> None:
+        """Explicitly initialize a provider; concurrent calls are coalesced."""
+        provider = self.get_provider(provider_id)
+        lock = self._initialization_locks[provider_id]
+
+        async with lock:
+            if provider_id in self._initialized:
+                return
+
+            try:
+                await provider.initialize()
+            except asyncio.CancelledError:
+                raise
+            except AIProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderUnavailableError(
+                    f"Provider '{provider_id}' failed to initialize."
+                ) from exc
+
+            self._initialized.add(provider_id)
+
+    async def initialize_selected_provider(self) -> None:
+        """Explicitly initialize the provider for the selected model."""
+        if self._selected_model is None:
+            raise ProviderConfigurationError("No model has been selected.")
+        provider_id, _ = self._selected_model
+        await self.initialize_provider(provider_id)
+
+    def _resolve_target_provider(self, provider_id: str | None) -> str:
+        """Resolve an explicit provider ID or fall back to the selected model's provider."""
+        if provider_id is not None:
+            self.get_provider(provider_id)
+            return provider_id
+        if self._selected_model is None:
+            raise ProviderConfigurationError(
+                "No provider_id was supplied and no model has been selected."
+            )
+        return self._selected_model[0]
+
+    def _validate_capability(
+        self,
+        provider_id: str,
+        model_id: str,
+        capability: str,
+    ) -> tuple[AIProvider, ModelMetadata]:
+        """Verify that both the registered provider and model support a capability."""
+        provider = self.get_provider(provider_id)
+        metadata = self.get_model(provider_id, model_id)
+
+        if not getattr(provider.capabilities, capability) or not getattr(
+            metadata.capabilities,
+            capability,
+        ):
+            raise UnsupportedProviderCapabilityError(
+                f"Model '{provider_id}:{model_id}' does not support '{capability}'."
+            )
+        return provider, metadata
+
+    def _build_execution_plan(
+        self,
+        primary_provider_id: str,
+        primary_model_id: str,
+        capability: str,
+        fallback_policy: FallbackPolicy,
+    ) -> tuple[tuple[AIProvider, str], ...]:
+        """Build the validated primary + explicit fallback execution sequence."""
+        primary_provider, _ = self._validate_capability(
+            primary_provider_id,
+            primary_model_id,
+            capability,
+        )
+        plan: list[tuple[AIProvider, str]] = [(primary_provider, primary_model_id)]
+
+        if not fallback_policy.enabled:
+            return tuple(plan)
+
+        for target in fallback_policy.targets:
+            if (target.provider_id, target.model_id) == (primary_provider_id, primary_model_id):
+                continue
+            if (
+                target.provider_id != primary_provider_id
+                and not fallback_policy.allow_cross_provider
+            ):
+                raise ProviderConfigurationError(
+                    f"Cross-provider fallback to '{target.provider_id}:{target.model_id}' "
+                    "is blocked unless allow_cross_provider=True."
+                )
+            fallback_provider, _ = self._validate_capability(
+                target.provider_id,
+                target.model_id,
+                capability,
+            )
+            plan.append((fallback_provider, target.model_id))
+
+        return tuple(plan)
+
+    @staticmethod
+    def _validate_timeout(timeout_seconds: float | None) -> None:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ProviderConfigurationError("timeout_seconds must be positive.")
+
+    async def _run_with_timeout(
+        self,
+        operation: Callable[[], Awaitable[T]],
+        timeout_seconds: float | None,
+        provider_id: str,
+    ) -> T:
+        """Execute an async provider operation with an optional hard deadline."""
+        try:
+            if timeout_seconds is None:
+                return await operation()
+            async with asyncio.timeout(timeout_seconds):
+                return await operation()
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError as exc:
+            raise ProviderTimeoutError(
+                f"Provider '{provider_id}' exceeded timeout of {timeout_seconds}s."
+            ) from exc
+
+    async def _execute_with_resilience(
+        self,
+        plan: tuple[tuple[AIProvider, str], ...],
+        retry_policy: RetryPolicy,
+        timeout_seconds: float | None,
+        invoke: Callable[[AIProvider, str], Awaitable[T]],
+    ) -> T:
+        """Run an operation across primary and explicit fallback targets with bounded retries."""
+        last_error: AIProviderError | None = None
+
+        for target_index, (provider, model_id) in enumerate(plan):
+            for attempt in range(1, retry_policy.max_attempts + 1):
+                try:
+                    await self.initialize_provider(provider.provider_id)
+                    return await self._run_with_timeout(
+                        lambda p=provider, m=model_id: invoke(p, m),
+                        timeout_seconds,
+                        provider.provider_id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except AIProviderError as exc:
+                    if not is_transient_provider_error(exc):
+                        raise
+                    last_error = exc
+                    if attempt < retry_policy.max_attempts:
+                        delay = retry_policy.delay_for_retry(attempt)
+                        if delay > 0:
+                            await self._sleep(delay)
+                        continue
+                    # Exhausted retries for this target; advance to fallback if available.
+                    if target_index < len(plan) - 1:
+                        break
+                    raise
+
+        assert last_error is not None  # pragma: no cover
+        raise last_error
+
+    async def generate(
+        self,
+        request: GenerationRequest,
+        *,
+        provider_id: str | None = None,
+        retry_policy: RetryPolicy | None = None,
+        fallback_policy: FallbackPolicy | None = None,
+        timeout_seconds: float | None = None,
+    ) -> GenerationResponse:
+        """Execute text generation with bounded retries and optional safe fallback."""
+        self._validate_timeout(timeout_seconds)
+        resolved_provider_id = self._resolve_target_provider(provider_id)
+        active_retry = retry_policy or self._default_retry_policy
+        active_fallback = fallback_policy or self._default_fallback_policy
+        plan = self._build_execution_plan(
+            resolved_provider_id,
+            request.model_id,
+            "text_generation",
+            active_fallback,
+        )
+
+        async def _call(provider: AIProvider, model_id: str) -> GenerationResponse:
+            scoped_request = (
+                request
+                if model_id == request.model_id
+                else request.model_copy(update={"model_id": model_id})
+            )
+            return await provider.generate(scoped_request)
+
+        return await self._execute_with_resilience(
+            plan,
+            active_retry,
+            timeout_seconds,
+            _call,
+        )
+
+    async def generate_structured(
+        self,
+        request: StructuredGenerationRequest,
+        *,
+        provider_id: str | None = None,
+        retry_policy: RetryPolicy | None = None,
+        fallback_policy: FallbackPolicy | None = None,
+        timeout_seconds: float | None = None,
+    ) -> StructuredGenerationResponse:
+        """Execute structured generation with bounded retries and optional safe fallback."""
+        self._validate_timeout(timeout_seconds)
+        resolved_provider_id = self._resolve_target_provider(provider_id)
+        active_retry = retry_policy or self._default_retry_policy
+        active_fallback = fallback_policy or self._default_fallback_policy
+        plan = self._build_execution_plan(
+            resolved_provider_id,
+            request.model_id,
+            "structured_output",
+            active_fallback,
+        )
+
+        async def _call(provider: AIProvider, model_id: str) -> StructuredGenerationResponse:
+            scoped_request = (
+                request
+                if model_id == request.model_id
+                else request.model_copy(update={"model_id": model_id})
+            )
+            return await provider.generate_structured(scoped_request)
+
+        return await self._execute_with_resilience(
+            plan,
+            active_retry,
+            timeout_seconds,
+            _call,
+        )
+
+    def stream(
+        self,
+        request: GenerationRequest,
+        *,
+        provider_id: str | None = None,
+        retry_policy: RetryPolicy | None = None,
+        fallback_policy: FallbackPolicy | None = None,
+        timeout_seconds: float | None = None,
+    ) -> AsyncIterator[StreamingChunk]:
+        """Stream response chunks; retries/fallback apply only before the first chunk."""
+        self._validate_timeout(timeout_seconds)
+        resolved_provider_id = self._resolve_target_provider(provider_id)
+        active_retry = retry_policy or self._default_retry_policy
+        active_fallback = fallback_policy or self._default_fallback_policy
+        plan = self._build_execution_plan(
+            resolved_provider_id,
+            request.model_id,
+            "streaming",
+            active_fallback,
+        )
+        return self._stream_with_resilience(
+            request,
+            plan,
+            active_retry,
+            timeout_seconds,
+        )
+
+    async def _stream_with_resilience(
+        self,
+        request: GenerationRequest,
+        plan: tuple[tuple[AIProvider, str], ...],
+        retry_policy: RetryPolicy,
+        timeout_seconds: float | None,
+    ) -> AsyncIterator[StreamingChunk]:
+        """Yield streamed chunks; never retry or fail over after chunk 0 has been yielded."""
+        last_error: AIProviderError | None = None
+
+        for target_index, (provider, model_id) in enumerate(plan):
+            scoped_request = (
+                request
+                if model_id == request.model_id
+                else request.model_copy(update={"model_id": model_id})
+            )
+            for attempt in range(1, retry_policy.max_attempts + 1):
+                yielded_any = False
+                iterator: AsyncIterator[StreamingChunk] | None = None
+                try:
+                    await self.initialize_provider(provider.provider_id)
+                    iterator = provider.stream(scoped_request)
+
+                    if timeout_seconds is None:
+                        async for chunk in iterator:
+                            yielded_any = True
+                            yield chunk
+                    else:
+                        async with asyncio.timeout(timeout_seconds):
+                            async for chunk in iterator:
+                                yielded_any = True
+                                yield chunk
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError as exc:
+                    timeout_error = ProviderTimeoutError(
+                        f"Provider '{provider.provider_id}' exceeded timeout of {timeout_seconds}s."
+                    )
+                    if yielded_any:
+                        raise timeout_error from exc
+                    last_error = timeout_error
+                    if attempt < retry_policy.max_attempts:
+                        delay = retry_policy.delay_for_retry(attempt)
+                        if delay > 0:
+                            await self._sleep(delay)
+                        continue
+                    if target_index < len(plan) - 1:
+                        break
+                    raise timeout_error from exc
+                except AIProviderError as exc:
+                    if yielded_any or not is_transient_provider_error(exc):
+                        raise
+                    last_error = exc
+                    if attempt < retry_policy.max_attempts:
+                        delay = retry_policy.delay_for_retry(attempt)
+                        if delay > 0:
+                            await self._sleep(delay)
+                        continue
+                    if target_index < len(plan) - 1:
+                        break
+                    raise
+                finally:
+                    aclose = getattr(iterator, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
+
+        assert last_error is not None  # pragma: no cover
+        raise last_error
+
+    async def unload_provider(self, provider_id: str, model_id: str | None = None) -> None:
+        """Unload model(s) from an initialized provider when supported."""
+        provider = self.get_provider(provider_id)
+        if not provider.capabilities.model_unloading:
+            raise UnsupportedProviderCapabilityError(
+                f"Provider '{provider_id}' does not support model unloading."
+            )
+        if provider_id not in self._initialized:
+            return
+        await provider.unload(model_id)
+
+    async def close_provider(self, provider_id: str) -> None:
+        """Close one registered provider and clear its initialized state."""
+        provider = self.get_provider(provider_id)
+        lock = self._initialization_locks[provider_id]
+
+        async with lock:
+            try:
+                await provider.close()
+            finally:
+                self._initialized.discard(provider_id)
+
+    async def close_all(self) -> None:
+        """Close all registered providers, reporting aggregated errors without skipping cleanup."""
+        failures: list[tuple[str, Exception]] = []
+
+        for provider_id in reversed(self.provider_ids):
+            try:
+                await self.close_provider(provider_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures.append((provider_id, exc))
+
+        if failures:
+            details = "; ".join(f"{pid}: {err}" for pid, err in failures)
+            raise ProviderUnavailableError(
+                f"Failed to close {len(failures)} AI provider(s): {details}"
+            )
+
+    @property
+    def name(self) -> str:
+        """Return the unique application lifecycle component name."""
+        return "ai_provider_manager"
+
+    async def start(self) -> None:
+        """Participate in application startup without eagerly initializing providers."""
+        return None
+
+    async def stop(self) -> None:
+        """Shut down all registered AI providers during application shutdown."""
+        await self.close_all()
