@@ -4,7 +4,7 @@ import asyncio
 import logging
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TypeVar
 
 from aura.agent.audit import AuditRepository
@@ -405,9 +405,14 @@ async def _run_application(
 
     return 0
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Initialize and execute AURA in headless or PySide6 desktop GUI mode."""
+    args = tuple(argv) if argv is not None else ()
+    if "--gui" in args:
+        from aura.ui.runner import run_desktop_app
 
-def main() -> int:
-    """Initialize and execute the AURA application."""
+        return run_desktop_app()
+
     logger: logging.Logger | None = None
 
     try:
