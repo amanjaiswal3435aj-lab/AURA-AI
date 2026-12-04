@@ -1,6 +1,7 @@
 """Rolling checkpointed conversation summarization for bounded context windows."""
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -19,7 +20,9 @@ from aura.conversation.context import (
 )
 from aura.conversation.contracts import ConversationMessage, ConversationRecord
 from aura.conversation.exceptions import InvalidConversationDataError
-from aura.storage.repositories import ConversationRepository
+
+if TYPE_CHECKING:
+    from aura.storage.repositories import ConversationRepository
 
 _SUMMARY_SYSTEM_PROMPT = (
     "You maintain a concise, factual rolling summary of a conversation for AURA AI. "

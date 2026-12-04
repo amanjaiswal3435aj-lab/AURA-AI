@@ -110,20 +110,15 @@ Status: Complete — 2026-12-04.
 - [x] M4.4 — `ConversationEngine` (`LifecycleComponent`) with non-streamed & streamed turns, per-conversation locking, cancellation safety, and automatic summarization.
 - [x] M4.5 — `Settings` storage/conversation configuration, `Application` lifecycle integration, restart-persistence tests, and documentation.
 
-## Phase 5 — Agent and Tool Engine
+## Phase 5 — Agent Architecture and Tool Calling
 
-Status: Pending.
+Status: Complete — 2026-12-04.
 
-- Task planning.
-- Task decomposition.
-- Tool registry.
-- Tool schemas.
-- Tool selection.
-- Tool execution.
-- Permission validation.
-- Approval management.
-- Result verification.
-- Execution limits.
+- [x] M5.1 — `ToolRegistry`, `ToolMetadata`, `ToolRiskLevel`, `StrictToolModel` (`extra="forbid"`), and input/output schema validation (`src/aura/tools/`).
+- [x] M5.2 — Deterministic `PolicyEngine`, `ApprovalRequest`/`ApprovalHandler`, `ExecutionLimits`, Alembic migration `0002_audit_records`, and redacted SQLite `AuditRepository`.
+- [x] M5.3 — `ToolExecutor` enforcing dual-pass policy checks, approval gates, timeouts, idempotent-only retries, output size bounding, and guaranteed audit persistence.
+- [x] M5.4 — `TaskInterpreter`, `PlanningEngine` (deterministic + validated structured LLM mode), and `AgentEngine` (`LifecycleComponent`) with progress tracking and grounded reporting.
+- [x] M5.5 — Approved-directory read-only tools (`search_files`, `read_text_file`), `Settings` & `Application` wiring, end-to-end roadmap verification, and documentation.
 
 ## Phase 6 — Desktop Interface
 

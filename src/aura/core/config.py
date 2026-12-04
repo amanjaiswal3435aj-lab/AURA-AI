@@ -1,13 +1,16 @@
 """Validated application settings for AURA AI."""
 
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from aura.agent.engine import AgentEngineConfig
+from aura.agent.policy import ExecutionLimits, PolicyConfig
 from aura.ai.providers.ollama.config import OllamaProviderConfig
 from aura.ai.resilience import RetryPolicy
 from aura.conversation.context import ContextWindowConfig
@@ -53,6 +56,13 @@ class Settings(BaseSettings):
     conversation_auto_summarize: bool = True
     conversation_clarify_on_ambiguity: bool = True
 
+    agent_approved_directories: Annotated[tuple[Path, ...], NoDecode] = ()
+    agent_max_steps_per_task: int = Field(default=10, ge=1, le=50)
+    agent_max_tool_calls_per_task: int = Field(default=12, ge=1, le=100)
+    agent_max_retries_per_tool_call: int = Field(default=2, ge=0, le=5)
+    agent_use_llm_planner: bool = False
+    agent_use_llm_synthesis: bool = True
+
     @field_validator("data_dir")
     @classmethod
     def normalize_data_dir(cls, value: Path) -> Path:
@@ -81,14 +91,43 @@ class Settings(BaseSettings):
             raise ValueError("ai_default_model must not be empty.")
         return stripped
 
+    @field_validator("agent_approved_directories", mode="before")
+    @classmethod
+    def parse_approved_directories(cls, value: Any) -> tuple[Path, ...]:
+        """Accept semicolon-separated env strings, JSON arrays, or Path sequences."""
+        if value is None or value == "":
+            return ()
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("agent_approved_directories JSON must be a list.")
+                items = [str(item).strip() for item in parsed if str(item).strip()]
+            else:
+                items = [part.strip() for part in stripped.split(";") if part.strip()]
+            return tuple(Path(item).expanduser().resolve() for item in items)
+        if isinstance(value, (list, tuple, set)):
+            return tuple(
+                Path(item).expanduser().resolve()
+                for item in value
+                if str(item).strip()
+            )
+        raise ValueError("agent_approved_directories must be a sequence of paths or string.")
+
     @model_validator(mode="after")
     def validate_runtime_settings(self) -> Settings:
-        """Validate derived AI, storage, and conversation settings eagerly."""
+        """Validate derived AI, storage, conversation, and agent settings eagerly."""
         ollama_config = self.to_ollama_config()
         self.ollama_base_url = ollama_config.base_url
         self.to_retry_policy()
         self.to_database_config()
         self.to_conversation_engine_config()
+        self.to_policy_config()
+        self.to_execution_limits()
+        self.to_agent_engine_config()
         return self
 
     def to_ollama_config(self) -> OllamaProviderConfig:
@@ -122,6 +161,25 @@ class Settings(BaseSettings):
             context_window=context_window,
             auto_summarize=self.conversation_auto_summarize,
             clarify_on_ambiguity=self.conversation_clarify_on_ambiguity,
+        )
+
+    def to_policy_config(self) -> PolicyConfig:
+        """Build deterministic PolicyConfig with configured approved directories."""
+        return PolicyConfig(approved_directories=self.agent_approved_directories)
+
+    def to_execution_limits(self) -> ExecutionLimits:
+        """Build bounded ExecutionLimits for agent task orchestration."""
+        return ExecutionLimits(
+            max_steps_per_task=self.agent_max_steps_per_task,
+            max_tool_calls_per_task=self.agent_max_tool_calls_per_task,
+            max_retries_per_tool_call=self.agent_max_retries_per_tool_call,
+        )
+
+    def to_agent_engine_config(self) -> AgentEngineConfig:
+        """Build validated AgentEngine configuration."""
+        return AgentEngineConfig(
+            use_llm_planner=self.agent_use_llm_planner,
+            use_llm_synthesis=self.agent_use_llm_synthesis,
         )
 
 

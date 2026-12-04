@@ -7,6 +7,10 @@ import traceback
 from collections.abc import Callable
 from typing import TypeVar
 
+from aura.agent.audit import AuditRepository
+from aura.agent.engine import AgentEngine
+from aura.agent.executor import ToolExecutor
+from aura.agent.policy import PolicyEngine
 from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
 from aura.ai.manager import AIProviderManager
 from aura.ai.providers.ollama import OllamaProvider
@@ -25,6 +29,8 @@ from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
+from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
+from aura.tools.registry import ToolRegistry
 
 T = TypeVar("T")
 
@@ -82,8 +88,6 @@ class Application:
         self._registered_component_ids.add(id(self._event_bus))
 
         # State Manager depends on the Event Bus.
-        # Register it immediately after the Event Bus so lifecycle ordering
-        # guarantees that the Event Bus starts first and stops last.
         self._state_manager = StateManager(self._event_bus)
         self._services.register_instance(StateManager, self._state_manager)
         self._component_service_keys.add(StateManager)
@@ -92,8 +96,6 @@ class Application:
         self._registered_component_ids.add(id(self._state_manager))
 
         # Session Manager depends on the shared Event Bus.
-        # It starts after StateManager and stops before StateManager,
-        # allowing session closure events during application shutdown.
         self._session_manager = SessionManager(self._event_bus)
         self._services.register_instance(SessionManager, self._session_manager)
         self._component_service_keys.add(SessionManager)
@@ -101,8 +103,7 @@ class Application:
         self._lifecycle.register(self._session_manager)
         self._registered_component_ids.add(id(self._session_manager))
 
-        # Local SQLite database starts before ConversationEngine and TaskManager,
-        # and stops after them so persistence remains available during shutdown.
+        # Local SQLite database starts before ConversationEngine, AgentEngine, and TaskManager.
         self._database_manager = DatabaseManager(settings.to_database_config())
         self._services.register_instance(DatabaseManager, self._database_manager)
         self._component_service_keys.add(DatabaseManager)
@@ -116,9 +117,10 @@ class Application:
             self._conversation_repository,
         )
 
-        # AI Provider Manager is registered before ConversationEngine and TaskManager
-        # so in-flight turns and tasks finish draining before provider clients close.
-        # Provider initialization remains strictly lazy.
+        self._audit_repository = AuditRepository(self._database_manager)
+        self._services.register_instance(AuditRepository, self._audit_repository)
+
+        # AI Provider Manager stays strictly lazy until a request is issued.
         self._ai_manager = AIProviderManager(
             default_retry_policy=settings.to_retry_policy(),
         )
@@ -161,8 +163,42 @@ class Application:
         self._lifecycle.register(self._conversation_engine)
         self._registered_component_ids.add(id(self._conversation_engine))
 
+        # Controlled Agent Architecture: ToolRegistry, PolicyEngine, ToolExecutor, AgentEngine.
+        self._tool_registry = ToolRegistry()
+        self._tool_registry.register(
+            SearchFilesTool(settings.agent_approved_directories)
+        )
+        self._tool_registry.register(
+            ReadTextFileTool(settings.agent_approved_directories)
+        )
+        self._services.register_instance(ToolRegistry, self._tool_registry)
+
+        self._policy_engine = PolicyEngine(settings.to_policy_config())
+        self._services.register_instance(PolicyEngine, self._policy_engine)
+
+        execution_limits = settings.to_execution_limits()
+        self._tool_executor = ToolExecutor(
+            registry=self._tool_registry,
+            policy_engine=self._policy_engine,
+            audit_repository=self._audit_repository,
+            limits=execution_limits,
+        )
+        self._services.register_instance(ToolExecutor, self._tool_executor)
+
+        self._agent_engine = AgentEngine(
+            executor=self._tool_executor,
+            ai_manager=self._ai_manager,
+            limits=execution_limits,
+            config=settings.to_agent_engine_config(),
+        )
+        self._services.register_instance(AgentEngine, self._agent_engine)
+        self._component_service_keys.add(AgentEngine)
+
+        self._lifecycle.register(self._agent_engine)
+        self._registered_component_ids.add(id(self._agent_engine))
+
         # Task Manager starts last among core components and stops first,
-        # preserving database, provider, and conversation services during draining.
+        # preserving database, provider, conversation, and agent services during draining.
         self._task_manager = TaskManager(self._event_bus, self._session_manager)
         self._services.register_instance(TaskManager, self._task_manager)
         self._component_service_keys.add(TaskManager)
@@ -201,6 +237,11 @@ class Application:
         return self._conversation_repository
 
     @property
+    def audit_repository(self) -> AuditRepository:
+        """Return the application's Audit Repository."""
+        return self._audit_repository
+
+    @property
     def ai_manager(self) -> AIProviderManager:
         """Return the application's shared AI Provider Manager."""
         return self._ai_manager
@@ -209,6 +250,26 @@ class Application:
     def conversation_engine(self) -> ConversationEngine:
         """Return the application's shared Conversation Engine."""
         return self._conversation_engine
+
+    @property
+    def tool_registry(self) -> ToolRegistry:
+        """Return the application's Tool Registry."""
+        return self._tool_registry
+
+    @property
+    def policy_engine(self) -> PolicyEngine:
+        """Return the application's deterministic Policy Engine."""
+        return self._policy_engine
+
+    @property
+    def tool_executor(self) -> ToolExecutor:
+        """Return the application's controlled Tool Executor."""
+        return self._tool_executor
+
+    @property
+    def agent_engine(self) -> AgentEngine:
+        """Return the application's shared Agent Engine."""
+        return self._agent_engine
 
     @property
     def task_manager(self) -> TaskManager:

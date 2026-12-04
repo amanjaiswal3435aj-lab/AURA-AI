@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -35,7 +36,9 @@ from aura.conversation.summarizer import (
     SummarizationConfig,
     SummaryUpdateResult,
 )
-from aura.storage.repositories import ConversationRepository
+
+if TYPE_CHECKING:
+    from aura.storage.repositories import ConversationRepository
 
 _DEFAULT_SYSTEM_PROMPT = (
     "You are AURA AI (Autonomous Utility and Reasoning Assistant), a local-first "
