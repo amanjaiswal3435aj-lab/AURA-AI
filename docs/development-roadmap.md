@@ -102,15 +102,13 @@ Status: Complete — 2026-12-04.
 
 ## Phase 4 — Conversation Engine
 
-Status: Pending.
+Status: Complete — 2026-12-04.
 
-- Conversation management.
-- Message history.
-- Context management.
-- Session persistence.
-- Conversation summarization.
-- Follow-up understanding.
-- Streaming responses.
+- [x] M4.1 — SQLite + SQLAlchemy `DatabaseManager` (WAL, FK cascades), Alembic baseline migration `0001_initial_conversations`, immutable contracts, and async `ConversationRepository` (CRUD, search, deletion).
+- [x] M4.2 — Token-budgeted `ContextWindowBuilder` and checkpointed rolling `ConversationSummarizer`.
+- [x] M4.3 — Configurable `ResponsePreferences` and deterministic `TurnAnalyzer` (follow-up grounding, advisory intent classification, ambiguity & clarification detection).
+- [x] M4.4 — `ConversationEngine` (`LifecycleComponent`) with non-streamed & streamed turns, per-conversation locking, cancellation safety, and automatic summarization.
+- [x] M4.5 — `Settings` storage/conversation configuration, `Application` lifecycle integration, restart-persistence tests, and documentation.
 
 ## Phase 5 — Agent and Tool Engine
 

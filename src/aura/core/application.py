@@ -10,6 +10,7 @@ from typing import TypeVar
 from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
 from aura.ai.manager import AIProviderManager
 from aura.ai.providers.ollama import OllamaProvider
+from aura.conversation.engine import ConversationEngine
 from aura.core.config import Settings, get_settings
 from aura.core.event_bus import EventBus
 from aura.core.lifecycle import (
@@ -22,6 +23,8 @@ from aura.core.service_registry import ServiceRegistry
 from aura.core.session_manager import SessionManager
 from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
+from aura.storage.database import DatabaseManager
+from aura.storage.repositories import ConversationRepository
 
 T = TypeVar("T")
 
@@ -98,8 +101,23 @@ class Application:
         self._lifecycle.register(self._session_manager)
         self._registered_component_ids.add(id(self._session_manager))
 
-        # AI Provider Manager is registered before TaskManager so in-flight
-        # tasks finish draining before AI provider clients are closed.
+        # Local SQLite database starts before ConversationEngine and TaskManager,
+        # and stops after them so persistence remains available during shutdown.
+        self._database_manager = DatabaseManager(settings.to_database_config())
+        self._services.register_instance(DatabaseManager, self._database_manager)
+        self._component_service_keys.add(DatabaseManager)
+
+        self._lifecycle.register(self._database_manager)
+        self._registered_component_ids.add(id(self._database_manager))
+
+        self._conversation_repository = ConversationRepository(self._database_manager)
+        self._services.register_instance(
+            ConversationRepository,
+            self._conversation_repository,
+        )
+
+        # AI Provider Manager is registered before ConversationEngine and TaskManager
+        # so in-flight turns and tasks finish draining before provider clients close.
         # Provider initialization remains strictly lazy.
         self._ai_manager = AIProviderManager(
             default_retry_policy=settings.to_retry_policy(),
@@ -131,9 +149,20 @@ class Application:
         self._lifecycle.register(self._ai_manager)
         self._registered_component_ids.add(id(self._ai_manager))
 
-        # Task Manager depends on both EventBus and SessionManager. It starts
-        # after AIProviderManager and stops before it, preserving provider
-        # availability during task cancellation and draining.
+        # Conversation Engine depends on ConversationRepository and AIProviderManager.
+        self._conversation_engine = ConversationEngine(
+            repository=self._conversation_repository,
+            ai_manager=self._ai_manager,
+            config=settings.to_conversation_engine_config(),
+        )
+        self._services.register_instance(ConversationEngine, self._conversation_engine)
+        self._component_service_keys.add(ConversationEngine)
+
+        self._lifecycle.register(self._conversation_engine)
+        self._registered_component_ids.add(id(self._conversation_engine))
+
+        # Task Manager starts last among core components and stops first,
+        # preserving database, provider, and conversation services during draining.
         self._task_manager = TaskManager(self._event_bus, self._session_manager)
         self._services.register_instance(TaskManager, self._task_manager)
         self._component_service_keys.add(TaskManager)
@@ -162,9 +191,24 @@ class Application:
         return self._session_manager
 
     @property
+    def database_manager(self) -> DatabaseManager:
+        """Return the application's local SQLite Database Manager."""
+        return self._database_manager
+
+    @property
+    def conversation_repository(self) -> ConversationRepository:
+        """Return the application's Conversation Repository."""
+        return self._conversation_repository
+
+    @property
     def ai_manager(self) -> AIProviderManager:
         """Return the application's shared AI Provider Manager."""
         return self._ai_manager
+
+    @property
+    def conversation_engine(self) -> ConversationEngine:
+        """Return the application's shared Conversation Engine."""
+        return self._conversation_engine
 
     @property
     def task_manager(self) -> TaskManager:
