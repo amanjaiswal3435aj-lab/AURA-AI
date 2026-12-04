@@ -1,0 +1,64 @@
+"""Desktop application launcher wiring QApplication, AsyncBackendBridge, and MainWindow."""
+
+import logging
+import sys
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+
+from aura.core.application import Application
+from aura.core.config import Settings, get_settings
+from aura.core.logging import configure_logging
+from aura.ui.bridge import AsyncBackendBridge
+from aura.ui.main_window import MainWindow
+
+
+def run_desktop_app(
+    *,
+    settings: Settings | None = None,
+    logger: logging.Logger | None = None,
+    enable_tray: bool = True,
+    auto_close_ms: int | None = None,
+) -> int:
+    """Boot AURA's PySide6 desktop interface and shut down cleanly on exit."""
+    resolved_settings = settings or get_settings()
+    resolved_logger = logger or configure_logging(resolved_settings)
+
+    existing_qt = QApplication.instance()
+    qt_app = (
+        existing_qt
+        if isinstance(existing_qt, QApplication)
+        else QApplication(sys.argv)
+    )
+    qt_app.setApplicationName(resolved_settings.app_name)
+
+    application = Application(resolved_settings, resolved_logger)
+    bridge = AsyncBackendBridge(application)
+    window: MainWindow | None = None
+
+    try:
+        bridge.start()
+        window = MainWindow(bridge, enable_tray=enable_tray)
+        tray_active = enable_tray and window.tray_controller.is_available
+        qt_app.setQuitOnLastWindowClosed(not tray_active)
+        window.quit_requested.connect(qt_app.quit)
+
+        window.initialize_state()
+        window.show()
+
+        if auto_close_ms is not None:
+            QTimer.singleShot(max(1, auto_close_ms), window.force_quit)
+
+        return int(qt_app.exec())
+    except Exception:
+        resolved_logger.exception("AURA desktop GUI failed")
+        return 1
+    finally:
+        if window is not None:
+            window.force_quit()
+        bridge.stop()
+
+
+def main() -> int:
+    """Console/GUI script entry point for `aura-gui`."""
+    return run_desktop_app()

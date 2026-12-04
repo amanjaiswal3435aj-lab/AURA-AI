@@ -120,18 +120,15 @@ Status: Complete — 2026-12-04.
 - [x] M5.4 — `TaskInterpreter`, `PlanningEngine` (deterministic + validated structured LLM mode), and `AgentEngine` (`LifecycleComponent`) with progress tracking and grounded reporting.
 - [x] M5.5 — Approved-directory read-only tools (`search_files`, `read_text_file`), `Settings` & `Application` wiring, end-to-end roadmap verification, and documentation.
 
-## Phase 6 — Desktop Interface
+## Phase 6 — Desktop Application Interface
 
-Status: Pending.
+Status: Complete — 2026-12-05.
 
-- PySide6 main window.
-- Chat interface.
-- Conversation history.
-- Settings.
-- Model selector.
-- Memory dashboard.
-- Approval interface.
-- System tray.
+- [x] M6.1 — PySide6 integration, non-blocking `AsyncBackendBridge`, thread-safe `DesktopApprovalBridge`, and Dark/Light `ThemeManager`.
+- [x] M6.2 — `MainWindow` shell, `ConversationSidebar`, streaming `ChatWorkspace` with UTF-8 attachments, `ModelSelectorBar`, and `VoiceControlsWidget`.
+- [x] M6.3 — `TaskProgressView`, filterable `ToolHistoryView`, `MemoryDashboardView`, and `AutomationDashboardView`.
+- [x] M6.4 — Fail-closed `ApprovalDialog`, `SettingsPage`, `NotificationManager`, and `SystemTrayController`.
+- [x] M6.5 — Desktop launcher (`python -m aura --gui` / `aura-gui`), headless Qt end-to-end tests, and `docs/desktop-interface.md`.
 
 ## Phase 7 — Windows Automation
 

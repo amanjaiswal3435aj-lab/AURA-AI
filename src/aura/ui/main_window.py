@@ -1,0 +1,896 @@
+"""Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
+
+from pathlib import Path
+from uuid import UUID
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QSplitter,
+    QStackedWidget,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from aura.agent.audit import AuditRecord
+from aura.agent.engine import AgentExecutionResult, AgentProgressEvent
+from aura.agent.policy import ApprovalRequest, ExecutionLimits
+from aura.conversation.contracts import (
+    ConversationMessage,
+    ConversationRecord,
+    ConversationSearchHit,
+)
+from aura.conversation.engine import ConversationStreamEvent
+from aura.core.config import Settings
+from aura.tools.contracts import ToolExecutionStatus, ToolMetadata
+from aura.ui.approval_bridge import DesktopApprovalBridge
+from aura.ui.bridge import AsyncBackendBridge, AsyncTaskHandle, ProgressEmitter
+from aura.ui.theme import ThemeManager, ThemeMode
+from aura.ui.tray import SystemTrayController, create_default_aura_icon
+from aura.ui.widgets.approval_dialog import ApprovalDialog
+from aura.ui.widgets.automation_dashboard import AutomationDashboardView
+from aura.ui.widgets.chat_workspace import ChatWorkspace
+from aura.ui.widgets.memory_dashboard import MemoryDashboardView
+from aura.ui.widgets.model_selector import ModelSelectorBar, fetch_available_models
+from aura.ui.widgets.notifications import (
+    NotificationBanner,
+    NotificationItem,
+    NotificationManager,
+)
+from aura.ui.widgets.settings_page import DesktopPreferences, SettingsPage
+from aura.ui.widgets.sidebar import ConversationSidebar
+from aura.ui.widgets.task_progress_view import TaskProgressView
+from aura.ui.widgets.tool_history_view import ToolHistoryView
+
+_NAV_PAGES: tuple[tuple[str, str], ...] = (
+    ("chat", "Chat"),
+    ("tasks", "Task Progress"),
+    ("history", "Tool History"),
+    ("memory", "Memory"),
+    ("automation", "Automation"),
+    ("settings", "Settings"),
+)
+
+
+class MainWindow(QMainWindow):
+    """Non-blocking desktop GUI window wired to AURA via AsyncBackendBridge."""
+
+    agent_progress_received = Signal(object)
+    agent_run_finished = Signal(object)
+    conversation_updated = Signal(object)
+    notification_requested = Signal(str, str)
+    quit_requested = Signal()
+
+    def __init__(
+        self,
+        bridge: AsyncBackendBridge,
+        *,
+        theme_manager: ThemeManager | None = None,
+        approval_bridge: DesktopApprovalBridge | None = None,
+        enable_tray: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._bridge = bridge
+        self._theme_manager = theme_manager or ThemeManager(ThemeMode.DARK, parent=self)
+        self._approval_bridge = approval_bridge or DesktopApprovalBridge(parent=self)
+        self._preferences = DesktopPreferences(
+            theme_mode=self._theme_manager.mode,
+            minimize_to_tray=enable_tray,
+        )
+        self._enable_tray = enable_tray
+        self._force_closing = False
+        self._active_conversation_id: UUID | None = None
+        self._active_session_id: UUID | None = None
+        self._active_task_handle: AsyncTaskHandle | None = None
+        self._active_approval_dialog: ApprovalDialog | None = None
+        self._page_widgets: dict[str, QWidget] = {}
+        self._page_keys: list[str] = []
+
+        self.setWindowTitle("AURA AI — Autonomous Utility and Reasoning Assistant")
+        self.setWindowIcon(create_default_aura_icon())
+        self.resize(1220, 780)
+
+        self._tray = SystemTrayController(parent=self)
+        self._build_ui()
+        self._connect_signals()
+        self._theme_manager.set_theme(self._theme_manager.mode, target=self)
+        self._model_bar.set_theme_label(self._theme_manager.mode.value)
+        if self._enable_tray:
+            self._tray.show()
+
+    @property
+    def bridge(self) -> AsyncBackendBridge:
+        """Return the AsyncBackendBridge backing this window."""
+        return self._bridge
+
+    @property
+    def theme_manager(self) -> ThemeManager:
+        """Return active ThemeManager."""
+        return self._theme_manager
+
+    @property
+    def approval_bridge(self) -> DesktopApprovalBridge:
+        """Return thread-safe DesktopApprovalBridge."""
+        return self._approval_bridge
+
+    @property
+    def active_approval_dialog(self) -> ApprovalDialog | None:
+        """Return the currently open modeless ApprovalDialog, if any."""
+        return self._active_approval_dialog
+
+    @property
+    def sidebar(self) -> ConversationSidebar:
+        """Return the ConversationSidebar widget."""
+        return self._sidebar
+
+    @property
+    def chat_workspace(self) -> ChatWorkspace:
+        """Return the ChatWorkspace widget."""
+        return self._chat_workspace
+
+    @property
+    def model_bar(self) -> ModelSelectorBar:
+        """Return the top ModelSelectorBar widget."""
+        return self._model_bar
+
+    @property
+    def task_progress_view(self) -> TaskProgressView:
+        """Return the TaskProgressView dashboard."""
+        return self._task_progress_view
+
+    @property
+    def tool_history_view(self) -> ToolHistoryView:
+        """Return the ToolHistoryView dashboard."""
+        return self._tool_history_view
+
+    @property
+    def memory_dashboard(self) -> MemoryDashboardView:
+        """Return the MemoryDashboardView dashboard."""
+        return self._memory_dashboard
+
+    @property
+    def automation_dashboard(self) -> AutomationDashboardView:
+        """Return the AutomationDashboardView dashboard."""
+        return self._automation_dashboard
+
+    @property
+    def settings_page(self) -> SettingsPage:
+        """Return the SettingsPage view."""
+        return self._settings_page
+
+    @property
+    def notification_manager(self) -> NotificationManager:
+        """Return the in-app and tray NotificationManager."""
+        return self._notification_manager
+
+    @property
+    def tray_controller(self) -> SystemTrayController:
+        """Return the SystemTrayController."""
+        return self._tray
+
+    @property
+    def active_conversation_id(self) -> UUID | None:
+        """Return currently open conversation UUID, if any."""
+        return self._active_conversation_id
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self._model_bar = ModelSelectorBar()
+        root_layout.addWidget(self._model_bar)
+
+        self._notification_banner = NotificationBanner()
+        self._notification_manager = NotificationManager(
+            self._notification_banner,
+            enabled=self._preferences.notifications_enabled,
+            parent=self,
+        )
+        root_layout.addWidget(self._notification_banner)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.HLine)
+        root_layout.addWidget(divider)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self._nav_list = QListWidget()
+        self._nav_list.setFixedWidth(168)
+        self._pages = QStackedWidget()
+
+        self._sidebar = ConversationSidebar()
+        self._chat_workspace = ChatWorkspace()
+        self._task_progress_view = TaskProgressView()
+        self._tool_history_view = ToolHistoryView()
+        self._memory_dashboard = MemoryDashboardView()
+        self._automation_dashboard = AutomationDashboardView()
+        self._settings_page = SettingsPage(initial_preferences=self._preferences)
+
+        chat_splitter = QSplitter(Qt.Orientation.Horizontal)
+        chat_splitter.addWidget(self._sidebar)
+        chat_splitter.addWidget(self._chat_workspace)
+        chat_splitter.setStretchFactor(0, 0)
+        chat_splitter.setStretchFactor(1, 1)
+        chat_splitter.setSizes([270, 780])
+
+        page_map: dict[str, QWidget] = {
+            "chat": chat_splitter,
+            "tasks": self._task_progress_view,
+            "history": self._tool_history_view,
+            "memory": self._memory_dashboard,
+            "automation": self._automation_dashboard,
+            "settings": self._settings_page,
+        }
+
+        for key, title in _NAV_PAGES:
+            item = QListWidgetItem(title)
+            item.setData(int(Qt.ItemDataRole.UserRole), key)
+            self._nav_list.addItem(item)
+            self._page_keys.append(key)
+            widget = page_map[key]
+            self._page_widgets[key] = widget
+            self._pages.addWidget(widget)
+
+        self._nav_list.setCurrentRow(0)
+        body.addWidget(self._nav_list)
+        body.addWidget(self._pages, 1)
+        root_layout.addLayout(body, 1)
+
+        self.setCentralWidget(central)
+        status_bar = QStatusBar()
+        status_bar.showMessage("Ready")
+        self.setStatusBar(status_bar)
+
+    def _connect_signals(self) -> None:
+        self._nav_list.currentRowChanged.connect(self._on_nav_changed)
+        self._model_bar.model_selected.connect(self._on_model_selected)
+        self._model_bar.refresh_requested.connect(lambda: self.refresh_models(refresh=True))
+        self._model_bar.theme_toggle_requested.connect(self._on_toggle_theme)
+
+        self._sidebar.new_conversation_requested.connect(self.create_new_conversation)
+        self._sidebar.conversation_selected.connect(self.load_conversation)
+        self._sidebar.delete_conversation_requested.connect(self.delete_conversation)
+        self._sidebar.search_requested.connect(self.search_conversations)
+
+        self._chat_workspace.send_requested.connect(self._on_send_requested)
+        self._chat_workspace.cancel_requested.connect(self.cancel_active_task)
+        self._chat_workspace.attachment_error.connect(self._show_error)
+
+        self.agent_progress_received.connect(self._task_progress_view.update_progress)
+        self.agent_run_finished.connect(self._task_progress_view.set_result)
+        self.agent_run_finished.connect(lambda _res: self.refresh_tool_history())
+
+        self._tool_history_view.refresh_requested.connect(self._on_tool_history_filter)
+        self._memory_dashboard.refresh_requested.connect(self.refresh_memory_dashboard)
+        self._memory_dashboard.search_requested.connect(self.search_memory_dashboard)
+        self._automation_dashboard.refresh_requested.connect(self.refresh_automation_dashboard)
+        self._automation_dashboard.run_task_requested.connect(self._launch_from_automation)
+
+        self._settings_page.preferences_applied.connect(self._apply_preferences)
+        self._approval_bridge.approval_requested.connect(self._on_approval_requested)
+        self.notification_requested.connect(self._handle_notification_request)
+        self._notification_manager.notification_emitted.connect(self._forward_to_tray)
+
+        self._tray.restore_requested.connect(self.restore_from_tray)
+        self._tray.new_chat_requested.connect(self._tray_new_chat)
+        self._tray.toggle_theme_requested.connect(self._on_toggle_theme)
+        self._tray.quit_requested.connect(self.force_quit)
+
+    def set_page(self, page_key: str, widget: QWidget) -> None:
+        """Replace a navigation page widget cleanly by key."""
+        if page_key not in self._page_widgets:
+            raise KeyError(f"Unknown navigation page '{page_key}'.")
+        old_widget = self._page_widgets[page_key]
+        idx = self._pages.indexOf(old_widget)
+        self._pages.removeWidget(old_widget)
+        old_widget.deleteLater()
+        self._pages.insertWidget(idx, widget)
+        self._page_widgets[page_key] = widget
+        if self._nav_list.currentRow() == idx:
+            self._pages.setCurrentIndex(idx)
+
+    def select_page(self, page_key: str) -> None:
+        """Navigate to one page by key."""
+        if page_key in self._page_keys:
+            idx = self._page_keys.index(page_key)
+            self._nav_list.setCurrentRow(idx)
+
+    def _on_nav_changed(self, row: int) -> None:
+        if 0 <= row < self._pages.count():
+            self._pages.setCurrentIndex(row)
+            key = self._page_keys[row]
+            if self._bridge.is_running:
+                if key == "history":
+                    self.refresh_tool_history()
+                elif key == "memory":
+                    self.refresh_memory_dashboard()
+                elif key == "automation":
+                    self.refresh_automation_dashboard()
+
+    def _on_toggle_theme(self) -> None:
+        new_mode = self._theme_manager.toggle(target=self)
+        self._model_bar.set_theme_label(new_mode.value)
+        self._settings_page.sync_theme_mode(new_mode)
+        self._preferences = DesktopPreferences(
+            theme_mode=new_mode,
+            default_workspace_mode=self._preferences.default_workspace_mode,
+            notifications_enabled=self._preferences.notifications_enabled,
+            minimize_to_tray=self._preferences.minimize_to_tray,
+        )
+        self.statusBar().showMessage(f"Switched to {new_mode.value} theme", 3000)
+
+    def _apply_preferences(self, prefs: object) -> None:
+        if not isinstance(prefs, DesktopPreferences):
+            return
+        self._preferences = prefs
+        self._theme_manager.set_theme(prefs.theme_mode, target=self)
+        self._model_bar.set_theme_label(prefs.theme_mode.value)
+        self._chat_workspace.set_mode(prefs.default_workspace_mode)
+        self._notification_manager.set_enabled(prefs.notifications_enabled)
+        self.statusBar().showMessage("Desktop preferences updated", 3000)
+        if prefs.notifications_enabled:
+            self._notification_manager.notify(
+                "Preferences Saved",
+                f"Theme={prefs.theme_mode.value}, mode={prefs.default_workspace_mode}",
+            )
+
+    def _handle_notification_request(self, title: str, message: str) -> None:
+        self._notification_manager.notify(title, message)
+
+    def _forward_to_tray(self, item: object) -> None:
+        if isinstance(item, NotificationItem):
+            self._tray.show_message(item.title, item.message)
+
+    def _on_approval_requested(self, request: object) -> None:
+        if not isinstance(request, ApprovalRequest):
+            return
+        dialog = ApprovalDialog(request, parent=self)
+        self._active_approval_dialog = dialog
+
+        def _on_decision(req_id: object, approved: bool, note: str) -> None:
+            if isinstance(req_id, UUID):
+                self._approval_bridge.resolve(req_id, approved=approved, note=note)
+            if self._active_approval_dialog is dialog:
+                self._active_approval_dialog = None
+            status_word = "Approved" if approved else "Denied"
+            self.statusBar().showMessage(
+                f"{status_word} tool '{request.tool_name}'",
+                4000,
+            )
+
+        dialog.decision_made.connect(_on_decision)
+        dialog.open()
+
+    def restore_from_tray(self) -> None:
+        """Show and focus the main desktop window."""
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_new_chat(self) -> None:
+        self.restore_from_tray()
+        self.select_page("chat")
+        if self._bridge.is_running:
+            self.create_new_conversation()
+
+    def force_quit(self) -> None:
+        """Bypass minimize-to-tray and perform a clean full shutdown."""
+        self._force_closing = True
+        self._tray.hide()
+        self.quit_requested.emit()
+        self.close()
+
+    def _show_error(self, message: str) -> None:
+        self.statusBar().showMessage(f"Error: {message}", 6000)
+        self.notification_requested.emit("Error", message)
+
+    def _launch_from_automation(self, task_prompt: str) -> None:
+        self.select_page("tasks")
+        self.send_agent_task(task_prompt)
+
+    def initialize_state(self) -> AsyncTaskHandle:
+        """Load initial session, models, conversations, audit logs, and tool snapshot."""
+
+        async def _bootstrap(
+            _emit: ProgressEmitter,
+        ) -> tuple[
+            UUID,
+            tuple[ConversationRecord, ...],
+            tuple,
+            object,
+            tuple[AuditRecord, ...],
+            tuple[tuple[ToolMetadata, str], ...],
+            tuple[Path, ...],
+            ExecutionLimits,
+            Settings,
+        ]:
+            app = self._bridge.application
+            session = await app.session_manager.create_session()
+            conversations = await app.conversation_engine.list_conversations()
+            models = await fetch_available_models(app.ai_manager, refresh=False)
+            audits = await app.audit_repository.list_records(limit=100)
+            tools = tuple(
+                (meta, app.policy_engine.evaluate(meta, {}).decision.value)
+                for meta in app.tool_registry.list_metadata()
+            )
+            settings = app.resolve_service(Settings)
+            return (
+                session.session_id,
+                conversations,
+                models,
+                app.ai_manager.selected_model,
+                audits,
+                tools,
+                app.policy_engine.config.approved_directories,
+                app.agent_engine.limits,
+                settings,
+            )
+
+        return self._bridge.submit(
+            _bootstrap,
+            on_succeeded=self._on_bootstrap_loaded,
+            on_failed=self._show_error,
+        )
+
+    def _on_bootstrap_loaded(self, payload: object) -> None:
+        assert isinstance(payload, tuple)
+        (
+            session_id,
+            conversations,
+            models,
+            selected_model,
+            audits,
+            tools,
+            approved_dirs,
+            limits,
+            settings,
+        ) = payload
+        self._active_session_id = session_id
+        self._model_bar.set_models(models, selected=selected_model)
+        first_id = conversations[0].conversation_id if conversations else None
+        self._sidebar.set_conversations(conversations, select_id=first_id)
+        self._memory_dashboard.set_conversations(conversations)
+        self._tool_history_view.set_records(audits)
+        self._automation_dashboard.set_snapshot(
+            tools=tools,
+            approved_directories=approved_dirs,
+            limits=limits,
+        )
+        self._settings_page.set_runtime_settings(settings)
+        if first_id is not None:
+            self.load_conversation(first_id)
+        else:
+            self._chat_workspace.set_messages(())
+            self._chat_workspace.set_conversation_title("New Conversation")
+        self.statusBar().showMessage("Ready")
+
+    def refresh_models(self, *, refresh: bool = False) -> AsyncTaskHandle:
+        """Refresh model selector options in the background."""
+
+        async def _load(_emit: ProgressEmitter) -> tuple[tuple, object]:
+            ai = self._bridge.application.ai_manager
+            models = await fetch_available_models(ai, refresh=refresh)
+            return models, ai.selected_model
+
+        return self._bridge.submit(
+            _load,
+            on_succeeded=lambda data: self._model_bar.set_models(
+                data[0],
+                selected=data[1],
+            ),
+            on_failed=self._show_error,
+        )
+
+    def _on_model_selected(self, provider_id: str, model_id: str) -> None:
+        async def _select(_emit: ProgressEmitter) -> str:
+            self._bridge.application.ai_manager.select_model(provider_id, model_id)
+            return f"{provider_id} / {model_id}"
+
+        self._bridge.submit(
+            _select,
+            on_succeeded=lambda label: self.statusBar().showMessage(
+                f"Selected model: {label}",
+                4000,
+            ),
+            on_failed=self._show_error,
+        )
+
+    def refresh_tool_history(
+        self,
+        *,
+        tool_name: str | None = None,
+        status: ToolExecutionStatus | None = None,
+    ) -> AsyncTaskHandle:
+        """Reload filtered audit records into ToolHistoryView."""
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[AuditRecord, ...]:
+            return await self._bridge.application.audit_repository.list_records(
+                tool_name=tool_name or None,
+                execution_status=status,
+                limit=100,
+            )
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=self._tool_history_view.set_records,
+            on_failed=self._show_error,
+        )
+
+    def _on_tool_history_filter(self, tool_name: str, status: object) -> None:
+        resolved_status = status if isinstance(status, ToolExecutionStatus) else None
+        self.refresh_tool_history(tool_name=tool_name or None, status=resolved_status)
+
+    def refresh_memory_dashboard(self) -> AsyncTaskHandle:
+        """Reload conversation memory statistics and checkpoints."""
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[ConversationRecord, ...]:
+            return await self._bridge.application.conversation_engine.list_conversations()
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=self._memory_dashboard.set_conversations,
+            on_failed=self._show_error,
+        )
+
+    def search_memory_dashboard(self, query: str) -> AsyncTaskHandle:
+        """Search persisted messages and display matches in MemoryDashboardView."""
+
+        async def _search(_emit: ProgressEmitter) -> tuple[ConversationSearchHit, ...]:
+            return await self._bridge.application.conversation_engine.search_conversations(
+                query,
+                limit=30,
+            )
+
+        return self._bridge.submit(
+            _search,
+            on_succeeded=self._memory_dashboard.set_search_hits,
+            on_failed=self._show_error,
+        )
+
+    def refresh_automation_dashboard(self) -> AsyncTaskHandle:
+        """Refresh registered tools, policy previews, approved directories, and limits."""
+
+        async def _snapshot(
+            _emit: ProgressEmitter,
+        ) -> tuple[tuple[tuple[ToolMetadata, str], ...], tuple[Path, ...], ExecutionLimits]:
+            app = self._bridge.application
+            tools = tuple(
+                (meta, app.policy_engine.evaluate(meta, {}).decision.value)
+                for meta in app.tool_registry.list_metadata()
+            )
+            return (
+                tools,
+                app.policy_engine.config.approved_directories,
+                app.agent_engine.limits,
+            )
+
+        return self._bridge.submit(
+            _snapshot,
+            on_succeeded=lambda data: self._automation_dashboard.set_snapshot(
+                tools=data[0],
+                approved_directories=data[1],
+                limits=data[2],
+            ),
+            on_failed=self._show_error,
+        )
+
+    def refresh_conversations(
+        self,
+        *,
+        select_id: UUID | None = None,
+    ) -> AsyncTaskHandle:
+        """Reload persisted conversations into the sidebar and memory dashboard."""
+
+        async def _list(_emit: ProgressEmitter) -> tuple[ConversationRecord, ...]:
+            return await self._bridge.application.conversation_engine.list_conversations()
+
+        def _apply(convs: object) -> None:
+            assert isinstance(convs, tuple)
+            self._sidebar.set_conversations(
+                convs,
+                select_id=select_id or self._active_conversation_id,
+            )
+            self._memory_dashboard.set_conversations(convs)
+
+        return self._bridge.submit(
+            _list,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def create_new_conversation(self) -> AsyncTaskHandle:
+        """Create a fresh persisted conversation and open it."""
+
+        async def _create(
+            _emit: ProgressEmitter,
+        ) -> tuple[ConversationRecord, tuple[ConversationRecord, ...]]:
+            engine = self._bridge.application.conversation_engine
+            created = await engine.create_conversation(session_id=self._active_session_id)
+            all_convs = await engine.list_conversations()
+            return created, all_convs
+
+        return self._bridge.submit(
+            _create,
+            on_succeeded=self._on_conversation_created,
+            on_failed=self._show_error,
+        )
+
+    def _on_conversation_created(self, payload: object) -> None:
+        assert isinstance(payload, tuple)
+        created, all_convs = payload
+        assert isinstance(created, ConversationRecord)
+        self._active_conversation_id = created.conversation_id
+        self._sidebar.set_conversations(all_convs, select_id=created.conversation_id)
+        self._memory_dashboard.set_conversations(all_convs)
+        self._chat_workspace.set_conversation_title(created.title or "New Conversation")
+        self._chat_workspace.set_messages(())
+        self.statusBar().showMessage("Created new conversation", 3000)
+
+    def load_conversation(self, conversation_id: UUID) -> AsyncTaskHandle:
+        """Load one conversation's persisted history into ChatWorkspace."""
+
+        async def _fetch(
+            _emit: ProgressEmitter,
+        ) -> tuple[ConversationRecord, tuple[ConversationMessage, ...]]:
+            engine = self._bridge.application.conversation_engine
+            conv = await engine.get_conversation(conversation_id)
+            history = await engine.get_history(conversation_id)
+            return conv, history
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=self._on_conversation_loaded,
+            on_failed=self._show_error,
+        )
+
+    def _on_conversation_loaded(self, payload: object) -> None:
+        assert isinstance(payload, tuple)
+        conv, history = payload
+        assert isinstance(conv, ConversationRecord)
+        self._active_conversation_id = conv.conversation_id
+        self._chat_workspace.set_conversation_title(conv.title or "Untitled conversation")
+        self._chat_workspace.set_messages(history)
+
+    def delete_conversation(self, conversation_id: UUID) -> AsyncTaskHandle:
+        """Delete a persisted conversation and refresh the sidebar."""
+
+        async def _delete(_emit: ProgressEmitter) -> tuple[ConversationRecord, ...]:
+            engine = self._bridge.application.conversation_engine
+            await engine.delete_conversation(conversation_id)
+            return await engine.list_conversations()
+
+        def _after_delete(convs: object) -> None:
+            assert isinstance(convs, tuple)
+            if self._active_conversation_id == conversation_id:
+                self._active_conversation_id = (
+                    convs[0].conversation_id if convs else None
+                )
+            self._sidebar.set_conversations(convs, select_id=self._active_conversation_id)
+            self._memory_dashboard.set_conversations(convs)
+            if self._active_conversation_id is not None:
+                self.load_conversation(self._active_conversation_id)
+            else:
+                self._chat_workspace.set_conversation_title("New Conversation")
+                self._chat_workspace.set_messages(())
+            self.statusBar().showMessage("Deleted conversation", 3000)
+
+        return self._bridge.submit(
+            _delete,
+            on_succeeded=_after_delete,
+            on_failed=self._show_error,
+        )
+
+    def search_conversations(self, query: str) -> AsyncTaskHandle:
+        """Filter the sidebar by conversations containing matching messages."""
+        if not query.strip():
+            return self.refresh_conversations()
+
+        async def _search(_emit: ProgressEmitter) -> tuple[ConversationRecord, ...]:
+            engine = self._bridge.application.conversation_engine
+            hits = await engine.search_conversations(query)
+            hit_ids = {hit.conversation_id for hit in hits}
+            all_convs = await engine.list_conversations()
+            return tuple(c for c in all_convs if c.conversation_id in hit_ids)
+
+        return self._bridge.submit(
+            _search,
+            on_succeeded=self._sidebar.set_conversations,
+            on_failed=self._show_error,
+        )
+
+    def _on_send_requested(
+        self,
+        message_text: str,
+        mode: str,
+        _attached_paths: object,
+    ) -> None:
+        if mode == "agent":
+            self.send_agent_task(message_text)
+        else:
+            self.send_chat_message(message_text)
+
+    def send_chat_message(self, user_message: str) -> AsyncTaskHandle:
+        """Stream one conversation turn asynchronously without blocking Qt."""
+        self._chat_workspace.set_busy(True)
+        self._chat_workspace.append_message("You", user_message)
+        self._chat_workspace.begin_assistant_stream("AURA")
+        self.statusBar().showMessage("Streaming response...")
+
+        target_conv_id = self._active_conversation_id
+
+        async def _stream_turn(emit: ProgressEmitter) -> tuple[UUID, ConversationRecord]:
+            engine = self._bridge.application.conversation_engine
+            conv_id = target_conv_id
+            if conv_id is None:
+                created = await engine.create_conversation(
+                    session_id=self._active_session_id
+                )
+                conv_id = created.conversation_id
+
+            final_conv: ConversationRecord | None = None
+            async for event in engine.stream_message(conv_id, user_message):
+                emit(event)
+                if event.is_final and event.turn_result is not None:
+                    final_conv = event.turn_result.conversation
+
+            resolved = final_conv or await engine.get_conversation(conv_id)
+            return conv_id, resolved
+
+        def _on_chunk(event: object) -> None:
+            if isinstance(event, ConversationStreamEvent):
+                if event.delta:
+                    self._chat_workspace.append_stream_delta(event.delta)
+                if event.is_final and event.turn_result is not None:
+                    self._chat_workspace.finish_assistant_stream(
+                        event.turn_result.assistant_message.content
+                    )
+                    self._chat_workspace.voice_controls.speak_if_enabled(
+                        event.turn_result.assistant_message.content
+                    )
+
+        def _on_done(payload: object) -> None:
+            assert isinstance(payload, tuple)
+            conv_id, conv = payload
+            self._active_conversation_id = conv_id
+            self._chat_workspace.set_conversation_title(conv.title or "Untitled conversation")
+            self._chat_workspace.set_busy(False)
+            self._active_task_handle = None
+            self.statusBar().showMessage("Response complete", 3000)
+            self.conversation_updated.emit(conv)
+            self.refresh_conversations(select_id=conv_id)
+
+        def _on_cancelled() -> None:
+            self._chat_workspace.abort_assistant_stream()
+            self._chat_workspace.set_busy(False)
+            self._active_task_handle = None
+            self.statusBar().showMessage("Generation cancelled", 3000)
+
+        def _on_failed(err: str) -> None:
+            self._chat_workspace.abort_assistant_stream(f"[Error: {err}]")
+            self._chat_workspace.set_busy(False)
+            self._active_task_handle = None
+            self._show_error(err)
+
+        handle = self._bridge.submit(
+            _stream_turn,
+            on_progress=_on_chunk,
+            on_succeeded=_on_done,
+            on_cancelled=_on_cancelled,
+            on_failed=_on_failed,
+        )
+        self._active_task_handle = handle
+        return handle
+
+    def send_agent_task(self, user_request: str) -> AsyncTaskHandle:
+        """Execute one policy-controlled AgentEngine run in the background."""
+        self._chat_workspace.set_busy(True)
+        self._chat_workspace.append_message("You (Agent)", user_request)
+        self.statusBar().showMessage("Planning agent task...")
+
+        conv_id = self._active_conversation_id
+
+        async def _run_agent(emit: ProgressEmitter) -> AgentExecutionResult:
+            agent = self._bridge.application.agent_engine
+
+            def _on_progress(progress_event: AgentProgressEvent) -> None:
+                emit(progress_event)
+
+            return await agent.run(
+                user_request,
+                conversation_id=conv_id,
+                session_id=self._active_session_id,
+                approval_handler=self._approval_bridge,
+                on_progress=_on_progress,
+            )
+
+        def _on_progress_event(event: object) -> None:
+            if isinstance(event, AgentProgressEvent):
+                self.statusBar().showMessage(
+                    f"Agent [{event.status.value}]: {event.message}"
+                )
+                self.agent_progress_received.emit(event)
+
+        def _on_result(result: object) -> None:
+            assert isinstance(result, AgentExecutionResult)
+            lines = [result.final_response]
+            if result.sources:
+                lines.append("\nSources:\n" + "\n".join(f"- {s}" for s in result.sources))
+            if result.gaps:
+                lines.append("\nGaps:\n" + "\n".join(f"- {g}" for g in result.gaps))
+            report = "\n".join(lines)
+            self._chat_workspace.append_message(
+                f"AURA Agent ({result.status.value})",
+                report,
+            )
+            self._chat_workspace.voice_controls.speak_if_enabled(result.final_response)
+            self._chat_workspace.set_busy(False)
+            self._active_task_handle = None
+            self.statusBar().showMessage(
+                f"Agent finished ({result.status.value}, {result.tool_calls_used} tool calls)",
+                5000,
+            )
+            self.agent_run_finished.emit(result)
+            self.notification_requested.emit(
+                f"Agent task {result.status.value}",
+                result.goal.objective,
+            )
+
+        def _on_cancelled() -> None:
+            self._chat_workspace.append_message("AURA Agent", "[Task cancelled]")
+            self._chat_workspace.set_busy(False)
+            self._active_task_handle = None
+            self.statusBar().showMessage("Agent task cancelled", 3000)
+
+        def _on_failed(err: str) -> None:
+            self._chat_workspace.append_message("AURA Agent", f"[Error: {err}]")
+            self._chat_workspace.set_busy(False)
+            self._active_task_handle = None
+            self._show_error(err)
+
+        handle = self._bridge.submit(
+            _run_agent,
+            on_progress=_on_progress_event,
+            on_succeeded=_on_result,
+            on_cancelled=_on_cancelled,
+            on_failed=_on_failed,
+        )
+        self._active_task_handle = handle
+        return handle
+
+    def cancel_active_task(self) -> bool:
+        """Cancel the currently running chat stream or agent task."""
+        if self._active_task_handle is not None and not self._active_task_handle.is_done:
+            return self._active_task_handle.cancel()
+        return False
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Minimize to system tray when enabled, or shut down cleanly on force close."""
+        if (
+            not self._force_closing
+            and self._enable_tray
+            and self._preferences.minimize_to_tray
+            and self._tray.is_available
+        ):
+            event.ignore()
+            self.hide()
+            self._notification_manager.notify(
+                "AURA AI Minimized",
+                "Still running in the system tray.",
+            )
+            return
+
+        self.cancel_active_task()
+        self._approval_bridge.close()
+        self._tray.hide()
+        super().closeEvent(event)
