@@ -54,7 +54,7 @@ async def test_database_manager_lazy_construction_and_lifecycle(tmp_path: Path) 
 
     assert fk_enabled == 1
     assert str(journal_mode).lower() == "wal"
-    assert revision == "0001_initial_conversations"
+    assert revision == "0002_audit_records"
 
     await lifecycle.shutdown()
     assert lifecycle.state is LifecycleState.STOPPED

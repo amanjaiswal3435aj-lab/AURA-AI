@@ -1,0 +1,284 @@
+"""Deterministic policy engine, approval contracts, and bounded execution limits."""
+
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from aura.tools.contracts import (
+    ToolCategory,
+    ToolMetadata,
+    ToolRiskLevel,
+    risk_level_rank,
+)
+
+_PATH_ARGUMENT_KEYS = frozenset(
+    {
+        "path",
+        "file_path",
+        "filepath",
+        "directory",
+        "dir_path",
+        "root",
+        "root_dir",
+        "target_path",
+        "source_path",
+        "destination",
+    }
+)
+
+
+class PolicyDecisionKind(StrEnum):
+    """Deterministic outcome returned by PolicyEngine.evaluate()."""
+
+    ALLOW = "allow"
+    REQUIRE_APPROVAL = "require_approval"
+    DENY = "deny"
+
+
+class ApprovalStatus(StrEnum):
+    """Recorded approval state for one tool invocation."""
+
+    NOT_REQUIRED = "not_required"
+    APPROVED = "approved"
+    DENIED = "denied"
+    PENDING = "pending"
+
+
+class ExecutionLimits(BaseModel):
+    """Hard bounds preventing runaway agent loops or unbounded tool calls."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", validate_default=True)
+
+    max_steps_per_task: int = Field(default=10, ge=1, le=50)
+    max_tool_calls_per_task: int = Field(default=12, ge=1, le=100)
+    max_retries_per_tool_call: int = Field(default=2, ge=0, le=5)
+    max_task_duration_seconds: float = Field(default=120.0, gt=0.0, le=600.0)
+    max_tool_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+
+
+class PolicyConfig(BaseModel):
+    """Immutable deterministic permission rules governing tool execution."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", validate_default=True)
+
+    auto_approve_max_risk: ToolRiskLevel = ToolRiskLevel.READ_ONLY
+    allow_destructive_with_approval: bool = False
+    allowed_tools: frozenset[str] = frozenset()
+    denied_tools: frozenset[str] = frozenset()
+    approval_required_tools: frozenset[str] = frozenset()
+    approved_directories: tuple[Path, ...] = ()
+
+    @field_validator("approved_directories")
+    @classmethod
+    def normalize_approved_directories(
+        cls,
+        values: tuple[Path, ...],
+    ) -> tuple[Path, ...]:
+        """Resolve and deduplicate approved directory roots."""
+        resolved: list[Path] = []
+        seen: set[Path] = set()
+        for raw_path in values:
+            normalized = raw_path.expanduser().resolve()
+            if normalized not in seen:
+                seen.add(normalized)
+                resolved.append(normalized)
+        return tuple(resolved)
+
+
+class PolicyDecision(BaseModel):
+    """Immutable explanation of why a tool invocation was allowed, gated, or denied."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    decision: PolicyDecisionKind
+    reason: str
+    tool_name: str
+    risk_level: ToolRiskLevel
+
+
+class ApprovalRequest(BaseModel):
+    """Explicit approval prompt generated when policy requires user confirmation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: UUID = Field(default_factory=uuid4)
+    invocation_id: UUID
+    tool_name: str
+    risk_level: ToolRiskLevel
+    reason: str
+    arguments_preview: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ApprovalDecision(BaseModel):
+    """Recorded user or handler decision for an ApprovalRequest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: UUID
+    approved: bool
+    decided_by: str = Field(default="user", min_length=1, max_length=100)
+    note: str | None = Field(default=None, max_length=500)
+    decided_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+@runtime_checkable
+class ApprovalHandler(Protocol):
+    """Async contract for obtaining user confirmation for gated tool calls."""
+
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        """Present an approval request and return the decision."""
+        ...
+
+
+class DenyAllApprovalHandler:
+    """Safe default approval handler rejecting all approval-gated actions."""
+
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        """Deny the request deterministically when no interactive approver exists."""
+        return ApprovalDecision(
+            request_id=request.request_id,
+            approved=False,
+            decided_by="default_deny_policy",
+            note="No interactive approval handler is configured.",
+        )
+
+
+def _extract_path_candidates(arguments: Mapping[str, Any]) -> list[str]:
+    """Extract string path candidates from known path-bearing argument fields."""
+    candidates: list[str] = []
+    for key, value in arguments.items():
+        if key.lower() not in _PATH_ARGUMENT_KEYS:
+            continue
+        if isinstance(value, (str, Path)) and str(value).strip():
+            candidates.append(str(value))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, (str, Path)) and str(item).strip():
+                    candidates.append(str(item))
+    return candidates
+
+
+class PolicyEngine:
+    """Deterministic permission evaluator independent of AI model output."""
+
+    def __init__(self, config: PolicyConfig | None = None) -> None:
+        self._config = config or PolicyConfig()
+
+    @property
+    def config(self) -> PolicyConfig:
+        """Return immutable policy configuration."""
+        return self._config
+
+    def is_path_approved(self, candidate: str | Path) -> bool:
+        """Return whether a candidate path resolves inside an approved directory."""
+        if not self._config.approved_directories:
+            return False
+
+        raw = Path(candidate).expanduser()
+        if raw.is_absolute():
+            resolved = raw.resolve()
+            return any(
+                resolved.is_relative_to(root)
+                for root in self._config.approved_directories
+            )
+
+        # Reject relative paths containing traversal segments outright.
+        if ".." in raw.parts:
+            return False
+
+        return any(
+            (root / raw).resolve().is_relative_to(root)
+            for root in self._config.approved_directories
+        )
+
+    def evaluate(
+        self,
+        metadata: ToolMetadata,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> PolicyDecision:
+        """Evaluate whether a tool invocation is allowed, approval-gated, or denied."""
+        name = metadata.name
+        risk = metadata.risk_level
+
+        if name in self._config.denied_tools:
+            return PolicyDecision(
+                decision=PolicyDecisionKind.DENY,
+                reason=f"Tool '{name}' is explicitly denied by policy.",
+                tool_name=name,
+                risk_level=risk,
+            )
+
+        if self._config.allowed_tools and name not in self._config.allowed_tools:
+            return PolicyDecision(
+                decision=PolicyDecisionKind.DENY,
+                reason=f"Tool '{name}' is not in the configured allowed_tools allowlist.",
+                tool_name=name,
+                risk_level=risk,
+            )
+
+        if (
+            risk is ToolRiskLevel.DESTRUCTIVE
+            and not self._config.allow_destructive_with_approval
+        ):
+            return PolicyDecision(
+                decision=PolicyDecisionKind.DENY,
+                reason=f"Destructive tool '{name}' is disabled by policy.",
+                tool_name=name,
+                risk_level=risk,
+            )
+
+        if metadata.category is ToolCategory.FILESYSTEM:
+            if not self._config.approved_directories:
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.DENY,
+                    reason=(
+                        f"Filesystem tool '{name}' denied because no approved directories "
+                        "are configured."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+            for raw_path in _extract_path_candidates(arguments or {}):
+                if not self.is_path_approved(raw_path):
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Path '{raw_path}' for tool '{name}' is outside approved "
+                            "directories."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+
+        if name in self._config.approval_required_tools:
+            return PolicyDecision(
+                decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                reason=f"Tool '{name}' explicitly requires user approval.",
+                tool_name=name,
+                risk_level=risk,
+            )
+
+        auto_rank = risk_level_rank(self._config.auto_approve_max_risk)
+        if risk_level_rank(risk) <= auto_rank and not metadata.side_effects:
+            return PolicyDecision(
+                decision=PolicyDecisionKind.ALLOW,
+                reason=f"Read-only tool '{name}' permitted under auto-approve policy.",
+                tool_name=name,
+                risk_level=risk,
+            )
+
+        return PolicyDecision(
+            decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+            reason=(
+                f"Tool '{name}' (risk={risk.value}, side_effects={metadata.side_effects}) "
+                "requires explicit user approval."
+            ),
+            tool_name=name,
+            risk_level=risk,
+        )
