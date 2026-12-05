@@ -130,9 +130,15 @@ Status: Complete — 2026-12-05.
 - [x] M6.4 — Fail-closed `ApprovalDialog`, `SettingsPage`, `NotificationManager`, and `SystemTrayController`.
 - [x] M6.5 — Desktop launcher (`python -m aura --gui` / `aura-gui`), headless Qt end-to-end tests, and `docs/desktop-interface.md`.
 
-## Phase 7 — Windows Automation
+## Phase 7 — Windows Operating System Automation
 
-Status: Pending.
+Status: Complete — 2026-12-05.
+
+- [x] M7.1 — `PolicyEngine` process/application/desktop-input boundaries and 6 read-only `psutil` System Information tools.
+- [x] M7.2 — 9 approved-directory File Management tools (create, write, rename, copy, move, preview/apply organize folder, project structure scaffolding, safe `.zip` extraction).
+- [x] M7.3 — 7 Windows Application Management tools (discover installed apps, `shell=False` launch, list/activate/manage windows, policy-controlled close, UI control interaction) with anti-spoofing owning-process checks.
+- [x] M7.4 — 6 Desktop Operations tools (clipboard read/write, allowlisted keyboard shortcuts, bounded mouse actions, approved-directory PNG screenshot capture, desktop notifications).
+- [x] M7.5 — `Settings` & `Application` wiring (30 built-in tools), `.env.example`, `SettingsPage` boundary display, integration tests, and `docs/windows-automation.md`.
 
 ## Phase 8 — Browser Automation
 

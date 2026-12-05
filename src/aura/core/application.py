@@ -29,8 +29,12 @@ from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
+from aura.tools.desktop_ops import create_desktop_ops_tools
+from aura.tools.file_management import create_file_management_tools
 from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
 from aura.tools.registry import ToolRegistry
+from aura.tools.system_info import create_system_info_tools
+from aura.tools.windows_apps import create_windows_app_tools
 
 T = TypeVar("T")
 
@@ -157,13 +161,17 @@ class Application:
             ai_manager=self._ai_manager,
             config=settings.to_conversation_engine_config(),
         )
-        self._services.register_instance(ConversationEngine, self._conversation_engine)
+        self._services.register_instance(
+            ConversationEngine,
+            self._conversation_engine,
+        )
         self._component_service_keys.add(ConversationEngine)
 
         self._lifecycle.register(self._conversation_engine)
         self._registered_component_ids.add(id(self._conversation_engine))
 
         # Controlled Agent Architecture: ToolRegistry, PolicyEngine, ToolExecutor, AgentEngine.
+        policy_config = settings.to_policy_config()
         self._tool_registry = ToolRegistry()
         self._tool_registry.register(
             SearchFilesTool(settings.agent_approved_directories)
@@ -171,9 +179,20 @@ class Application:
         self._tool_registry.register(
             ReadTextFileTool(settings.agent_approved_directories)
         )
+        for tool in create_system_info_tools():
+            self._tool_registry.register(tool)
+        for tool in create_file_management_tools(settings.agent_approved_directories):
+            self._tool_registry.register(tool)
+        for tool in create_windows_app_tools(
+            allowed_applications=policy_config.allowed_applications,
+            protected_processes=policy_config.protected_processes,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_desktop_ops_tools(settings.agent_approved_directories):
+            self._tool_registry.register(tool)
         self._services.register_instance(ToolRegistry, self._tool_registry)
 
-        self._policy_engine = PolicyEngine(settings.to_policy_config())
+        self._policy_engine = PolicyEngine(policy_config)
         self._services.register_instance(PolicyEngine, self._policy_engine)
 
         execution_limits = settings.to_execution_limits()
@@ -404,6 +423,7 @@ async def _run_application(
     logger.info("Application lifecycle completed.")
 
     return 0
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Initialize and execute AURA in headless or PySide6 desktop GUI mode."""

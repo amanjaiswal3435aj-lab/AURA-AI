@@ -106,6 +106,8 @@ class SettingsPage(QWidget):
         self._data_dir_label = QLabel("—")
         self._ollama_label = QLabel("—")
         self._limits_label = QLabel("—")
+        self._allowed_apps_label = QLabel("—")
+        self._desktop_input_label = QLabel("—")
         self._approved_dirs_list = QListWidget()
         self._approved_dirs_list.setMaximumHeight(96)
 
@@ -113,6 +115,8 @@ class SettingsPage(QWidget):
         runtime_form.addRow("Data Directory:", self._data_dir_label)
         runtime_form.addRow("Ollama Endpoint:", self._ollama_label)
         runtime_form.addRow("Agent Execution Limits:", self._limits_label)
+        runtime_form.addRow("Allowed Applications:", self._allowed_apps_label)
+        runtime_form.addRow("Desktop Input Policy:", self._desktop_input_label)
         runtime_form.addRow("Approved Directories:", self._approved_dirs_list)
 
         layout.addWidget(runtime_card)
@@ -142,6 +146,15 @@ class SettingsPage(QWidget):
             f"Steps: {settings.agent_max_steps_per_task} | "
             f"Tool calls: {settings.agent_max_tool_calls_per_task} | "
             f"Retries: {settings.agent_max_retries_per_tool_call}"
+        )
+        allowed_apps = sorted(settings.agent_allowed_applications)
+        self._allowed_apps_label.setText(
+            ", ".join(allowed_apps) if allowed_apps else "(None — app control default-deny)"
+        )
+        self._desktop_input_label.setText(
+            "Enabled (approval required)"
+            if settings.agent_allow_desktop_input
+            else "Disabled (default-deny)"
         )
         self._approved_dirs_list.clear()
         if not settings.agent_approved_directories:

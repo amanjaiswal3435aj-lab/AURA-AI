@@ -31,6 +31,7 @@ from aura.agent.planner import (
     TaskInterpreter,
 )
 from aura.agent.policy import (
+    DEFAULT_PROTECTED_PROCESSES,
     ApprovalDecision,
     ApprovalHandler,
     ApprovalRequest,
@@ -44,6 +45,7 @@ from aura.agent.policy import (
 )
 
 __all__ = [
+    "DEFAULT_PROTECTED_PROCESSES",
     "AgentConfigurationError",
     "AgentEngine",
     "AgentEngineConfig",
