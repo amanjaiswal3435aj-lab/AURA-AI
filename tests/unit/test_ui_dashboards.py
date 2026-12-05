@@ -87,8 +87,11 @@ def test_dashboards_populate_from_agent_runs_audit_history_and_conversation_memo
         init_handle = window.initialize_state()
         assert _pump_until(qt_app, lambda: init_handle.is_done)
 
-        # Automation dashboard reflects registered tools and approved directory.
-        assert window.automation_dashboard.tool_row_count == 2
+        # Automation dashboard reflects all 30 registered tools and approved directory.
+        assert window.automation_dashboard.tool_row_count == 30
+        assert window.automation_dashboard.approved_directory_count == 1
+        # Automation dashboard reflects all 30 registered tools and approved directory.
+        assert window.automation_dashboard.tool_row_count == 30
         assert window.automation_dashboard.approved_directory_count == 1
 
         # Memory dashboard shows seeded conversation and supports live search.

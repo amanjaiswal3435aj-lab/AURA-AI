@@ -10,7 +10,11 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from aura.agent.engine import AgentEngineConfig
-from aura.agent.policy import ExecutionLimits, PolicyConfig
+from aura.agent.policy import (
+    DEFAULT_PROTECTED_PROCESSES,
+    ExecutionLimits,
+    PolicyConfig,
+)
 from aura.ai.providers.ollama.config import OllamaProviderConfig
 from aura.ai.resilience import RetryPolicy
 from aura.conversation.context import ContextWindowConfig
@@ -53,6 +57,11 @@ class Settings(BaseSettings):
 
     conversation_max_context_tokens: int = Field(default=4096, ge=256, le=200000)
     conversation_reserve_output_tokens: int = Field(default=512, ge=64, le=65536)
+    agent_allowed_applications: Annotated[frozenset[str], NoDecode] = frozenset()
+    agent_protected_processes: Annotated[frozenset[str], NoDecode] = (
+        DEFAULT_PROTECTED_PROCESSES
+    )
+    agent_allow_desktop_input: bool = False
     conversation_auto_summarize: bool = True
     conversation_clarify_on_ambiguity: bool = True
 
@@ -117,6 +126,33 @@ class Settings(BaseSettings):
             )
         raise ValueError("agent_approved_directories must be a sequence of paths or string.")
 
+    @field_validator(
+        "agent_allowed_applications",
+        "agent_protected_processes",
+        mode="before",
+    )
+    @classmethod
+    def parse_process_name_set(cls, value: Any) -> frozenset[str]:
+        """Accept semicolon/comma-separated strings, JSON lists, or iterables."""
+        if value is None or value == "":
+            return frozenset()
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return frozenset()
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("Process list JSON must be a list.")
+                items = [str(item).strip() for item in parsed if str(item).strip()]
+            else:
+                normalized = stripped.replace(",", ";")
+                items = [part.strip() for part in normalized.split(";") if part.strip()]
+            return frozenset(items)
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return frozenset(str(item).strip() for item in value if str(item).strip())
+        raise ValueError("Process set must be a sequence of names or delimited string.")
+
     @model_validator(mode="after")
     def validate_runtime_settings(self) -> Settings:
         """Validate derived AI, storage, conversation, and agent settings eagerly."""
@@ -164,8 +200,15 @@ class Settings(BaseSettings):
         )
 
     def to_policy_config(self) -> PolicyConfig:
-        """Build deterministic PolicyConfig with configured approved directories."""
-        return PolicyConfig(approved_directories=self.agent_approved_directories)
+        """Build deterministic PolicyConfig with directory and process boundaries."""
+        return PolicyConfig(
+            approved_directories=self.agent_approved_directories,
+            allowed_applications=self.agent_allowed_applications,
+            protected_processes=(
+                self.agent_protected_processes | DEFAULT_PROTECTED_PROCESSES
+            ),
+            allow_desktop_input=self.agent_allow_desktop_input,
+        )
 
     def to_execution_limits(self) -> ExecutionLimits:
         """Build bounded ExecutionLimits for agent task orchestration."""

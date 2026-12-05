@@ -28,8 +28,70 @@ _PATH_ARGUMENT_KEYS = frozenset(
         "target_path",
         "source_path",
         "destination",
+        "destination_path",
+        "output_path",
+        "archive_path",
+        "extract_to",
+        "new_path",
     }
 )
+
+_PROCESS_ARGUMENT_KEYS = frozenset(
+    {
+        "app_name",
+        "application",
+        "process_name",
+        "executable",
+        "target_app",
+    }
+)
+
+_DESKTOP_INPUT_TOOLS = frozenset(
+    {
+        "send_keyboard_shortcut",
+        "perform_mouse_action",
+        "interact_ui_control",
+    }
+)
+
+DEFAULT_PROTECTED_PROCESSES: frozenset[str] = frozenset(
+    {
+        "system",
+        "idle",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "taskmgr.exe",
+        "sihost.exe",
+        "fontdrvhost.exe",
+        "audiodg.exe",
+        "memory compression",
+    }
+)
+
+
+def _normalize_process_name(raw: str) -> str:
+    """Extract lowercase executable basename for deterministic process matching."""
+    cleaned = raw.strip().replace("\\", "/")
+    basename = cleaned.rsplit("/", maxsplit=1)[-1].strip().lower()
+    return basename
+
+
+def _process_name_variants(raw: str) -> set[str]:
+    """Return both exact lowercase basename and stem without .exe suffix."""
+    base = _normalize_process_name(raw)
+    if not base:
+        return set()
+    if base.endswith(".exe"):
+        return {base, base[:-4]}
+    return {base, f"{base}.exe"}
 
 
 class PolicyDecisionKind(StrEnum):
@@ -68,10 +130,13 @@ class PolicyConfig(BaseModel):
 
     auto_approve_max_risk: ToolRiskLevel = ToolRiskLevel.READ_ONLY
     allow_destructive_with_approval: bool = False
+    allow_desktop_input: bool = False
     allowed_tools: frozenset[str] = frozenset()
     denied_tools: frozenset[str] = frozenset()
     approval_required_tools: frozenset[str] = frozenset()
     approved_directories: tuple[Path, ...] = ()
+    allowed_applications: frozenset[str] = frozenset()
+    protected_processes: frozenset[str] = DEFAULT_PROTECTED_PROCESSES
 
     @field_validator("approved_directories")
     @classmethod
@@ -88,6 +153,16 @@ class PolicyConfig(BaseModel):
                 seen.add(normalized)
                 resolved.append(normalized)
         return tuple(resolved)
+
+    @field_validator("allowed_applications", "protected_processes")
+    @classmethod
+    def normalize_process_sets(cls, values: frozenset[str]) -> frozenset[str]:
+        """Normalize configured application and process names to lowercase basenames."""
+        return frozenset(
+            normalized
+            for item in values
+            if (normalized := _normalize_process_name(item))
+        )
 
 
 class PolicyDecision(BaseModel):
@@ -149,11 +224,14 @@ class DenyAllApprovalHandler:
         )
 
 
-def _extract_path_candidates(arguments: Mapping[str, Any]) -> list[str]:
-    """Extract string path candidates from known path-bearing argument fields."""
+def _extract_string_candidates(
+    arguments: Mapping[str, Any],
+    keys: frozenset[str],
+) -> list[str]:
+    """Extract non-empty string candidates from designated argument keys."""
     candidates: list[str] = []
     for key, value in arguments.items():
-        if key.lower() not in _PATH_ARGUMENT_KEYS:
+        if key.lower() not in keys:
             continue
         if isinstance(value, (str, Path)) and str(value).strip():
             candidates.append(str(value))
@@ -197,6 +275,30 @@ class PolicyEngine:
             for root in self._config.approved_directories
         )
 
+    def is_process_protected(self, process_or_app: str) -> bool:
+        """Return whether a process or executable name is protected from modification."""
+        variants = _process_name_variants(process_or_app)
+        if not variants:
+            return False
+        for protected in self._config.protected_processes:
+            if variants & _process_name_variants(protected):
+                return True
+        return False
+
+    def is_application_allowed(self, process_or_app: str) -> bool:
+        """Return whether an application is explicitly allowlisted and not protected."""
+        if not self._config.allowed_applications:
+            return False
+        if self.is_process_protected(process_or_app):
+            return False
+        variants = _process_name_variants(process_or_app)
+        if not variants:
+            return False
+        for allowed in self._config.allowed_applications:
+            if variants & _process_name_variants(allowed):
+                return True
+        return False
+
     def evaluate(
         self,
         metadata: ToolMetadata,
@@ -205,6 +307,7 @@ class PolicyEngine:
         """Evaluate whether a tool invocation is allowed, approval-gated, or denied."""
         name = metadata.name
         risk = metadata.risk_level
+        args = arguments or {}
 
         if name in self._config.denied_tools:
             return PolicyDecision(
@@ -233,6 +336,7 @@ class PolicyEngine:
                 risk_level=risk,
             )
 
+        path_candidates = _extract_string_candidates(args, _PATH_ARGUMENT_KEYS)
         if metadata.category is ToolCategory.FILESYSTEM:
             if not self._config.approved_directories:
                 return PolicyDecision(
@@ -244,13 +348,73 @@ class PolicyEngine:
                     tool_name=name,
                     risk_level=risk,
                 )
-            for raw_path in _extract_path_candidates(arguments or {}):
+            for raw_path in path_candidates:
                 if not self.is_path_approved(raw_path):
                     return PolicyDecision(
                         decision=PolicyDecisionKind.DENY,
                         reason=(
                             f"Path '{raw_path}' for tool '{name}' is outside approved "
                             "directories."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+        elif path_candidates and metadata.category is ToolCategory.SYSTEM:
+            if not self._config.approved_directories:
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.DENY,
+                    reason=(
+                        f"System tool '{name}' requires approved directories to access "
+                        "file paths."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+            for raw_path in path_candidates:
+                if not self.is_path_approved(raw_path):
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Path '{raw_path}' for tool '{name}' is outside approved "
+                            "directories."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+
+        system_risk = risk_level_rank(ToolRiskLevel.SYSTEM_ACTION)
+        if metadata.category is ToolCategory.SYSTEM and (
+            metadata.side_effects or risk_level_rank(risk) >= system_risk
+        ):
+            if name in _DESKTOP_INPUT_TOOLS and not self._config.allow_desktop_input:
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.DENY,
+                    reason=(
+                        f"Desktop input tool '{name}' is disabled by policy "
+                        "(allow_desktop_input=False)."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+
+            process_candidates = _extract_string_candidates(args, _PROCESS_ARGUMENT_KEYS)
+            for target in process_candidates:
+                if self.is_process_protected(target):
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Target process '{target}' is protected by policy and "
+                            "cannot be modified."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                if not self.is_application_allowed(target):
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Application '{target}' is not in the configured "
+                            "allowed_applications boundary."
                         ),
                         tool_name=name,
                         risk_level=risk,
