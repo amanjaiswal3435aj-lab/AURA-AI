@@ -17,6 +17,12 @@ from aura.voice.engine import (
     TextToSpeechProvider,
     VoiceService,
 )
+from aura.voice.providers import (
+    FasterWhisperSttAdapter,
+    LocalTtsAdapter,
+    SoundDeviceCaptureAdapter,
+    is_package_available,
+)
 
 __all__ = [
     "AudioCaptureProvider",
@@ -25,6 +31,9 @@ __all__ = [
     "DefaultAudioCaptureProvider",
     "DefaultTextToSpeechProvider",
     "FallbackSpeechToTextProvider",
+    "FasterWhisperSttAdapter",
+    "LocalTtsAdapter",
+    "SoundDeviceCaptureAdapter",
     "SpeechToTextProvider",
     "TextToSpeechProvider",
     "TranscriptionResult",
@@ -32,4 +41,5 @@ __all__ = [
     "VoiceConfig",
     "VoiceService",
     "VoiceSessionSnapshot",
+    "is_package_available",
 ]
