@@ -163,6 +163,17 @@ def _get_win32_user32() -> ctypes.WinDLL:
     ]
     user32.SendMessageW.restype = _LRESULT
 
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(_LRESULT),
+    ]
+    user32.SendMessageTimeoutW.restype = _LRESULT
+
     user32.SetFocus.argtypes = [wintypes.HWND]
     user32.SetFocus.restype = wintypes.HWND
 
@@ -998,6 +1009,10 @@ class Win32ApplicationBackend:
                 raise ToolExecutionError(
                     f"Process PID {pid} identity could not be verified; refusing action."
                 )
+            if force and create_time is None:
+                raise ToolExecutionError(
+                    "force=True requires both an explicit pid and original create_time."
+                )
             if create_time is not None and (
                 abs(ident.create_time - create_time) > _CREATE_TIME_TOLERANCE_SECONDS
             ):
@@ -1144,7 +1159,7 @@ class Win32ApplicationBackend:
 
         target = found_child[0]
         if action == "click":
-            user32.SendMessageW(target, _BM_CLICK, 0, 0)
+            self._send_message_bounded(user32, target, _BM_CLICK, 0, 0)
             return True, None
         if action == "focus":
             user32.SetFocus(target)
@@ -1152,15 +1167,40 @@ class Win32ApplicationBackend:
         if action == "set_text":
             assert text is not None
             text_buf = ctypes.create_unicode_buffer(text)
-            user32.SendMessageW(target, _WM_SETTEXT, 0, ctypes.addressof(text_buf))
+            self._send_message_bounded(user32, target, _WM_SETTEXT, 0, ctypes.addressof(text_buf))
             return True, text
 
-        length = int(user32.SendMessageW(target, _WM_GETTEXTLENGTH, 0, 0))
+        length = self._send_message_bounded(user32, target, _WM_GETTEXTLENGTH, 0, 0)
         if length <= 0:
             return True, ""
         buf = ctypes.create_unicode_buffer(length + 1)
-        user32.SendMessageW(target, _WM_GETTEXT, length + 1, ctypes.addressof(buf))
+        self._send_message_bounded(user32, target, _WM_GETTEXT, length + 1, ctypes.addressof(buf))
         return True, buf.value
+
+    @staticmethod
+    def _send_message_bounded(
+        user32: ctypes.WinDLL,
+        hwnd: int,
+        msg: int,
+        wparam: int,
+        lparam: int,
+        *,
+        timeout_ms: int = 2000,
+    ) -> int:
+        """Send a Win32 window message with SMTO_ABORTIFHUNG | SMTO_BLOCK timeout."""
+        smto_flags = 0x0001 | 0x0002
+        result_out = _LRESULT(0)
+        ctypes.set_last_error(0)
+        ok = user32.SendMessageTimeoutW(
+            hwnd, msg, wparam, lparam, smto_flags, timeout_ms, ctypes.byref(result_out)
+        )
+        if not ok:
+            win_err = int(ctypes.get_last_error())
+            raise ToolExecutionError(
+                f"Target window {hwnd} was unresponsive or SendMessageTimeoutW timed out "
+                f"after {timeout_ms}ms (winerror={win_err}); UI outcome is unknown."
+            )
+        return int(result_out.value)
 
 
 def _verify_window_identity(

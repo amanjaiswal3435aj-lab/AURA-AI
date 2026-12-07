@@ -64,6 +64,7 @@ class OperationSnapshot(BaseModel):
     worker_active: bool = False
     reconciled: bool = False
     reconciled_outcome: str | None = None
+    reconciled_output: dict[str, Any] | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -119,6 +120,7 @@ class ToolExecutor:
         retry_delay_seconds: float = 0.05,
         sleep: SleepFunc = asyncio.sleep,
         approval_ttl_seconds: float = _DEFAULT_APPROVAL_TTL_SECONDS,
+        require_audit_for_protected: bool = True,
     ) -> None:
         self._registry = registry
         self._policy = policy_engine
@@ -128,6 +130,8 @@ class ToolExecutor:
         self._retry_delay_seconds = max(0.0, retry_delay_seconds)
         self._sleep = sleep
         self._approval_ttl_seconds = max(1.0, float(approval_ttl_seconds))
+        self._require_audit_for_protected = bool(require_audit_for_protected)
+        self._shutting_down = False
         self._operations: dict[UUID, OperationSnapshot] = {}
         self._operation_order: deque[UUID] = deque()
         self._consumed_approvals: set[UUID] = set()
@@ -150,9 +154,37 @@ class ToolExecutor:
         """Return execution bounds enforced on tool invocations."""
         return self._limits
 
+    @property
+    def is_shutting_down(self) -> bool:
+        """Return whether this executor has begun shutdown and refuses new invocations."""
+        return self._shutting_down
+
+    @property
+    def has_pending_reconciliations(self) -> bool:
+        """Return whether detached workers or reconciliation audit writes remain pending."""
+        return bool(self._detached_workers or self._reconciliation_tasks)
+
     def get_operation_snapshot(self, invocation_id: UUID) -> OperationSnapshot | None:
         """Return the latest tracked lifecycle snapshot for an invocation, if known."""
         return self._operations.get(invocation_id)
+
+    def unresolved_operations(self) -> tuple[OperationSnapshot, ...]:
+        """Return snapshots for operations that remain active or have unknown outcomes."""
+        return tuple(
+            snap
+            for snap in self._operations.values()
+            if snap.worker_active
+            or snap.lifecycle_state
+            in (
+                OperationLifecycleState.OUTCOME_UNKNOWN,
+                OperationLifecycleState.CANCEL_REQUESTED,
+            )
+            and not snap.reconciled
+        )
+
+    def begin_shutdown(self) -> None:
+        """Stop accepting new tool invocations."""
+        self._shutting_down = True
 
     async def wait_for_reconciliations(self, *, timeout: float = 2.0) -> None:
         """Await any detached worker tasks and their audit reconciliation tasks."""
@@ -166,6 +198,12 @@ class ToolExecutor:
                 break
             await asyncio.wait(pending, timeout=remaining)
 
+    async def shutdown(self, *, grace_seconds: float = 5.0) -> tuple[OperationSnapshot, ...]:
+        """Coordinate shutdown: refuse new work, drain detached workers, report unresolved ops."""
+        self.begin_shutdown()
+        await self.wait_for_reconciliations(timeout=grace_seconds)
+        return self.unresolved_operations()
+
     def _record_operation(
         self,
         *,
@@ -176,6 +214,7 @@ class ToolExecutor:
         worker_active: bool = False,
         reconciled: bool = False,
         reconciled_outcome: str | None = None,
+        reconciled_output: dict[str, Any] | None = None,
     ) -> OperationSnapshot:
         if invocation_id not in self._operations:
             self._operation_order.append(invocation_id)
@@ -190,6 +229,7 @@ class ToolExecutor:
             worker_active=worker_active,
             reconciled=reconciled,
             reconciled_outcome=reconciled_outcome,
+            reconciled_output=reconciled_output,
             updated_at=datetime.now(UTC),
         )
         self._operations[invocation_id] = snap
@@ -211,7 +251,7 @@ class ToolExecutor:
         invocation_id: UUID,
         arguments_digest: str,
     ) -> str | None:
-        """Return an error reason if an approval decision is invalid, stale, or replayed."""
+        """Return an error reason if an approval decision is invalid, unbound, or replayed."""
         if decision.request_id != approval_req.request_id:
             return (
                 "Approval decision request_id does not match the issued ApprovalRequest "
@@ -219,10 +259,24 @@ class ToolExecutor:
             )
         if decision.request_id in self._consumed_approvals:
             return "Approval decision has already been consumed (replay rejected)."
-        if decision.invocation_id is not None and decision.invocation_id != invocation_id:
-            return "Approval decision invocation_id does not match this tool invocation."
-        if decision.arguments_digest is not None and decision.arguments_digest != arguments_digest:
-            return "Approval decision arguments_digest does not match validated arguments."
+        if decision.approved:
+            if decision.invocation_id is None:
+                return "Approved decision is missing mandatory invocation_id binding."
+            if decision.invocation_id != invocation_id:
+                return "Approval decision invocation_id does not match this tool invocation."
+            if not decision.arguments_digest:
+                return "Approved decision is missing mandatory arguments_digest binding."
+            if decision.arguments_digest != arguments_digest:
+                return "Approval decision arguments_digest does not match validated arguments."
+        else:
+            if decision.invocation_id is not None and decision.invocation_id != invocation_id:
+                return "Approval decision invocation_id does not match this tool invocation."
+            if (
+                decision.arguments_digest is not None
+                and decision.arguments_digest != arguments_digest
+            ):
+                return "Approval decision arguments_digest does not match validated arguments."
+
         if decision.decided_at < approval_req.created_at - timedelta(
             seconds=_STALE_APPROVAL_SKEW_SECONDS
         ):
@@ -283,12 +337,12 @@ class ToolExecutor:
         attempts: int = 0,
         duration_ms: int = 0,
     ) -> tuple[bool, str | None]:
-        """Persist final audit outcome safely without hiding a completed action."""
+        """Persist final audit outcome safely without pretending an audit succeeded."""
         if self._audit is None:
-            return True, None
+            return False, "No audit repository is configured; audit record was not persisted."
         try:
             if intent_audit_id is not None:
-                await self._audit.update_outcome(
+                updated = await self._audit.update_outcome(
                     intent_audit_id,
                     execution_status=execution_status,
                     summary=summary,
@@ -296,6 +350,12 @@ class ToolExecutor:
                     attempts=attempts,
                     duration_ms=duration_ms,
                 )
+                if updated is None:
+                    return (
+                        False,
+                        f"Audit outcome update failed: intent audit record '{intent_audit_id}' "
+                        "was not found.",
+                    )
             else:
                 await self._write_audit(
                     request=request,
@@ -318,61 +378,122 @@ class ToolExecutor:
             )
             return False, warning
 
+    @staticmethod
+    def _validate_and_bound_output(
+        tool: Tool,
+        raw_output: Any,
+    ) -> tuple[dict[str, Any], bool]:
+        """Validate raw tool output strictly against output_model and apply size bounding."""
+        validated_output = validate_tool_output(tool, raw_output)
+        output_dict = validated_output.model_dump(mode="json")
+        return _bound_output_payload(output_dict, tool.metadata.max_output_chars)
+
+    def _evaluate_completed_task(
+        self,
+        done_task: asyncio.Task[Any],
+        tool: Tool,
+        *,
+        reason_prefix: str,
+    ) -> tuple[
+        OperationLifecycleState,
+        ToolExecutionStatus,
+        str,
+        dict[str, Any] | None,
+    ]:
+        """Validate and classify a completed worker task using the full output pipeline."""
+        try:
+            if done_task.cancelled():
+                return (
+                    OperationLifecycleState.CANCELLED,
+                    ToolExecutionStatus.CANCELLED,
+                    f"{reason_prefix}: background worker cancelled.",
+                    None,
+                )
+            exc = done_task.exception()
+            if exc is not None:
+                safe_err = redact_sensitive_text(
+                    f"{type(exc).__name__}: {exc}",
+                    max_string_len=300,
+                )
+                return (
+                    OperationLifecycleState.FAILED,
+                    ToolExecutionStatus.FAILED,
+                    f"{reason_prefix}: background worker failed ({safe_err}).",
+                    None,
+                )
+            raw_output = done_task.result()
+        except Exception:
+            return (
+                OperationLifecycleState.OUTCOME_UNKNOWN,
+                ToolExecutionStatus.OUTCOME_UNKNOWN,
+                f"{reason_prefix}: background worker finished with unverifiable result.",
+                None,
+            )
+
+        try:
+            bounded_output, truncated = self._validate_and_bound_output(tool, raw_output)
+        except ToolResultValidationError as exc:
+            safe_err = redact_sensitive_text(str(exc), max_string_len=300)
+            return (
+                OperationLifecycleState.FAILED,
+                ToolExecutionStatus.FAILED,
+                f"{reason_prefix}: background worker returned invalid output ({safe_err}).",
+                None,
+            )
+        except Exception as exc:
+            safe_err = redact_sensitive_text(
+                f"{type(exc).__name__}: {exc}",
+                max_string_len=300,
+            )
+            return (
+                OperationLifecycleState.OUTCOME_UNKNOWN,
+                ToolExecutionStatus.OUTCOME_UNKNOWN,
+                f"{reason_prefix}: output verification failed ({safe_err}).",
+                None,
+            )
+
+        sanitized_output = redact_sensitive_values(bounded_output)
+        suffix = " (truncated output)" if truncated else ""
+        return (
+            OperationLifecycleState.SUCCEEDED,
+            ToolExecutionStatus.SUCCEEDED,
+            f"{reason_prefix}: background worker completed and passed output validation{suffix}.",
+            sanitized_output if isinstance(sanitized_output, dict) else bounded_output,
+        )
+
     def _schedule_worker_reconciliation(
         self,
         *,
         exec_task: asyncio.Task[Any],
+        tool: Tool,
         invocation_id: UUID,
-        tool_name: str,
-        side_effects: bool,
         intent_audit_id: UUID | None,
         started_monotonic: float,
         attempts: int,
         reason_prefix: str,
     ) -> None:
-        """Observe an active detached worker task so its real completion is reconciled."""
+        """Observe an active detached worker task so its validated completion is reconciled."""
         self._detached_workers.add(exec_task)
+        metadata = tool.metadata
 
         def _on_done(done_task: asyncio.Task[Any]) -> None:
             self._detached_workers.discard(done_task)
             duration = self._elapsed_ms(started_monotonic)
-            try:
-                if done_task.cancelled():
-                    outcome_text = f"{reason_prefix}: background worker cancelled."
-                    final_state = OperationLifecycleState.CANCELLED
-                    final_status = ToolExecutionStatus.CANCELLED
-                else:
-                    exc = done_task.exception()
-                    if exc is not None:
-                        safe_err = redact_sensitive_text(
-                            f"{type(exc).__name__}: {exc}",
-                            max_string_len=300,
-                        )
-                        outcome_text = (
-                            f"{reason_prefix}: background worker failed after detachment "
-                            f"({safe_err})."
-                        )
-                        final_state = OperationLifecycleState.FAILED
-                        final_status = ToolExecutionStatus.FAILED
-                    else:
-                        outcome_text = (
-                            f"{reason_prefix}: background worker completed after detachment."
-                        )
-                        final_state = OperationLifecycleState.SUCCEEDED
-                        final_status = ToolExecutionStatus.SUCCEEDED
-            except Exception:
-                outcome_text = f"{reason_prefix}: background worker finished."
-                final_state = OperationLifecycleState.OUTCOME_UNKNOWN
-                final_status = ToolExecutionStatus.OUTCOME_UNKNOWN
+            final_state, final_status, outcome_text, bounded_output = self._evaluate_completed_task(
+                done_task,
+                tool,
+                reason_prefix=reason_prefix,
+            )
 
             self._record_operation(
                 invocation_id=invocation_id,
-                tool_name=tool_name,
+                tool_name=metadata.name,
                 lifecycle_state=final_state,
-                side_effects=side_effects,
+                side_effects=metadata.side_effects,
                 worker_active=False,
                 reconciled=True,
                 reconciled_outcome=outcome_text,
+                reconciled_output=bounded_output,
             )
 
             if self._audit is not None and intent_audit_id is not None:
@@ -454,6 +575,27 @@ class ToolExecutor:
                     False,
                 )
             except asyncio.CancelledError:
+                # Cancellation race: if exec_task already finished, its true result wins!
+                if exec_task.done():
+                    final_state, _final_status, outcome_text, bounded_output = (
+                        self._evaluate_completed_task(
+                            exec_task,
+                            tool,
+                            reason_prefix="Cancellation arrived after tool completion",
+                        )
+                    )
+                    self._record_operation(
+                        invocation_id=invocation_id,
+                        tool_name=metadata.name,
+                        lifecycle_state=final_state,
+                        side_effects=metadata.side_effects,
+                        worker_active=False,
+                        reconciled=True,
+                        reconciled_outcome=outcome_text,
+                        reconciled_output=bounded_output,
+                    )
+                    raise
+
                 if metadata.side_effects:
                     # Do NOT cancel exec_task for side-effectful tools: cancelling to_thread
                     # detaches from the worker without stopping it and hides its real outcome.
@@ -466,7 +608,25 @@ class ToolExecutor:
                         pass
                     worker_still_active = not exec_task.done()
 
-                if worker_still_active:
+                if exec_task.done() and not exec_task.cancelled():
+                    final_state, _final_status, outcome_text, bounded_output = (
+                        self._evaluate_completed_task(
+                            exec_task,
+                            tool,
+                            reason_prefix="Cancellation arrived during tool completion",
+                        )
+                    )
+                    self._record_operation(
+                        invocation_id=invocation_id,
+                        tool_name=metadata.name,
+                        lifecycle_state=final_state,
+                        side_effects=metadata.side_effects,
+                        worker_active=False,
+                        reconciled=True,
+                        reconciled_outcome=outcome_text,
+                        reconciled_output=bounded_output,
+                    )
+                elif worker_still_active:
                     self._record_operation(
                         invocation_id=invocation_id,
                         tool_name=metadata.name,
@@ -476,9 +636,8 @@ class ToolExecutor:
                     )
                     self._schedule_worker_reconciliation(
                         exec_task=exec_task,
+                        tool=tool,
                         invocation_id=invocation_id,
-                        tool_name=metadata.name,
-                        side_effects=metadata.side_effects,
                         intent_audit_id=intent_audit_id,
                         started_monotonic=started_monotonic,
                         attempts=attempts,
@@ -495,8 +654,6 @@ class ToolExecutor:
                 raise
             except TimeoutError:
                 if metadata.side_effects:
-                    # Preserve exec_task uncancelled so blocking worker threads remain observable
-                    # for truthful OUTCOME_UNKNOWN reporting and post-completion reconciliation.
                     worker_still_active = not exec_task.done()
                 else:
                     exec_task.cancel()
@@ -512,9 +669,8 @@ class ToolExecutor:
                 if worker_still_active:
                     self._schedule_worker_reconciliation(
                         exec_task=exec_task,
+                        tool=tool,
                         invocation_id=invocation_id,
-                        tool_name=metadata.name,
-                        side_effects=metadata.side_effects,
                         intent_audit_id=intent_audit_id,
                         started_monotonic=started_monotonic,
                         attempts=attempts,
@@ -606,6 +762,18 @@ class ToolExecutor:
     ) -> ToolExecutionResult:
         """Validate, authorize, audit intent, execute, verify output, and record outcome."""
         started = time.monotonic()
+        if self._shutting_down:
+            return ToolExecutionResult(
+                invocation_id=request.invocation_id,
+                tool_name=request.tool_name,
+                status=ToolExecutionStatus.DENIED,
+                lifecycle_state=OperationLifecycleState.FAILED,
+                error="ToolExecutor is shutting down and no longer accepts tool invocations.",
+                duration_ms=self._elapsed_ms(started),
+                audit_persisted=False,
+                audit_warning="Invocation rejected during executor shutdown.",
+            )
+
         self._record_operation(
             invocation_id=request.invocation_id,
             tool_name=request.tool_name,
@@ -768,9 +936,15 @@ class ToolExecutor:
             side_effects=metadata.side_effects,
         )
 
-        # 5. Approval gating with exact argument-digest binding & anti-replay verification.
+        # 5. Approval gating with mandatory invocation + argument-digest binding & anti-replay.
         approval_status = ApprovalStatus.NOT_REQUIRED
         if final_decision.decision is PolicyDecisionKind.REQUIRE_APPROVAL:
+            self._record_operation(
+                invocation_id=request.invocation_id,
+                tool_name=metadata.name,
+                lifecycle_state=OperationLifecycleState.APPROVAL_REQUIRED,
+                side_effects=metadata.side_effects,
+            )
             handler = approval_handler or self._approval_handler
             args_digest = compute_arguments_digest(validated_dict)
             now_utc = datetime.now(UTC)
@@ -839,43 +1013,67 @@ class ToolExecutor:
             final_decision.decision is PolicyDecisionKind.REQUIRE_APPROVAL
         )
         intent_audit_id: UUID | None = None
-        if requires_intent_audit and self._audit is not None:
-            try:
-                intent_audit_id = await self._write_audit(
-                    request=request,
-                    task_id=task_id,
-                    risk_level=metadata.risk_level,
-                    policy_decision=final_decision.decision,
-                    approval_status=approval_status,
-                    execution_status=ToolExecutionStatus.RUNNING,
-                    arguments=validated_dict,
-                    summary=f"[INTENT] Executing authorized tool '{metadata.name}'.",
-                    attempts=0,
-                    duration_ms=self._elapsed_ms(started),
-                )
-            except Exception as exc:
-                duration = self._elapsed_ms(started)
-                fail_closed_err = redact_sensitive_text(
-                    f"Denied execution of protected tool '{metadata.name}' because pre-action "
-                    f"audit persistence failed ({type(exc).__name__}: {exc}).",
-                    max_string_len=600,
-                )
-                self._record_operation(
-                    invocation_id=request.invocation_id,
-                    tool_name=metadata.name,
-                    lifecycle_state=OperationLifecycleState.FAILED,
-                    side_effects=metadata.side_effects,
-                )
-                return ToolExecutionResult(
-                    invocation_id=request.invocation_id,
-                    tool_name=metadata.name,
-                    status=ToolExecutionStatus.DENIED,
-                    lifecycle_state=OperationLifecycleState.FAILED,
-                    error=fail_closed_err,
-                    duration_ms=duration,
-                    audit_persisted=False,
-                    audit_warning=fail_closed_err,
-                )
+        if requires_intent_audit:
+            if self._audit is None:
+                if self._require_audit_for_protected:
+                    duration = self._elapsed_ms(started)
+                    fail_closed_err = (
+                        f"Denied execution of protected tool '{metadata.name}' because no "
+                        "durable audit repository is configured."
+                    )
+                    self._record_operation(
+                        invocation_id=request.invocation_id,
+                        tool_name=metadata.name,
+                        lifecycle_state=OperationLifecycleState.FAILED,
+                        side_effects=metadata.side_effects,
+                    )
+                    return ToolExecutionResult(
+                        invocation_id=request.invocation_id,
+                        tool_name=metadata.name,
+                        status=ToolExecutionStatus.DENIED,
+                        lifecycle_state=OperationLifecycleState.FAILED,
+                        error=fail_closed_err,
+                        duration_ms=duration,
+                        audit_persisted=False,
+                        audit_warning=fail_closed_err,
+                    )
+            else:
+                try:
+                    intent_audit_id = await self._write_audit(
+                        request=request,
+                        task_id=task_id,
+                        risk_level=metadata.risk_level,
+                        policy_decision=final_decision.decision,
+                        approval_status=approval_status,
+                        execution_status=ToolExecutionStatus.RUNNING,
+                        arguments=validated_dict,
+                        summary=f"[INTENT] Executing authorized tool '{metadata.name}'.",
+                        attempts=0,
+                        duration_ms=self._elapsed_ms(started),
+                    )
+                except Exception as exc:
+                    duration = self._elapsed_ms(started)
+                    fail_closed_err = redact_sensitive_text(
+                        f"Denied execution of protected tool '{metadata.name}' because pre-action "
+                        f"audit persistence failed ({type(exc).__name__}: {exc}).",
+                        max_string_len=600,
+                    )
+                    self._record_operation(
+                        invocation_id=request.invocation_id,
+                        tool_name=metadata.name,
+                        lifecycle_state=OperationLifecycleState.FAILED,
+                        side_effects=metadata.side_effects,
+                    )
+                    return ToolExecutionResult(
+                        invocation_id=request.invocation_id,
+                        tool_name=metadata.name,
+                        status=ToolExecutionStatus.DENIED,
+                        lifecycle_state=OperationLifecycleState.FAILED,
+                        error=fail_closed_err,
+                        duration_ms=duration,
+                        audit_persisted=False,
+                        audit_warning=fail_closed_err,
+                    )
 
         # 7. Execute with timeout, cancellation audit, and idempotent-only bounded retries.
         self._record_operation(
@@ -903,18 +1101,33 @@ class ToolExecutor:
         except asyncio.CancelledError:
             duration = self._elapsed_ms(started)
             snap = self.get_operation_snapshot(request.invocation_id)
-            worker_active = snap.worker_active if snap is not None else False
-            cancel_status = (
-                ToolExecutionStatus.OUTCOME_UNKNOWN
-                if (metadata.side_effects and worker_active)
-                else ToolExecutionStatus.CANCELLED
-            )
-            cancel_msg = (
-                f"Cancellation requested for side-effectful tool '{metadata.name}' while "
-                "worker remained active; outcome is unknown."
-                if (metadata.side_effects and worker_active)
-                else f"Tool '{metadata.name}' execution was cancelled."
-            )
+            if snap is not None and snap.reconciled:
+                if snap.lifecycle_state is OperationLifecycleState.SUCCEEDED:
+                    cancel_status = ToolExecutionStatus.SUCCEEDED
+                    cancel_summary = snap.reconciled_outcome
+                    cancel_msg = None
+                elif snap.lifecycle_state is OperationLifecycleState.FAILED:
+                    cancel_status = ToolExecutionStatus.FAILED
+                    cancel_summary = None
+                    cancel_msg = snap.reconciled_outcome
+                else:
+                    cancel_status = ToolExecutionStatus.OUTCOME_UNKNOWN
+                    cancel_summary = None
+                    cancel_msg = snap.reconciled_outcome
+            else:
+                worker_active = snap.worker_active if snap is not None else False
+                cancel_status = (
+                    ToolExecutionStatus.OUTCOME_UNKNOWN
+                    if (metadata.side_effects and worker_active)
+                    else ToolExecutionStatus.CANCELLED
+                )
+                cancel_summary = None
+                cancel_msg = (
+                    f"Cancellation requested for side-effectful tool '{metadata.name}' while "
+                    "worker remained active; outcome is unknown."
+                    if (metadata.side_effects and worker_active)
+                    else f"Tool '{metadata.name}' execution was cancelled."
+                )
             try:
                 await asyncio.shield(
                     self._finalize_or_write_audit(
@@ -926,6 +1139,7 @@ class ToolExecutor:
                         approval_status=approval_status,
                         execution_status=cancel_status,
                         arguments=validated_dict,
+                        summary=cancel_summary,
                         error=cancel_msg,
                         attempts=1,
                         duration_ms=duration,
@@ -971,7 +1185,7 @@ class ToolExecutor:
 
         # 8. Strict output validation and size bounding.
         try:
-            validated_output = validate_tool_output(tool, raw_output)
+            bounded_output, truncated = self._validate_and_bound_output(tool, raw_output)
         except ToolResultValidationError as exc:
             duration = self._elapsed_ms(started)
             safe_err = redact_sensitive_text(str(exc), max_string_len=600)
@@ -1006,11 +1220,6 @@ class ToolExecutor:
                 audit_warning=audit_warn,
             )
 
-        output_dict = validated_output.model_dump(mode="json")
-        bounded_output, truncated = _bound_output_payload(
-            output_dict,
-            metadata.max_output_chars,
-        )
         duration = self._elapsed_ms(started)
         summary = (
             f"Tool '{metadata.name}' succeeded (truncated output)."
@@ -1024,7 +1233,6 @@ class ToolExecutor:
             side_effects=metadata.side_effects,
         )
 
-        # If final audit write fails after action succeeded, report BOTH action success & warning.
         audit_ok, audit_warn = await self._finalize_or_write_audit(
             intent_audit_id=intent_audit_id,
             request=request,

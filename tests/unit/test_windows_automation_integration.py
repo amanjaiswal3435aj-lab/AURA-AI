@@ -15,6 +15,8 @@ class _AlwaysApprove:
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=True,
             decided_by="integration_test",
         )

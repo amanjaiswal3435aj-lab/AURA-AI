@@ -51,3 +51,7 @@ schema-validated, policy-checked, bounded, and audited in local SQLite.
 ## Application lifecycle ordering
 
 `event_bus -> state_manager -> session_manager -> database_manager -> ai_provider_manager -> conversation_engine -> agent_engine -> task_manager`
+
+## Mandatory Approval Binding, Two-Stage Audit & Worker Reconciliation
+
+Every approved `ApprovalDecision` must carry matching `request_id`, `invocation_id`, and SHA-256 `arguments_digest` within expiration bounds. Protected/side-effectful tools require a durable `AuditRepository` by default (`require_audit_for_protected=True`), persist a pre-action `INTENT` row, verify `update_outcome()` affected rows, and validate detached worker outputs before recording `SUCCEEDED`.

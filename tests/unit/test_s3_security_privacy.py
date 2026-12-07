@@ -41,6 +41,8 @@ class _AlwaysApprove:
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=True,
             decided_by="privacy_test_user",
         )
@@ -146,6 +148,7 @@ async def test_clipboard_read_denied_by_default_and_requires_approval_when_opted
     opted_in_exec = ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(allow_clipboard_read=True)),
+        require_audit_for_protected=False,
     )
     blocked = await opted_in_exec.execute(
         ToolInvocationRequest(tool_name="read_clipboard", arguments={"max_chars": 100})
@@ -239,7 +242,7 @@ async def test_agent_blocks_sending_clipboard_and_system_info_to_cloud_provider_
             allow_cloud_sensitive_data=False,
         )
     )
-    executor_blocked = ToolExecutor(registry, policy_blocked)
+    executor_blocked = ToolExecutor(registry, policy_blocked, require_audit_for_protected=False)
     engine_blocked = AgentEngine(
         executor=executor_blocked,
         ai_manager=manager,
@@ -312,7 +315,7 @@ async def test_agent_blocks_sending_clipboard_and_system_info_to_cloud_provider_
         )
     )
     engine_cloud_opt_in = AgentEngine(
-        executor=ToolExecutor(registry, policy_allowed),
+        executor=ToolExecutor(registry, policy_allowed, require_audit_for_protected=False),
         ai_manager=manager,
         config=AgentEngineConfig(use_llm_planner=False, use_llm_synthesis=True),
     )

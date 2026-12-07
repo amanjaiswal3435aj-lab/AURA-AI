@@ -307,3 +307,7 @@ shell commands, arbitrary source strings, or LLM-generated instructions as
 executable work. Deterministic permission checks and approval decisions remain
 outside the task engine. Task records, results, exceptions, and closed-session
 identifiers are in-memory; persistence and process recovery are deferred.
+
+## Stabilization Hardening Addendum (Phases 1--7)
+
+As of 2026-12-07, Phases 1 through 7 are implemented and stabilized across 84 application modules, 15 wired services, and 30 registered built-in tools. Key enforced boundaries include fail-closed reparse-point inspection (`path_security.py`), mandatory `invocation_id` + SHA-256 `arguments_digest` approval binding, fail-closed two-stage `INTENT -> OUTCOME` auditing (with explicit `audit_persisted` truthfulness rather than guaranteed-persistence claims), detached worker output validation and coordinated shutdown draining before SQLite close, single monotonic AI deadlines, stale-model unavailability tracking, and disabled Phase 11 voice controls.

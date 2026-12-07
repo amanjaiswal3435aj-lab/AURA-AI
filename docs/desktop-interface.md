@@ -44,3 +44,7 @@ Qt main thread during SQLite queries, model streaming, or multi-step agent runs.
   fail-closed `ApprovalDialog`, live `SettingsPage`, dismissible
   `NotificationBanner` + `NotificationManager`, and `SystemTrayController` with
   minimize-to-tray and clean full exit.
+
+## Bridge Synchronization, Persistent Preferences & Disabled Voice UI
+
+`AsyncBackendBridge.stop()` preserves thread ownership and returns `False` if join times out. `DesktopPreferences` persist atomically in `<data_dir>/desktop_preferences.json`. `ModelSelectorBar` surfaces provider discovery errors visibly. `VoiceControlsWidget` remains disabled (`Voice disabled (Phase 11)`) until a real `VoiceBackend` is attached.

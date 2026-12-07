@@ -1,12 +1,14 @@
 """Shared filesystem security boundary for PolicyEngine and all path-using tools."""
 
 import ctypes
+import errno
 import os
 import stat
 import sys
 from collections.abc import Iterator, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from aura.tools.exceptions import ToolExecutionError
@@ -19,6 +21,8 @@ _OPEN_EXISTING = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
+_WINERROR_NOT_FOUND = frozenset({2, 3, 123})
+
 _RESERVED_WINDOWS_NAMES = frozenset(
     {
         "con",
@@ -30,11 +34,20 @@ _RESERVED_WINDOWS_NAMES = frozenset(
     }
 )
 
-_INVALID_COMPONENT_CHARS = frozenset('<>:"/\\|?*')
+_INVALID_COMPONENT_CHARS = frozenset(r'<>:"/\|?*')
 
 
 class PathSecurityError(ToolExecutionError):
     """Raised when a filesystem path violates approved-directory security rules."""
+
+
+class ReparseInspectionStatus(StrEnum):
+    """Result of non-following reparse-point / symlink inspection."""
+
+    NOT_REPARSE = "not_reparse"
+    REPARSE_OR_SYMLINK = "reparse_or_symlink"
+    NOT_FOUND = "not_found"
+    INSPECTION_FAILED = "inspection_failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,47 +127,94 @@ def normalize_approved_roots(approved_directories: Sequence[Path]) -> tuple[Path
     return tuple(roots)
 
 
-def is_reparse_point_or_symlink(path: Path) -> bool:
-    """Detect symlinks, Windows directory junctions, mount points, and reparse points.
+def _is_not_found_oserror(exc: OSError) -> bool:
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return True
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    return winerr in _WINERROR_NOT_FOUND
 
-    Uses non-following metadata checks so dangling links and Windows junctions
-    are detected reliably without traversing the link target.
-    """
+
+def inspect_reparse_point(path: Path) -> ReparseInspectionStatus:
+    """Inspect a path without following links, distinguishing NOT_FOUND from INSPECTION_FAILED."""
+    st: os.stat_result | None = None
+    lstat_not_found = False
+
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        if _is_not_found_oserror(exc):
+            lstat_not_found = True
+        else:
+            return ReparseInspectionStatus.INSPECTION_FAILED
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            return ReparseInspectionStatus.REPARSE_OR_SYMLINK
+        file_attrs = getattr(st, "st_file_attributes", 0)
+        if file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return ReparseInspectionStatus.REPARSE_OR_SYMLINK
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        if reparse_tag != 0:
+            return ReparseInspectionStatus.REPARSE_OR_SYMLINK
+
     try:
         if path.is_symlink():
-            return True
-    except OSError:
-        pass
+            return ReparseInspectionStatus.REPARSE_OR_SYMLINK
+    except OSError as exc:
+        if not _is_not_found_oserror(exc):
+            return ReparseInspectionStatus.INSPECTION_FAILED
 
     is_junction_fn = getattr(os.path, "isjunction", None)
     if callable(is_junction_fn):
         try:
             if is_junction_fn(path):
-                return True
-        except OSError:
-            pass
-
-    try:
-        st = os.lstat(path)
-    except OSError:
-        st = None
-
-    if st is not None:
-        if stat.S_ISLNK(st.st_mode):
-            return True
-        file_attrs = getattr(st, "st_file_attributes", 0)
-        if file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-            return True
-        reparse_tag = getattr(st, "st_reparse_tag", 0)
-        if reparse_tag != 0:
-            return True
+                return ReparseInspectionStatus.REPARSE_OR_SYMLINK
+        except OSError as exc:
+            if not _is_not_found_oserror(exc):
+                return ReparseInspectionStatus.INSPECTION_FAILED
 
     if _KERNEL32 is not None:
+        ctypes.set_last_error(0)
         attrs = int(_KERNEL32.GetFileAttributesW(str(path)))
-        if attrs != _INVALID_FILE_ATTRIBUTES and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
-            return True
+        if attrs == _INVALID_FILE_ATTRIBUTES:
+            win_err = int(ctypes.get_last_error())
+            if win_err in _WINERROR_NOT_FOUND and lstat_not_found:
+                return ReparseInspectionStatus.NOT_FOUND
+            return ReparseInspectionStatus.INSPECTION_FAILED
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return ReparseInspectionStatus.REPARSE_OR_SYMLINK
+        return ReparseInspectionStatus.NOT_REPARSE
 
+    if lstat_not_found:
+        return ReparseInspectionStatus.NOT_FOUND
+    return ReparseInspectionStatus.NOT_REPARSE
+
+
+def is_reparse_point_or_symlink(path: Path, *, fail_closed: bool = True) -> bool:
+    """Detect symlinks, Windows directory junctions, mount points, and reparse points.
+
+    When ``fail_closed=True`` (default), inspection failures (such as AccessDenied
+    or failed Win32 attribute queries) are treated conservatively as unsafe.
+    """
+    status = inspect_reparse_point(path)
+    if status is ReparseInspectionStatus.REPARSE_OR_SYMLINK:
+        return True
+    if status is ReparseInspectionStatus.INSPECTION_FAILED:
+        return fail_closed
     return False
+
+
+def assert_not_reparse_point(path: Path, *, label: str = "Path") -> None:
+    """Raise PathSecurityError if path is a reparse point/symlink or cannot be inspected."""
+    status = inspect_reparse_point(path)
+    if status is ReparseInspectionStatus.REPARSE_OR_SYMLINK:
+        raise PathSecurityError(f"{label} '{path}' is a symbolic link, junction, or reparse point.")
+    if status is ReparseInspectionStatus.INSPECTION_FAILED:
+        raise PathSecurityError(
+            f"{label} '{path}' could not be safely inspected for reparse points (fail-closed)."
+        )
 
 
 def get_windows_file_identity(path: Path) -> WindowsFileIdentity | None:
@@ -261,9 +321,14 @@ def _match_deepest_root(
 
 def _walk_and_verify_under_root(root: Path, rel_parts: Sequence[str], raw_path: str) -> Path:
     """Verify root and every relative segment below root against reparse redirection."""
-    if is_reparse_point_or_symlink(root):
+    root_status = inspect_reparse_point(root)
+    if root_status is ReparseInspectionStatus.REPARSE_OR_SYMLINK:
         raise PathSecurityError(
             f"Approved root '{root}' is a symbolic link or reparse point and cannot be used."
+        )
+    if root_status is ReparseInspectionStatus.INSPECTION_FAILED:
+        raise PathSecurityError(
+            f"Approved root '{root}' could not be safely inspected (fail-closed)."
         )
 
     current = root
@@ -272,10 +337,15 @@ def _walk_and_verify_under_root(root: Path, rel_parts: Sequence[str], raw_path: 
             continue
         validate_path_component(part)
         current = current / part
-        if is_reparse_point_or_symlink(current):
+        status = inspect_reparse_point(current)
+        if status is ReparseInspectionStatus.REPARSE_OR_SYMLINK:
             raise PathSecurityError(
                 f"Path '{raw_path}' traverses a symbolic link, junction, or reparse point "
                 f"at '{current.name}'."
+            )
+        if status is ReparseInspectionStatus.INSPECTION_FAILED:
+            raise PathSecurityError(
+                f"Path '{raw_path}' failed reparse-point safety inspection at '{current.name}'."
             )
 
     try:
@@ -319,25 +389,21 @@ def resolve_approved_path(
 
     if must_exist:
         for root in roots:
+            assert_not_reparse_point(root, label="Approved root")
             current = root
             for part in rel_parts:
                 current = current / part
-                if is_reparse_point_or_symlink(current):
-                    raise PathSecurityError(
-                        f"Path '{raw_str}' traverses a symbolic link, junction, or reparse point."
-                    )
+                assert_not_reparse_point(current, label="Path segment")
             if current.exists():
                 return _walk_and_verify_under_root(root, rel_parts, raw_str)
         raise PathSecurityError(f"Path '{raw_str}' was not found inside approved directories.")
 
     for root in roots:
+        assert_not_reparse_point(root, label="Approved root")
         current = root
         for part in rel_parts:
             current = current / part
-            if is_reparse_point_or_symlink(current):
-                raise PathSecurityError(
-                    f"Path '{raw_str}' traverses a symbolic link, junction, or reparse point."
-                )
+            assert_not_reparse_point(current, label="Path segment")
 
     return _walk_and_verify_under_root(roots[0], rel_parts, raw_str)
 
@@ -363,12 +429,12 @@ def is_path_within_approved_roots(
             validate_path_component(part)
 
         for root in roots:
-            if is_reparse_point_or_symlink(root):
+            if is_reparse_point_or_symlink(root, fail_closed=True):
                 return False
             current = root
             for part in rel_parts:
                 current = current / part
-                if is_reparse_point_or_symlink(current):
+                if is_reparse_point_or_symlink(current, fail_closed=True):
                     return False
 
         return any(
@@ -381,7 +447,7 @@ def is_path_within_approved_roots(
 def iter_approved_files(root: Path) -> Iterator[Path]:
     """Deterministically yield regular files inside root without following reparse points."""
     canonical_root = root.expanduser().resolve()
-    if not canonical_root.is_dir() or is_reparse_point_or_symlink(canonical_root):
+    if not canonical_root.is_dir() or is_reparse_point_or_symlink(canonical_root, fail_closed=True):
         return
 
     stack: list[Path] = [canonical_root]
@@ -396,7 +462,7 @@ def iter_approved_files(root: Path) -> Iterator[Path]:
         subdirs: list[Path] = []
         for entry in entries:
             entry_path = Path(entry.path)
-            if is_reparse_point_or_symlink(entry_path):
+            if is_reparse_point_or_symlink(entry_path, fail_closed=True):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):

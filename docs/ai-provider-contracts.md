@@ -55,3 +55,7 @@ SDKs, connect to Ollama or cloud services, add credentials, make network
 requests, load models, or modify application startup. Provider selection,
 configuration, registry integration, runtime adapters, retry policy, and
 fallback behavior belong to later Phase 3 milestones.
+
+## Capability Conservatism & Discovery Contracts
+
+`ProviderCapabilities` defaults conservatively to `False` for every feature. `AIProviderManager.discover_models()` returns a structured `ModelDiscoveryReport` with redacted `ProviderDiscoveryFailure` entries instead of silently masking offline providers as empty lists.

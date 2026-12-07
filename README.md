@@ -1,71 +1,61 @@
 # AURA AI
 
-**Autonomous Utility and Reasoning Assistant** — a local-first, permission-controlled personal AI desktop assistant for Windows 11.
+**Autonomous Utility and Reasoning Assistant** -- a local-first, permission-controlled personal AI desktop assistant for Windows 11.
 
-## Current status
+## Current Status
 
-Phase 1 — Project foundation: COMPLETE (2026-11-19). The Python package, validated configuration, rotating logging, startup failure handling, automated tests, linting, formatting, and dependency management have been implemented and verified.
+**Phases 1--7: COMPLETE & STABILIZED (2026-12-07).**
 
-## Development environment
+| Phase | Scope | Status |
+|---|---|---|
+| Phase 1 | Project Foundation, Settings, Logging, Bootstrap | Complete & Stabilized |
+| Phase 2 | Application Core (Lifecycle, Registry, EventBus, State, Sessions, Tasks) | Complete & Stabilized |
+| Phase 3 | AI Provider Engine (Ollama local-only, optional HTTPS OpenAI-compatible, Discovery, Deadlines) | Complete & Stabilized |
+| Phase 4 | Conversation Engine (SQLite + Alembic, Context Budgets, Summarization, Search) | Complete & Stabilized |
+| Phase 5 | Agent Architecture & Tool Calling (Planner, PolicyEngine, Mandatory Approval Binding, Two-Stage Audit) | Complete & Stabilized |
+| Phase 6 | PySide6 Desktop Interface (Chat, Streaming, Dashboards, Approval Dialog, Tray, Persistent Preferences) | Complete & Stabilized |
+| Phase 7 | Windows 11 Automation (30 Registered Typed Tools, Reparse-Safe Paths, Process/Win32 Safety) | Complete & Stabilized |
+| Phase 8+ | Advanced Capabilities & Voice Engine (Phase 11) | Not Started (Gated on Stabilization Acceptance) |
+
+## Non-Negotiable Architecture
+
+- **Deterministic Policy Authority:** The LLM never approves its own tool calls, modifies policy, or runs arbitrary shell/PowerShell commands.
+- **Deny-by-Default Boundaries:** Filesystem access requires `AURA_AGENT_APPROVED_DIRECTORIES`; app control requires `AURA_AGENT_ALLOWED_APPLICATIONS`; desktop input requires `AURA_AGENT_ALLOW_DESKTOP_INPUT=true`; clipboard reading requires `AURA_AGENT_ALLOW_CLIPBOARD_READ=true` plus per-operation approval; cloud sharing of local telemetry/clipboard/screenshots is blocked unless `AURA_AGENT_ALLOW_CLOUD_SENSITIVE_DATA=true`.
+- **Local-First & Resource-Aware:** Ollama stays loopback-only and lazy; AURA never auto-starts Ollama, auto-pulls models, or implicitly falls back to cloud providers.
+- **Voice UI:** Phase 11 voice engine is out of scope; microphone and TTS controls remain explicitly disabled until a real `VoiceBackend` is attached.
+
+## Development Environment
 
 - Windows 11, 64-bit
-- Official Python Software Foundation CPython 3.14.10
-- uv 0.13.8 or compatible
-- Git
-- Visual Studio Code
+- Official signed Python Software Foundation CPython 3.14.10 (`%LOCALAPPDATA%\Programs\Python\Python314\python.exe`)
+- `uv` 0.13.8+, Git, PowerShell, VS Code
 
-Use the official signed Python installation at:
+Do not use MSYS2 Python or unsigned interpreters blocked by Windows Application Control.
 
-```text
-%LOCALAPPDATA%\Programs\Python\Python314\python.exe
-```
-
-Do not use the MSYS2 Python executable or the unsigned uv-managed interpreter on this machine; Windows Application Control blocked those executables during environment inspection.
-
-## Setup (PowerShell)
-
-Run these commands from the repository root:
+## Setup & Verification (PowerShell)
 
 ```powershell
 $PYTHON = "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe"
 uv sync --python $PYTHON
+
+# Headless bootstrap check (resolves 15 services, clean RUNNING -> STOPPED lifecycle)
+uv run aura
+
+# Launch desktop GUI
+uv run aura-gui
+
+# Full verification suite (lockfile, bootstrap, pytest, ruff lint/format, pip check)
+.\scripts\verify.ps1
 ```
 
-Run the application foundation check:
+## Documentation
 
-```powershell
-uv run python -m aura
-```
-
-Run tests and lint checks:
-
-```powershell
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
-```
-
-To format files intentionally:
-
-```powershell
-uv run ruff format .
-```
-
-## Configuration
-
-Copy `.env.example` to `.env` when local configuration is needed. Environment variables use the `AURA_` prefix. Never store credentials, API keys, or personal secrets in `.env`, source control, logs, or conversation memory. A future secrets component will use Windows Credential Manager through a dedicated interface.
-
-The default application data directory is `%LOCALAPPDATA%\AURA AI`. Logs are written under its `logs` subdirectory, outside the source repository.
-
-## Current architectural boundaries
-
-- Model output is untrusted input; it cannot grant itself permissions.
-- Computer actions will be exposed only through registered, schema-validated tools.
-- Policy checks and human approvals remain outside the LLM.
-- No unrestricted shell execution or arbitrary generated-code execution is part of the foundation.
-- Local AI is optional; the application architecture will remain provider-independent.
-- User data, local databases, logs, model files, and secrets stay outside the Git repository.
-
-## Project roadmap
-
-See `docs/development-roadmap.md` and `docs/architecture.md`.
+- `docs/architecture.md` -- Implemented Phases 1--7 architecture and trust boundaries
+- `docs/development-roadmap.md` -- Phase milestones and stabilization gate
+- `docs/application-lifecycle.md` -- Service startup, coordinated shutdown, and worker draining
+- `docs/ai-provider-contracts.md` & `docs/ai-provider-management.md` -- Provider abstraction, discovery, and monotonic deadlines
+- `docs/conversation-engine.md` -- SQLite persistence, context budgets, and summarization
+- `docs/agent-and-tools.md` -- Tool contracts, mandatory approval binding, worker reconciliation, and two-stage audit
+- `docs/windows-automation.md` -- All 30 built-in tools and Win32/filesystem safety boundaries
+- `docs/desktop-interface.md` -- PySide6 GUI, AsyncBackendBridge, persistent preferences, and tray behavior
+- `docs/STABILIZATION_FINDINGS.md`, `docs/STABILIZATION_TEST_MATRIX.md`, `docs/STABILIZATION_ACCEPTANCE_REPORT.md`

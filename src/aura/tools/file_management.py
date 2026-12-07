@@ -1,6 +1,7 @@
 """Controlled Windows file management tools strictly confined to approved roots."""
 
 import asyncio
+import errno
 import os
 import shutil
 import stat
@@ -90,6 +91,11 @@ def _resolve_approved_path(
 ) -> Path:
     """Resolve a file or directory path strictly inside approved_directories."""
     return resolve_approved_path(raw_path, roots, must_exist=must_exist)
+
+
+def _is_cross_device_error(exc: OSError) -> bool:
+    """Return True only when an OSError represents a cross-volume/cross-device move."""
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
 
 
 def _same_filesystem_entry(path_a: Path, path_b: Path) -> bool:
@@ -652,22 +658,82 @@ class CopyPathTool(BaseTool[CopyPathInput, CopyPathOutput]):
                     raise ToolExecutionError(
                         f"Directory copy conflict: '{target_file}' exists as a directory."
                     )
-            for rel_dir in rel_dirs:
-                target_dir = _revalidate_derived_path(
-                    dest / rel_dir,
-                    self._roots,
-                    must_exist=False,
-                )
-                target_dir.mkdir(parents=True, exist_ok=True)
-            for rel_file, _ in rel_files:
-                src_file = source / rel_file
-                _ensure_not_reparse(src_file, label="Source file")
-                target_file = _revalidate_derived_path(
-                    dest / rel_file,
-                    self._roots,
-                    must_exist=False,
-                )
-                self._copy_single_file_atomic(src_file, target_file, overwrite=True)
+            stage_dir = Path(tempfile.mkdtemp(prefix=".aura_copystage_", dir=str(dest.parent)))
+            rollback_dir = Path(tempfile.mkdtemp(prefix=".aura_copyrb_", dir=str(dest.parent)))
+            rollback_complete = True
+            created_dirs: list[Path] = []
+            created_files: list[Path] = []
+            backed_up: list[tuple[Path, Path]] = []
+            try:
+                for rel_dir in rel_dirs:
+                    (stage_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+                for rel_file, expected_size in rel_files:
+                    src_file = source / rel_file
+                    _ensure_not_reparse(src_file, label="Source file")
+                    staged_file = stage_dir / rel_file
+                    staged_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, staged_file)
+                    if staged_file.stat().st_size != expected_size:
+                        raise ToolExecutionError(
+                            f"Staged copy verification failed for '{rel_file}'."
+                        )
+                for rel_dir in rel_dirs:
+                    target_dir = _revalidate_derived_path(
+                        dest / rel_dir, self._roots, must_exist=False
+                    )
+                    if not target_dir.exists():
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        created_dirs.append(target_dir)
+                for idx, (rel_file, _sz) in enumerate(rel_files):
+                    staged_file = stage_dir / rel_file
+                    target_file = _revalidate_derived_path(
+                        dest / rel_file, self._roots, must_exist=False
+                    )
+                    if target_file.exists():
+                        backup_copy = rollback_dir / f"orig_{idx}"
+                        os.replace(target_file, backup_copy)
+                        backed_up.append((backup_copy, target_file))
+                    try:
+                        os.replace(staged_file, target_file)
+                    except OSError as exc:
+                        raise ToolExecutionError(
+                            f"Failed committing copied file '{target_file}': {exc}"
+                        ) from exc
+                    if not any(dst_p == target_file for _, dst_p in backed_up):
+                        created_files.append(target_file)
+            except Exception as exc:
+                unrecovered: list[str] = []
+                for new_file in reversed(created_files):
+                    try:
+                        new_file.unlink(missing_ok=True)
+                    except OSError as rm_exc:
+                        rollback_complete = False
+                        unrecovered.append(f"remove {new_file}: {rm_exc}")
+                for backup_copy, orig_target in reversed(backed_up):
+                    try:
+                        if backup_copy.exists():
+                            os.replace(backup_copy, orig_target)
+                    except OSError as rb_exc:
+                        rollback_complete = False
+                        unrecovered.append(
+                            f"{orig_target} (backup preserved at '{backup_copy}': {rb_exc})"
+                        )
+                for new_dir in reversed(created_dirs):
+                    try:
+                        new_dir.rmdir()
+                    except OSError:
+                        pass
+                if not rollback_complete:
+                    raise ToolExecutionError(
+                        f"Directory copy failed ({exc}) and rollback was incomplete. "
+                        f"Recovery backups preserved at '{rollback_dir}'. "
+                        f"Unrecovered: {'; '.join(unrecovered)}"
+                    ) from exc
+                raise
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                if rollback_complete:
+                    shutil.rmtree(rollback_dir, ignore_errors=True)
 
         return CopyPathOutput(
             source_path=str(source),
@@ -775,23 +841,74 @@ class MovePathTool(BaseTool[MovePathInput, MovePathOutput]):
             raise PathSecurityError(f"Source '{source}' changed identity before move.")
 
         if not source_is_dir:
+            expected_size = source.stat().st_size
             try:
                 os.replace(source, dest)
-            except OSError:
-                # Cross-device fallback: copy to temp in dest.parent, replace, then unlink source.
+            except OSError as exc:
+                if not _is_cross_device_error(exc):
+                    raise ToolExecutionError(
+                        f"Move failed for '{source}' -> '{dest}': {exc}"
+                    ) from exc
                 fd, tmp_name = tempfile.mkstemp(prefix=".aura_move_", dir=str(dest.parent))
                 os.close(fd)
                 tmp_path = Path(tmp_name)
                 try:
                     shutil.copy2(source, tmp_path)
+                    if tmp_path.stat().st_size != expected_size:
+                        raise ToolExecutionError(
+                            f"Cross-volume move verification failed for '{dest}'."
+                        )
                     _revalidate_derived_path(dest, self._roots, must_exist=False)
                     os.replace(tmp_path, dest)
                 except Exception:
                     tmp_path.unlink(missing_ok=True)
                     raise
-                source.unlink()
+                try:
+                    source.unlink()
+                except OSError as unlink_exc:
+                    raise ToolExecutionError(
+                        f"Cross-volume move copied and verified '{dest}', but failed to remove "
+                        f"source '{source}' ({unlink_exc}); both paths currently exist."
+                    ) from unlink_exc
         else:
-            shutil.move(str(source), str(dest))
+            try:
+                os.rename(source, dest)
+            except OSError as exc:
+                if not _is_cross_device_error(exc):
+                    raise ToolExecutionError(
+                        f"Directory move failed for '{source}' -> '{dest}': {exc}"
+                    ) from exc
+                rel_dirs, rel_files, _total = _scan_directory_tree_safely(
+                    source,
+                    max_files=100_000,
+                    max_total_bytes=10 * 1024 * 1024 * 1024,
+                )
+                stage_dir = Path(tempfile.mkdtemp(prefix=".aura_movedir_", dir=str(dest.parent)))
+                try:
+                    for rel_dir in rel_dirs:
+                        (stage_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+                    for rel_file, exp_sz in rel_files:
+                        src_f = source / rel_file
+                        _ensure_not_reparse(src_f, label="Source file")
+                        dst_f = stage_dir / rel_file
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
+                        if dst_f.stat().st_size != exp_sz:
+                            raise ToolExecutionError(
+                                f"Cross-volume directory move verification failed for '{rel_file}'."
+                            )
+                    _revalidate_derived_path(dest, self._roots, must_exist=False)
+                    os.rename(stage_dir, dest)
+                except Exception:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    raise
+                try:
+                    shutil.rmtree(source)
+                except OSError as rm_exc:
+                    raise ToolExecutionError(
+                        f"Cross-volume directory move committed '{dest}', but failed to remove "
+                        f"source '{source}' ({rm_exc}); both directories currently exist."
+                    ) from rm_exc
 
         return MovePathOutput(source_path=str(source), destination_path=str(dest))
 
@@ -1495,6 +1612,7 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
     ) -> list[str]:
         """Commit staged entries into an existing directory with full rollback on failure."""
         rollback_dir = Path(tempfile.mkdtemp(prefix=".aura_zip_rb_", dir=str(rollback_parent)))
+        rollback_complete = True
         created_dirs: list[Path] = []
         created_files: list[Path] = []
         backed_up: list[tuple[Path, Path]] = []
@@ -1559,23 +1677,38 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
                     created_files.append(validated_target)
                 extracted.append(str(validated_target))
             return extracted
-        except Exception:
+        except Exception as exc:
+            unrecovered: list[str] = []
             for new_file in reversed(created_files):
-                new_file.unlink(missing_ok=True)
+                try:
+                    new_file.unlink(missing_ok=True)
+                except OSError as rm_exc:
+                    rollback_complete = False
+                    unrecovered.append(f"remove {new_file}: {rm_exc}")
             for backup_copy, orig_target in reversed(backed_up):
                 try:
                     if backup_copy.exists():
                         os.replace(backup_copy, orig_target)
-                except OSError:
-                    pass
+                except OSError as rb_exc:
+                    rollback_complete = False
+                    unrecovered.append(
+                        f"{orig_target} (backup preserved at '{backup_copy}': {rb_exc})"
+                    )
             for new_dir in reversed(created_dirs):
                 try:
                     new_dir.rmdir()
                 except OSError:
                     pass
+            if not rollback_complete:
+                raise ToolExecutionError(
+                    f"Archive extraction failed ({exc}). Rollback incomplete; original backups "
+                    f"preserved at recovery directory '{rollback_dir}'. "
+                    f"Unrecovered paths: {'; '.join(unrecovered)}"
+                ) from exc
             raise
         finally:
-            shutil.rmtree(rollback_dir, ignore_errors=True)
+            if rollback_complete:
+                shutil.rmtree(rollback_dir, ignore_errors=True)
 
     def _run_sync(self, params: ExtractArchiveInput) -> ExtractArchiveOutput:
         archive = _resolve_approved_path(

@@ -54,3 +54,7 @@ sending unbounded message history to local or cloud AI models.
 Shutdown runs in reverse order so `TaskManager` drains in-flight tasks before
 `ConversationEngine`, `AIProviderManager`, and `DatabaseManager` release their
 resources.
+
+## Untrusted Attachments & Storage Integrity
+
+File attachments are validated as bounded UTF-8 text and wrapped in untrusted data fences. SQLite runs in WAL mode with `PRAGMA foreign_keys=ON`, atomic `session_scope()` rollbacks, and reversible Alembic migrations (`0001`, `0002`).

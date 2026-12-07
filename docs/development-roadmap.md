@@ -195,3 +195,7 @@ documentation and an engineering review.
 
 No commit, push, deployment, cloud mutation or destructive
 cleanup is performed without explicit authorization.
+
+## Stabilization Gate Status (2026-12-07)
+
+Phases 1--7 remediation and hardening are complete and tracked in `docs/STABILIZATION_FINDINGS.md`, `docs/STABILIZATION_TEST_MATRIX.md`, and `docs/STABILIZATION_ACCEPTANCE_REPORT.md`. Phase 8 remains gated until final verification acceptance passes.

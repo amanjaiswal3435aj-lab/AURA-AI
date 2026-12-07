@@ -51,6 +51,7 @@ class OperationLifecycleState(StrEnum):
     PENDING = "pending"
     VALIDATED = "validated"
     AUTHORIZED = "authorized"
+    APPROVAL_REQUIRED = "approval_required"
     APPROVED = "approved"
     RUNNING = "running"
     SUCCEEDED = "succeeded"

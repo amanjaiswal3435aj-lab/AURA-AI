@@ -62,6 +62,9 @@ SENSITIVE_LOCAL_DATA_TOOLS: frozenset[str] = frozenset(
         "read_clipboard",
         "capture_screenshot",
         "get_system_info",
+        "get_resource_usage",
+        "get_disk_usage",
+        "get_battery_status",
         "get_network_status",
         "list_running_processes",
         "list_windows",
@@ -456,11 +459,21 @@ class PolicyEngine:
 
             if name == "close_application" and bool(args.get("force")):
                 raw_pid = args.get("pid")
-                if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+                raw_ct = args.get("create_time")
+                valid_pid = (
+                    isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+                )
+                valid_ct = (
+                    isinstance(raw_ct, (int, float))
+                    and not isinstance(raw_ct, bool)
+                    and float(raw_ct) > 0.0
+                )
+                if not valid_pid or not valid_ct:
                     return PolicyDecision(
                         decision=PolicyDecisionKind.DENY,
                         reason=(
-                            "Force-closing an application requires an explicit verified target pid."
+                            "Force-closing an application requires both an explicit verified "
+                            "target pid and process create_time snapshot."
                         ),
                         tool_name=name,
                         risk_level=risk,

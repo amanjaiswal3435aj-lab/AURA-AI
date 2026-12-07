@@ -50,6 +50,8 @@ class _ApprovingHandler:
         self.requests.append(request)
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=self._approve,
             decided_by="test_user",
             note=self._note,
@@ -298,6 +300,7 @@ async def test_executor_retries_idempotent_transient_failures_but_never_non_idem
         limits=ExecutionLimits(max_retries_per_tool_call=2),
         retry_delay_seconds=0.1,
         sleep=fake_sleep,
+        require_audit_for_protected=False,
     )
 
     ok = await executor.execute(

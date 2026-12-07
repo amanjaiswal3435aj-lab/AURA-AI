@@ -25,6 +25,8 @@ class _AlwaysApprove:
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=True,
             decided_by="test_user",
         )
@@ -200,6 +202,7 @@ async def test_discover_launch_window_and_close_enforce_allowlist_and_protected_
     executor = ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(allowed_applications=allowed, allow_desktop_input=False)),
+        require_audit_for_protected=False,
     )
     approver = _AlwaysApprove()
 
@@ -343,6 +346,7 @@ async def test_interact_ui_control_requires_desktop_input_policy_and_approval() 
     input_executor = ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(allowed_applications=allowed, allow_desktop_input=True)),
+        require_audit_for_protected=False,
     )
     ok = await input_executor.execute(
         ToolInvocationRequest(

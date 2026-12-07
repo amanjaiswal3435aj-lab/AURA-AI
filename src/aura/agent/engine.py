@@ -222,7 +222,8 @@ class AgentEngine:
         return None
 
     async def stop(self) -> None:
-        """Clear transient progress snapshots during application shutdown."""
+        """Drain detached tool worker reconciliations before clearing progress snapshots."""
+        await self._executor.shutdown(grace_seconds=5.0)
         self._task_progress.clear()
 
     def get_task_status(self, task_id: UUID) -> AgentProgressEvent | None:

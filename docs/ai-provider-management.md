@@ -55,3 +55,7 @@ initialization safely per provider.
 - No model loading during registration or selection.
 - No automatic model discovery or implicit cloud failover.
 - Provider output remains untrusted and cannot authorize application actions.
+
+## Monotonic Deadlines & Stale Model Reconciliation
+
+`AIProviderManager` enforces one overall monotonic deadline across `initialize_provider()`, generation/streaming, retry backoff, fallback targets, and model discovery. Successful discovery marks removed models unavailable via `is_model_available()` without erasing metadata during failed discovery.

@@ -56,3 +56,7 @@ and enforced deterministically by `PolicyEngine` plus defense-in-depth tool guar
   OS-critical chords blocked), `perform_mouse_action` (screen-bounds validated),
   `capture_screenshot` (`.png` confined to approved directories),
   `send_desktop_notification`.
+
+## Hardened Windows 11 Safety Boundaries
+
+All 30 built-in tools enforce fail-closed reparse/junction inspection, non-destructive ZIP rollback backup preservation, staged directory copies, `EXDEV`-only cross-volume moves, `pid` + `create_time` + canonical executable force-close binding, bounded `SendMessageTimeoutW` UI messages, allocation-before-empty clipboard writes, DIB-section virtual-screen screenshots, and cloud-disclosure blocking across all 9 `SENSITIVE_LOCAL_DATA_TOOLS`.

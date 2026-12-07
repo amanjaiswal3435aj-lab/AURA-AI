@@ -19,8 +19,9 @@ def run_desktop_app(
     logger: logging.Logger | None = None,
     enable_tray: bool = True,
     auto_close_ms: int | None = None,
+    shutdown_timeout_seconds: float = 15.0,
 ) -> int:
-    """Boot AURA's PySide6 desktop interface and shut down cleanly on exit."""
+    """Boot AURA's PySide6 desktop interface and verify coordinated shutdown on exit."""
     resolved_settings = settings or get_settings()
     resolved_logger = logger or configure_logging(resolved_settings)
 
@@ -31,6 +32,7 @@ def run_desktop_app(
     application = Application(resolved_settings, resolved_logger)
     bridge = AsyncBackendBridge(application)
     window: MainWindow | None = None
+    exit_code = 0
 
     try:
         bridge.start()
@@ -45,14 +47,24 @@ def run_desktop_app(
         if auto_close_ms is not None:
             QTimer.singleShot(max(1, auto_close_ms), window.force_quit)
 
-        return int(qt_app.exec())
+        exit_code = int(qt_app.exec())
     except Exception:
         resolved_logger.exception("AURA desktop GUI failed")
-        return 1
+        exit_code = 1
     finally:
         if window is not None:
             window.force_quit()
-        bridge.stop()
+        stopped_cleanly = bridge.stop(timeout_seconds=shutdown_timeout_seconds)
+        if not stopped_cleanly:
+            unresolved = application.tool_executor.unresolved_operations()
+            resolved_logger.error(
+                "AURA desktop shutdown incomplete: backend thread still alive "
+                "(unresolved_operations=%d).",
+                len(unresolved),
+            )
+            exit_code = 1
+
+    return exit_code
 
 
 def main() -> int:

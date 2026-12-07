@@ -28,6 +28,8 @@ class _AlwaysApprove:
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=True,
             decided_by="test_user",
         )
@@ -40,6 +42,7 @@ def _make_executor(approved_dir: Path) -> ToolExecutor:
     return ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(approved_directories=(approved_dir,))),
+        require_audit_for_protected=False,
     )
 
 

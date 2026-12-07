@@ -623,31 +623,31 @@ class Win32DesktopBackend:
         user32, kernel32, _ = self._apis()
         encoded = text.encode("utf-16-le") + b"\x00\x00"
 
-        self._open_clipboard_with_retry(user32)
+        hglobal = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
+        if not hglobal:
+            raise ToolExecutionError("Failed to allocate clipboard memory.")
+        ownership_transferred = False
         try:
-            if not user32.EmptyClipboard():
-                raise ToolExecutionError("Failed to clear Windows clipboard.")
-            hglobal = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
-            if not hglobal:
-                raise ToolExecutionError("Failed to allocate clipboard memory.")
-            ownership_transferred = False
+            ptr = kernel32.GlobalLock(hglobal)
+            if not ptr:
+                raise ToolExecutionError("Failed to lock clipboard memory.")
             try:
-                ptr = kernel32.GlobalLock(hglobal)
-                if not ptr:
-                    raise ToolExecutionError("Failed to lock clipboard memory.")
-                try:
-                    ctypes.memmove(ptr, encoded, len(encoded))
-                finally:
-                    kernel32.GlobalUnlock(hglobal)
+                ctypes.memmove(ptr, encoded, len(encoded))
+            finally:
+                kernel32.GlobalUnlock(hglobal)
+
+            self._open_clipboard_with_retry(user32)
+            try:
+                if not user32.EmptyClipboard():
+                    raise ToolExecutionError("Failed to clear Windows clipboard.")
                 if not user32.SetClipboardData(_CF_UNICODETEXT, hglobal):
                     raise ToolExecutionError("Failed to set clipboard text data.")
                 ownership_transferred = True
             finally:
-                # Windows owns hglobal once SetClipboardData succeeds; never double-free.
-                if not ownership_transferred:
-                    kernel32.GlobalFree(hglobal)
+                user32.CloseClipboard()
         finally:
-            user32.CloseClipboard()
+            if not ownership_transferred:
+                kernel32.GlobalFree(hglobal)
 
     def send_keyboard_shortcut(self, keys: tuple[str, ...]) -> None:
         user32, _, _ = self._apis()

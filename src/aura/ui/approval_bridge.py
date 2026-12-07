@@ -25,7 +25,7 @@ class DesktopApprovalBridge(QObject):
         self._lock = threading.Lock()
         self._pending: dict[
             UUID,
-            tuple[asyncio.AbstractEventLoop, asyncio.Future[ApprovalDecision]],
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[ApprovalDecision], ApprovalRequest],
         ] = {}
         self._closed = False
 
@@ -42,12 +42,14 @@ class DesktopApprovalBridge(QObject):
             if self._closed:
                 return ApprovalDecision(
                     request_id=request.request_id,
+                    invocation_id=request.invocation_id,
+                    arguments_digest=request.arguments_digest,
                     approved=False,
                     decided_by="desktop_approval_bridge",
                     note="Approval bridge is closed.",
                 )
             future: asyncio.Future[ApprovalDecision] = loop.create_future()
-            self._pending[request.request_id] = (loop, future)
+            self._pending[request.request_id] = (loop, future, request)
 
         self.approval_requested.emit(request)
 
@@ -57,6 +59,8 @@ class DesktopApprovalBridge(QObject):
         except TimeoutError:
             return ApprovalDecision(
                 request_id=request.request_id,
+                invocation_id=request.invocation_id,
+                arguments_digest=request.arguments_digest,
                 approved=False,
                 decided_by="desktop_approval_timeout",
                 note=(
@@ -75,17 +79,25 @@ class DesktopApprovalBridge(QObject):
         approved: bool,
         decided_by: str = "desktop_user",
         note: str | None = None,
+        invocation_id: UUID | None = None,
+        arguments_digest: str | None = None,
     ) -> bool:
-        """Resolve a pending approval request safely from the Qt main thread."""
+        """Resolve a pending approval request with mandatory invocation and digest binding."""
         with self._lock:
             entry = self._pending.pop(request_id, None)
 
         if entry is None:
             return False
 
-        loop, future = entry
+        loop, future, request = entry
+        bound_invocation_id = invocation_id if invocation_id is not None else request.invocation_id
+        bound_digest = (
+            arguments_digest if arguments_digest is not None else request.arguments_digest
+        )
         decision = ApprovalDecision(
             request_id=request_id,
+            invocation_id=bound_invocation_id,
+            arguments_digest=bound_digest,
             approved=approved,
             decided_by=decided_by,
             note=note,
@@ -107,9 +119,11 @@ class DesktopApprovalBridge(QObject):
             entries = list(self._pending.items())
             self._pending.clear()
 
-        for request_id, (loop, future) in entries:
+        for request_id, (loop, future, request) in entries:
             decision = ApprovalDecision(
                 request_id=request_id,
+                invocation_id=request.invocation_id,
+                arguments_digest=request.arguments_digest,
                 approved=False,
                 decided_by="desktop_shutdown",
                 note="Application shut down before approval was granted.",

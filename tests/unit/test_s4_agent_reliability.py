@@ -320,7 +320,9 @@ async def test_approval_rejects_mismatched_replayed_tampered_and_stale_decisions
             handler=write_op,
         )
     )
-    executor = ToolExecutor(registry, PolicyEngine(PolicyConfig()))
+    executor = ToolExecutor(
+        registry, PolicyEngine(PolicyConfig()), require_audit_for_protected=False
+    )
 
     # 1. Mismatched request_id rejected.
     class _WrongRequestIdHandler:

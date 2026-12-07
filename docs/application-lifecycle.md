@@ -160,3 +160,7 @@ The lifecycle implementation is covered by tests for:
 - Invalid state transitions.
 - Cancellation handling.
 - Application bootstrap integration.
+
+## Coordinated Shutdown & Worker Draining
+
+`LifecycleManager.shutdown()` stops components in strict reverse order: `TaskManager` -> `AgentEngine` (which calls `ToolExecutor.shutdown(grace_seconds=5.0)` to refuse new calls and drain detached worker reconciliations) -> `ConversationEngine` -> `AIProviderManager` -> `DatabaseManager` -> `SessionManager` -> `StateManager` -> `EventBus`. `run_desktop_app()` inspects `AsyncBackendBridge.stop()` and returns non-zero if shutdown is incomplete.

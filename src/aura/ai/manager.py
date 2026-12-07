@@ -121,6 +121,7 @@ class AIProviderManager:
 
         self._providers: dict[str, AIProvider] = {}
         self._models: dict[tuple[str, str], ModelMetadata] = {}
+        self._unavailable_models: set[tuple[str, str]] = set()
         self._initialization_locks: dict[str, asyncio.Lock] = {}
         self._initialized: set[str] = set()
         self._selected_model: tuple[str, str] | None = None
@@ -234,9 +235,16 @@ class AIProviderManager:
                 f"Model '{model_id}' is not registered for provider '{provider_id}'."
             ) from exc
 
+    def is_model_available(self, provider_id: str, model_id: str) -> bool:
+        """Return whether a registered model is currently available for selection/use."""
+        key = (provider_id, model_id)
+        return key in self._models and key not in self._unavailable_models
+
     def list_models(
         self,
         provider_id: str | None = None,
+        *,
+        include_unavailable: bool = False,
     ) -> tuple[ModelMetadata, ...]:
         """List registered metadata without contacting a provider."""
         if provider_id is not None:
@@ -244,8 +252,9 @@ class AIProviderManager:
 
         return tuple(
             metadata
-            for metadata in self._models.values()
-            if provider_id is None or metadata.provider_id == provider_id
+            for key, metadata in self._models.items()
+            if (provider_id is None or metadata.provider_id == provider_id)
+            and (include_unavailable or key not in self._unavailable_models)
         )
 
     def _upsert_discovered_model(self, provider: AIProvider, metadata: ModelMetadata) -> None:
@@ -265,7 +274,9 @@ class AIProviderManager:
                     f"Model '{metadata.model_id}' declares unsupported "
                     f"provider capability '{capability}'."
                 )
-        self._models[(metadata.provider_id, metadata.model_id)] = metadata
+        key = (metadata.provider_id, metadata.model_id)
+        self._models[key] = metadata
+        self._unavailable_models.discard(key)
 
     async def discover_models(
         self,
@@ -306,10 +317,16 @@ class AIProviderManager:
                     timeout_seconds=timeout_seconds,
                     provider_id=pid,
                 )
+                found_ids: set[str] = set()
                 for item in found:
+                    found_ids.add(item.model_id)
                     if register:
                         self._upsert_discovered_model(provider, item)
                     discovered.append(item)
+                if register:
+                    for reg_pid, reg_mid in tuple(self._models):
+                        if reg_pid == pid and reg_mid not in found_ids:
+                            self._unavailable_models.add((reg_pid, reg_mid))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -329,8 +346,12 @@ class AIProviderManager:
         )
 
     def select_model(self, provider_id: str, model_id: str) -> ModelMetadata:
-        """Select a registered model without initializing its provider."""
+        """Select an available registered model without initializing its provider."""
         metadata = self.get_model(provider_id, model_id)
+        if (provider_id, model_id) in self._unavailable_models:
+            raise ModelNotFoundError(
+                f"Model '{model_id}' for provider '{provider_id}' is currently unavailable."
+            )
         self._selected_model = (provider_id, model_id)
         return metadata
 
@@ -396,6 +417,10 @@ class AIProviderManager:
         """Verify that both the registered provider and model support a capability."""
         provider = self.get_provider(provider_id)
         metadata = self.get_model(provider_id, model_id)
+        if (provider_id, model_id) in self._unavailable_models:
+            raise ModelNotFoundError(
+                f"Model '{model_id}' for provider '{provider_id}' is currently unavailable."
+            )
 
         if not getattr(provider.capabilities, capability) or not getattr(
             metadata.capabilities,

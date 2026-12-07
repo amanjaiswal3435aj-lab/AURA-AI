@@ -37,6 +37,8 @@ class _AlwaysApprove:
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=True,
             decided_by="security_test",
         )
@@ -138,10 +140,17 @@ async def test_policy_and_tool_require_verified_pid_for_force_close() -> None:
     )
     assert denied.decision is PolicyDecisionKind.DENY
 
-    # PolicyEngine requires explicit approval when force=True has a target pid.
-    requires = engine.evaluate(
+    # PolicyEngine denies force=True when create_time snapshot is missing.
+    denied_no_ct = engine.evaluate(
         close_tool.metadata,
         {"app_name": "notepad.exe", "force": True, "pid": 4001},
+    )
+    assert denied_no_ct.decision is PolicyDecisionKind.DENY
+
+    # PolicyEngine requires explicit approval when force=True has pid and create_time.
+    requires = engine.evaluate(
+        close_tool.metadata,
+        {"app_name": "notepad.exe", "force": True, "pid": 4001, "create_time": 1700000000.0},
     )
     assert requires.decision is PolicyDecisionKind.REQUIRE_APPROVAL
 
@@ -262,6 +271,7 @@ async def test_real_windows_graceful_close_never_terminates_and_force_close_veri
         executor = ToolExecutor(
             registry,
             PolicyEngine(PolicyConfig(allowed_applications=frozenset({canonical_python}))),
+            require_audit_for_protected=False,
         )
         res = await executor.execute(
             ToolInvocationRequest(

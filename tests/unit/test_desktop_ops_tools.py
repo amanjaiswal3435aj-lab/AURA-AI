@@ -26,6 +26,8 @@ class _AlwaysApprove:
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(
             request_id=request.request_id,
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
             approved=True,
             decided_by="test_user",
         )
@@ -100,6 +102,7 @@ async def test_clipboard_screenshot_and_notifications_respect_policy_and_directo
     executor = ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(approved_directories=(approved,))),
+        require_audit_for_protected=False,
     )
     approver = _AlwaysApprove()
 
@@ -113,6 +116,7 @@ async def test_clipboard_screenshot_and_notifications_respect_policy_and_directo
     clipboard_executor = ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(approved_directories=(approved,), allow_clipboard_read=True)),
+        require_audit_for_protected=False,
     )
     read_blocked = await clipboard_executor.execute(
         ToolInvocationRequest(tool_name="read_clipboard", arguments={"max_chars": 10})
@@ -217,6 +221,7 @@ async def test_keyboard_shortcuts_and_mouse_actions_enforce_policy_allowlist_and
     input_executor = ToolExecutor(
         registry,
         PolicyEngine(PolicyConfig(allow_desktop_input=True)),
+        require_audit_for_protected=False,
     )
     ok_key = await input_executor.execute(
         ToolInvocationRequest(
