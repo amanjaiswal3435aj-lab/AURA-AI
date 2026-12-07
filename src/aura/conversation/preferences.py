@@ -33,8 +33,7 @@ class ResponseFormat(StrEnum):
 
 
 OptionalNote = (
-    Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
-    | None
+    Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None
 )
 
 

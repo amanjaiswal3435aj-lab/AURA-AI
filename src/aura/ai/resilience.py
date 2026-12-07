@@ -39,9 +39,7 @@ class RetryPolicy(BaseModel):
         """Return bounded wait duration in seconds after a 1-indexed failed attempt."""
         if failed_attempt < 1:
             raise ValueError("failed_attempt must be >= 1.")
-        raw_delay = self.initial_delay_seconds * (
-            self.backoff_multiplier ** (failed_attempt - 1)
-        )
+        raw_delay = self.initial_delay_seconds * (self.backoff_multiplier ** (failed_attempt - 1))
         return min(self.max_delay_seconds, raw_delay)
 
 

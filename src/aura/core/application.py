@@ -173,12 +173,8 @@ class Application:
         # Controlled Agent Architecture: ToolRegistry, PolicyEngine, ToolExecutor, AgentEngine.
         policy_config = settings.to_policy_config()
         self._tool_registry = ToolRegistry()
-        self._tool_registry.register(
-            SearchFilesTool(settings.agent_approved_directories)
-        )
-        self._tool_registry.register(
-            ReadTextFileTool(settings.agent_approved_directories)
-        )
+        self._tool_registry.register(SearchFilesTool(settings.agent_approved_directories))
+        self._tool_registry.register(ReadTextFileTool(settings.agent_approved_directories))
         for tool in create_system_info_tools():
             self._tool_registry.register(tool)
         for tool in create_file_management_tools(settings.agent_approved_directories):

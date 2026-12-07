@@ -379,9 +379,7 @@ async def test_executor_enforces_timeout_cancellation_and_output_size_limits() -
     # Cancellation must propagate immediately.
     started.clear()
     task = asyncio.create_task(
-        executor.execute(
-            ToolInvocationRequest(tool_name="slow_tool", arguments={"text": "cancel"})
-        )
+        executor.execute(ToolInvocationRequest(tool_name="slow_tool", arguments={"text": "cancel"}))
     )
     await started.wait()
     task.cancel()

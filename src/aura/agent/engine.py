@@ -22,7 +22,11 @@ from aura.agent.planner import (
     TaskGoal,
     TaskInterpreter,
 )
-from aura.agent.policy import ApprovalHandler, ExecutionLimits
+from aura.agent.policy import (
+    SENSITIVE_LOCAL_DATA_TOOLS,
+    ApprovalHandler,
+    ExecutionLimits,
+)
 from aura.ai.contracts import (
     GenerationParameters,
     GenerationRequest,
@@ -278,6 +282,27 @@ class AgentEngine:
                 expanded.append(merged)
         return expanded
 
+    def _is_remote_provider(self, provider_id: str | None) -> bool:
+        """Return whether the target AI provider transmits data off the local host."""
+        if self._ai_manager is None:
+            return False
+        resolved_id = provider_id
+        if resolved_id is None and self._ai_manager.selected_model is not None:
+            resolved_id = self._ai_manager.selected_model.provider_id
+        if not resolved_id:
+            return False
+        try:
+            provider = self._ai_manager.get_provider(resolved_id)
+        except Exception:
+            return True
+        explicit_local = getattr(provider, "is_local", None)
+        if isinstance(explicit_local, bool):
+            return not explicit_local
+        explicit_remote = getattr(provider, "is_remote", None)
+        if isinstance(explicit_remote, bool):
+            return explicit_remote
+        return resolved_id.strip().lower() not in {"ollama", "local", "local_ollama"}
+
     async def _synthesize_response(
         self,
         *,
@@ -295,10 +320,7 @@ class AgentEngine:
             use_llm_synthesis
             and self._ai_manager is not None
             and (model_id is not None or self._ai_manager.selected_model is not None)
-            and (
-                bool(all_tool_results)
-                or not goal.requires_tools
-            )
+            and (bool(all_tool_results) or not goal.requires_tools)
         )
 
         if can_use_llm:
@@ -306,6 +328,29 @@ class AgentEngine:
             selected = self._ai_manager.selected_model
             resolved_model = model_id or (selected.model_id if selected else None)
             resolved_provider = provider_id or (selected.provider_id if selected else None)
+            sensitive_tools_used = sorted(
+                {
+                    res.tool_name
+                    for res in all_tool_results
+                    if res.status is ToolExecutionStatus.SUCCEEDED
+                    and res.tool_name in SENSITIVE_LOCAL_DATA_TOOLS
+                }
+            )
+            allow_cloud_sensitive = self._executor.policy_engine.config.allow_cloud_sensitive_data
+            if (
+                resolved_model is not None
+                and sensitive_tools_used
+                and self._is_remote_provider(resolved_provider)
+                and not allow_cloud_sensitive
+            ):
+                gaps.append(
+                    "Blocked sending sensitive local tool output "
+                    f"({', '.join(sensitive_tools_used)}) to remote provider "
+                    f"'{resolved_provider}' (allow_cloud_sensitive_data=False); "
+                    "returned local deterministic report."
+                )
+                resolved_model = None
+
             if resolved_model is not None:
                 evidence = [
                     {
@@ -345,9 +390,7 @@ class AgentEngine:
                     if gen.content.strip():
                         return gen.content.strip()
                 except AIProviderError as exc:
-                    gaps.append(
-                        f"AI synthesis unavailable ({exc}); returned grounded tool report."
-                    )
+                    gaps.append(f"AI synthesis unavailable ({exc}); returned grounded tool report.")
 
         return self._build_deterministic_report(
             goal=goal,
@@ -368,9 +411,7 @@ class AgentEngine:
     ) -> str:
         lines: list[str] = [f"Task outcome for: {goal.objective}"]
 
-        succeeded = [
-            r for r in all_tool_results if r.status is ToolExecutionStatus.SUCCEEDED
-        ]
+        succeeded = [r for r in all_tool_results if r.status is ToolExecutionStatus.SUCCEEDED]
         if succeeded:
             lines.append(f"Completed {len(succeeded)} tool call(s).")
             for res in succeeded:
@@ -427,9 +468,7 @@ class AgentEngine:
             specs = self._executor.registry.list_specs()
             goal = self._interpreter.interpret(user_request, available_tools=specs)
             planner_mode = (
-                self._config.use_llm_planner
-                if use_llm_planner is None
-                else use_llm_planner
+                self._config.use_llm_planner if use_llm_planner is None else use_llm_planner
             )
             active_plan = await self._planner.create_plan(
                 goal,
@@ -451,9 +490,7 @@ class AgentEngine:
         synthesis_text = ""
 
         synth_mode = (
-            self._config.use_llm_synthesis
-            if use_llm_synthesis is None
-            else use_llm_synthesis
+            self._config.use_llm_synthesis if use_llm_synthesis is None else use_llm_synthesis
         )
 
         try:
@@ -552,9 +589,7 @@ class AgentEngine:
 
                             if result.status is ToolExecutionStatus.DENIED:
                                 had_denied = True
-                                gaps.append(
-                                    f"Policy denied '{result.tool_name}': {result.error}"
-                                )
+                                gaps.append(f"Policy denied '{result.tool_name}': {result.error}")
                             elif result.status is ToolExecutionStatus.APPROVAL_REQUIRED:
                                 had_approval_required = True
                                 gaps.append(
@@ -575,18 +610,15 @@ class AgentEngine:
                         if not step_results and limit_exceeded:
                             step_status = StepStatus.FAILED
                             had_failure = True
-                        elif all(
-                            r.status is ToolExecutionStatus.SUCCEEDED for r in step_results
-                        ) and not limit_exceeded:
-                            step_status = StepStatus.SUCCEEDED
-                        elif any(
-                            r.status is ToolExecutionStatus.SUCCEEDED for r in step_results
+                        elif (
+                            all(r.status is ToolExecutionStatus.SUCCEEDED for r in step_results)
+                            and not limit_exceeded
                         ):
                             step_status = StepStatus.SUCCEEDED
+                        elif any(r.status is ToolExecutionStatus.SUCCEEDED for r in step_results):
+                            step_status = StepStatus.SUCCEEDED
                         else:
-                            step_status = _map_tool_status_to_step_status(
-                                step_results[-1].status
-                            )
+                            step_status = _map_tool_status_to_step_status(step_results[-1].status)
                             step_error = step_error or step_results[-1].error
 
                         rec = StepExecutionRecord(

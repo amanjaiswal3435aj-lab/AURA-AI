@@ -216,8 +216,7 @@ def test_policy_engine_enforces_protected_processes_allowed_apps_and_desktop_inp
 
     # Desktop input is denied until explicitly enabled, then approval-gated.
     assert (
-        engine.evaluate(shortcut_meta, {"keys": ["ctrl", "c"]}).decision
-        is PolicyDecisionKind.DENY
+        engine.evaluate(shortcut_meta, {"keys": ["ctrl", "c"]}).decision is PolicyDecisionKind.DENY
     )
     enabled_input_engine = PolicyEngine(PolicyConfig(allow_desktop_input=True))
     assert (

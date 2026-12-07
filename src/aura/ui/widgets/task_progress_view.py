@@ -53,12 +53,8 @@ class TaskProgressView(QWidget):
         )
         self._step_table.setAlternatingRowColors(True)
         self._step_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._step_table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.Stretch
-        )
-        self._step_table.horizontalHeader().setSectionResizeMode(
-            4, QHeaderView.ResizeMode.Stretch
-        )
+        self._step_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self._step_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self._step_table, 2)
 
         bottom_row = QHBoxLayout()

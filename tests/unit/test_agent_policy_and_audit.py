@@ -91,22 +91,10 @@ def test_policy_engine_enforces_allowlist_denylist_and_approval_overrides() -> N
         )
     )
 
-    assert (
-        engine.evaluate(_tool_meta("blocked_tool")).decision
-        is PolicyDecisionKind.DENY
-    )
-    assert (
-        engine.evaluate(_tool_meta("unlisted_tool")).decision
-        is PolicyDecisionKind.DENY
-    )
-    assert (
-        engine.evaluate(_tool_meta("read_file")).decision
-        is PolicyDecisionKind.REQUIRE_APPROVAL
-    )
-    assert (
-        engine.evaluate(_tool_meta("search_files")).decision
-        is PolicyDecisionKind.ALLOW
-    )
+    assert engine.evaluate(_tool_meta("blocked_tool")).decision is PolicyDecisionKind.DENY
+    assert engine.evaluate(_tool_meta("unlisted_tool")).decision is PolicyDecisionKind.DENY
+    assert engine.evaluate(_tool_meta("read_file")).decision is PolicyDecisionKind.REQUIRE_APPROVAL
+    assert engine.evaluate(_tool_meta("search_files")).decision is PolicyDecisionKind.ALLOW
 
 
 def test_policy_engine_confines_filesystem_tools_to_approved_directories(

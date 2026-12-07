@@ -1,9 +1,12 @@
 """Controlled Windows file management tools strictly confined to approved roots."""
 
 import asyncio
+import os
 import shutil
 import stat
+import tempfile
 import zipfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -18,6 +21,14 @@ from aura.tools.contracts import (
     ToolRiskLevel,
 )
 from aura.tools.exceptions import ToolExecutionError
+from aura.tools.path_security import (
+    PathSecurityError,
+    get_windows_file_identity,
+    is_reparse_point_or_symlink,
+    normalize_approved_roots,
+    resolve_approved_path,
+    validate_path_component,
+)
 
 _EXTENSION_CATEGORIES: dict[str, str] = {
     ".txt": "documents",
@@ -68,14 +79,7 @@ _INVALID_NAME_CHARS = frozenset('<>:"/\\|?*')
 
 
 def _normalize_roots(approved_directories: Sequence[Path]) -> tuple[Path, ...]:
-    roots: list[Path] = []
-    seen: set[Path] = set()
-    for raw in approved_directories:
-        resolved = raw.expanduser().resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            roots.append(resolved)
-    return tuple(roots)
+    return normalize_approved_roots(approved_directories)
 
 
 def _resolve_approved_path(
@@ -85,58 +89,150 @@ def _resolve_approved_path(
     must_exist: bool,
 ) -> Path:
     """Resolve a file or directory path strictly inside approved_directories."""
-    if not roots:
-        raise ToolExecutionError("No approved directories are configured.")
+    return resolve_approved_path(raw_path, roots, must_exist=must_exist)
 
-    candidate = Path(raw_path).expanduser()
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-        if not any(resolved.is_relative_to(root) for root in roots):
-            raise ToolExecutionError(
-                f"Path '{raw_path}' is outside approved directories."
-            )
-        if must_exist and not resolved.exists():
-            raise ToolExecutionError(f"Path '{raw_path}' does not exist.")
-        return resolved
 
-    if ".." in candidate.parts:
-        raise ToolExecutionError(
-            f"Path '{raw_path}' must not contain parent traversal ('..')."
+def _same_filesystem_entry(path_a: Path, path_b: Path) -> bool:
+    """Return whether two existing paths refer to the same underlying filesystem entry."""
+    id_a = get_windows_file_identity(path_a)
+    id_b = get_windows_file_identity(path_b)
+    if id_a is not None and id_b is not None:
+        return (
+            id_a.volume_serial_number == id_b.volume_serial_number
+            and id_a.file_index == id_b.file_index
         )
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
 
-    if must_exist:
-        for root in roots:
-            resolved = (root / candidate).resolve()
-            if resolved.is_relative_to(root) and resolved.exists():
-                return resolved
-        raise ToolExecutionError(
-            f"Path '{raw_path}' was not found inside approved directories."
-        )
 
-    # For new relative paths, anchor inside the first approved root.
-    primary_root = roots[0]
-    resolved = (primary_root / candidate).resolve()
-    if not resolved.is_relative_to(primary_root):
-        raise ToolExecutionError(
-            f"Path '{raw_path}' resolves outside approved directories."
-        )
+def _ensure_not_reparse(path: Path, *, label: str = "Path") -> None:
+    """Raise PathSecurityError if path is a symlink, junction, or reparse point."""
+    if is_reparse_point_or_symlink(path):
+        raise PathSecurityError(f"{label} '{path}' is a symbolic link, junction, or reparse point.")
+
+
+def _revalidate_derived_path(
+    path: Path,
+    roots: tuple[Path, ...],
+    *,
+    must_exist: bool,
+) -> Path:
+    """Revalidate a derived path against approved roots and reparse-point rules."""
+    resolved = resolve_approved_path(str(path), roots, must_exist=must_exist)
+    _ensure_not_reparse(resolved)
     return resolved
 
 
+def _atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    roots: tuple[Path, ...],
+    *,
+    overwrite: bool,
+    create_parents: bool = False,
+) -> bool:
+    """Write bytes via temp file + atomic replace with pre-write revalidation."""
+    validated = _revalidate_derived_path(target, roots, must_exist=False)
+    existed = validated.exists()
+    if existed:
+        if validated.is_dir():
+            raise ToolExecutionError(f"Path '{validated}' is a directory.")
+        if not overwrite:
+            raise ToolExecutionError(f"File '{validated}' already exists and overwrite=False.")
+
+    parent = validated.parent
+    if not parent.exists():
+        if not create_parents:
+            raise ToolExecutionError(f"Parent directory '{parent}' does not exist.")
+        parent.mkdir(parents=True, exist_ok=True)
+    _revalidate_derived_path(parent, roots, must_exist=True)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".aura_tmp_", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+        _revalidate_derived_path(validated, roots, must_exist=False)
+        if validated.exists():
+            if validated.is_dir():
+                raise ToolExecutionError(f"Path '{validated}' is a directory.")
+            if not overwrite:
+                raise ToolExecutionError(
+                    f"File '{validated}' appeared before write and overwrite=False."
+                )
+        os.replace(tmp_path, validated)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return existed
+
+
+def _scan_directory_tree_safely(
+    source: Path,
+    *,
+    max_files: int,
+    max_total_bytes: int,
+) -> tuple[list[Path], list[tuple[Path, int]], int]:
+    """Collect relative directories and files without following symlinks or junctions."""
+    rel_dirs: list[Path] = []
+    rel_files: list[tuple[Path, int]] = []
+    total_bytes = 0
+
+    stack: list[Path] = [source]
+    while stack:
+        current = stack.pop()
+        _ensure_not_reparse(current, label="Source directory")
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: (e.name.lower(), e.name))
+        except OSError as exc:
+            raise ToolExecutionError(f"Failed to scan directory '{current}': {exc}") from exc
+
+        child_dirs: list[Path] = []
+        for entry in entries:
+            entry_path = Path(entry.path)
+            if is_reparse_point_or_symlink(entry_path):
+                raise PathSecurityError(
+                    f"Refusing to traverse symbolic link, junction, or reparse point "
+                    f"'{entry.name}'."
+                )
+            rel = entry_path.relative_to(source)
+            if entry.is_dir(follow_symlinks=False):
+                rel_dirs.append(rel)
+                child_dirs.append(entry_path)
+            elif entry.is_file(follow_symlinks=False):
+                size = entry.stat(follow_symlinks=False).st_size
+                total_bytes += size
+                rel_files.append((rel, size))
+                if len(rel_files) > max_files:
+                    raise ToolExecutionError(
+                        f"Directory copy exceeds max file count ({max_files})."
+                    )
+                if total_bytes > max_total_bytes:
+                    raise ToolExecutionError(
+                        f"Directory copy exceeds max byte limit ({max_total_bytes} bytes)."
+                    )
+        stack.extend(reversed(child_dirs))
+
+    return rel_dirs, rel_files, total_bytes
+
+
 def _validate_single_name(name: str, *, field_label: str) -> str:
-    """Validate a single filename or folder name with no separators or traversal."""
-    cleaned = name.strip()
-    if not cleaned or cleaned in {".", ".."}:
+    """Validate a single filename or folder name with no separators or Windows hazards."""
+    if not name or not name.strip():
         raise ToolExecutionError(f"{field_label} must be a valid name.")
-    if any(ch in _INVALID_NAME_CHARS for ch in cleaned):
-        raise ToolExecutionError(
-            f"{field_label} '{cleaned}' contains invalid path characters."
-        )
-    if Path(cleaned).name != cleaned:
-        raise ToolExecutionError(
-            f"{field_label} '{cleaned}' must not contain directory separators."
-        )
-    return cleaned
+    if name != name.strip():
+        raise PathSecurityError(f"{field_label} must not have leading or trailing whitespace.")
+    if name in {".", ".."}:
+        raise ToolExecutionError(f"{field_label} must be a valid name.")
+    if any(ch in _INVALID_NAME_CHARS for ch in name):
+        raise ToolExecutionError(f"{field_label} '{name}' contains invalid path characters.")
+    if Path(name).name != name:
+        raise ToolExecutionError(f"{field_label} '{name}' must not contain directory separators.")
+    return validate_path_component(name)
 
 
 def _categorize_filename(path: Path) -> str:
@@ -189,15 +285,12 @@ class CreateDirectoryTool(BaseTool[CreateDirectoryInput, CreateDirectoryOutput])
 
     def _run_sync(self, params: CreateDirectoryInput) -> CreateDirectoryOutput:
         target = _resolve_approved_path(params.path, self._roots, must_exist=False)
+        _ensure_not_reparse(target, label="Directory")
         if target.exists():
             if not target.is_dir():
-                raise ToolExecutionError(
-                    f"Path '{target}' already exists as a file."
-                )
+                raise ToolExecutionError(f"Path '{target}' already exists as a file.")
             if not params.exist_ok:
-                raise ToolExecutionError(
-                    f"Directory '{target}' already exists."
-                )
+                raise ToolExecutionError(f"Directory '{target}' already exists.")
             return CreateDirectoryOutput(
                 path=str(target),
                 created=False,
@@ -205,9 +298,8 @@ class CreateDirectoryTool(BaseTool[CreateDirectoryInput, CreateDirectoryOutput])
             )
 
         if not params.parents and not target.parent.exists():
-            raise ToolExecutionError(
-                f"Parent directory '{target.parent}' does not exist."
-            )
+            raise ToolExecutionError(f"Parent directory '{target.parent}' does not exist.")
+        _revalidate_derived_path(target, self._roots, must_exist=False)
         target.mkdir(parents=params.parents, exist_ok=params.exist_ok)
         return CreateDirectoryOutput(
             path=str(target),
@@ -243,9 +335,7 @@ class WriteTextFileTool(BaseTool[WriteTextFileInput, WriteTextFileOutput]):
         self._roots = _normalize_roots(approved_directories)
         self._metadata = ToolMetadata(
             name="write_text_file",
-            description=(
-                "Create or overwrite a UTF-8 text file inside approved directories."
-            ),
+            description=("Create or overwrite a UTF-8 text file inside approved directories."),
             category=ToolCategory.FILESYSTEM,
             risk_level=ToolRiskLevel.LOCAL_WRITE,
             side_effects=True,
@@ -268,28 +358,18 @@ class WriteTextFileTool(BaseTool[WriteTextFileInput, WriteTextFileOutput]):
 
     def _run_sync(self, params: WriteTextFileInput) -> WriteTextFileOutput:
         target = _resolve_approved_path(params.path, self._roots, must_exist=False)
-        existed = target.exists()
-        if existed:
-            if target.is_dir():
-                raise ToolExecutionError(f"Path '{target}' is a directory.")
-            if not params.overwrite:
-                raise ToolExecutionError(
-                    f"File '{target}' already exists and overwrite=False."
-                )
-
-        if not target.parent.exists():
-            if not params.create_parents:
-                raise ToolExecutionError(
-                    f"Parent directory '{target.parent}' does not exist."
-                )
-            target.parent.mkdir(parents=True, exist_ok=True)
-
         encoded = params.content.encode("utf-8")
-        target.write_bytes(encoded)
+        overwritten = _atomic_write_bytes(
+            target,
+            encoded,
+            self._roots,
+            overwrite=params.overwrite,
+            create_parents=params.create_parents,
+        )
         return WriteTextFileOutput(
             path=str(target),
             bytes_written=len(encoded),
-            overwritten=existed,
+            overwritten=overwritten,
         )
 
     async def execute(self, params: WriteTextFileInput) -> WriteTextFileOutput:
@@ -343,22 +423,43 @@ class RenamePathTool(BaseTool[RenamePathInput, RenamePathOutput]):
         source = _resolve_approved_path(params.path, self._roots, must_exist=True)
         if source in self._roots:
             raise ToolExecutionError("Cannot rename a configured approved root folder.")
+        _ensure_not_reparse(source, label="Source path")
+        source_id = get_windows_file_identity(source)
+        source_is_dir = source.is_dir()
+
         clean_name = _validate_single_name(params.new_name, field_label="new_name")
-        destination = (source.parent / clean_name).resolve()
-        if not any(destination.is_relative_to(root) for root in self._roots):
-            raise ToolExecutionError(
-                f"Renamed path '{destination}' escapes approved directories."
-            )
-        if destination.exists() and not params.overwrite:
-            raise ToolExecutionError(
-                f"Target '{destination}' already exists and overwrite=False."
-            )
-        if destination.exists() and destination.is_dir():
-            raise ToolExecutionError(
-                f"Cannot overwrite existing directory '{destination}'."
-            )
-        source.replace(destination)
-        return RenamePathOutput(old_path=str(source), new_path=str(destination))
+        derived_dest = source.parent / clean_name
+        _revalidate_derived_path(derived_dest, self._roots, must_exist=False)
+
+        same_entry = derived_dest.exists() and _same_filesystem_entry(source, derived_dest)
+        if same_entry:
+            if source.name == clean_name:
+                raise ToolExecutionError("Target name is identical to the current name.")
+        elif derived_dest.exists():
+            if derived_dest.is_dir():
+                raise ToolExecutionError(f"Cannot overwrite existing directory '{derived_dest}'.")
+            if source_is_dir:
+                raise ToolExecutionError(
+                    f"Cannot rename directory '{source}' over existing file '{derived_dest}'."
+                )
+            if not params.overwrite:
+                raise ToolExecutionError(
+                    f"Target '{derived_dest}' already exists and overwrite=False."
+                )
+
+        # Revalidate source identity and derived destination immediately before rename.
+        if not source.exists():
+            raise ToolExecutionError(f"Source '{source}' disappeared before rename.")
+        _ensure_not_reparse(source, label="Source path")
+        if source_id is not None and get_windows_file_identity(source) != source_id:
+            raise PathSecurityError(f"Source '{source}' changed identity before rename.")
+        _revalidate_derived_path(derived_dest, self._roots, must_exist=False)
+
+        if same_entry or not derived_dest.exists():
+            os.rename(source, derived_dest)
+        else:
+            os.replace(source, derived_dest)
+        return RenamePathOutput(old_path=str(source), new_path=str(derived_dest))
 
     async def execute(self, params: RenamePathInput) -> RenamePathOutput:
         return await asyncio.to_thread(self._run_sync, params)
@@ -418,34 +519,71 @@ class CopyPathTool(BaseTool[CopyPathInput, CopyPathOutput]):
     def output_model(self) -> type[CopyPathOutput]:
         return CopyPathOutput
 
+    def _copy_single_file_atomic(
+        self,
+        source: Path,
+        dest: Path,
+        *,
+        overwrite: bool,
+    ) -> None:
+        _revalidate_derived_path(dest, self._roots, must_exist=False)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _revalidate_derived_path(dest.parent, self._roots, must_exist=True)
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".aura_copy_", dir=str(dest.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copy2(source, tmp_path)
+            _revalidate_derived_path(dest, self._roots, must_exist=False)
+            if dest.exists():
+                if dest.is_dir():
+                    raise ToolExecutionError(f"Cannot overwrite existing directory '{dest}'.")
+                if not overwrite:
+                    raise ToolExecutionError(
+                        f"Destination '{dest}' already exists and overwrite=False."
+                    )
+            os.replace(tmp_path, dest)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def _run_sync(self, params: CopyPathInput) -> CopyPathOutput:
         source = _resolve_approved_path(params.source_path, self._roots, must_exist=True)
-        dest = _resolve_approved_path(
-            params.destination_path,
-            self._roots,
-            must_exist=False,
-        )
-        if source.is_symlink():
-            raise ToolExecutionError("Copying symbolic links is not allowed.")
-        if source == dest:
+        dest = _resolve_approved_path(params.destination_path, self._roots, must_exist=False)
+        _ensure_not_reparse(source, label="Source path")
+        _ensure_not_reparse(dest, label="Destination path")
+        source_id = get_windows_file_identity(source)
+
+        if source == dest or (dest.exists() and _same_filesystem_entry(source, dest)):
             raise ToolExecutionError("source_path and destination_path must differ.")
 
         if source.is_file():
+            if dest.exists() and dest.is_dir():
+                dest = _revalidate_derived_path(
+                    dest / source.name,
+                    self._roots,
+                    must_exist=False,
+                )
+            if dest.exists() and _same_filesystem_entry(source, dest):
+                raise ToolExecutionError("source_path and destination_path refer to the same file.")
             if dest.exists():
                 if dest.is_dir():
-                    dest = (dest / source.name).resolve()
-                if dest.exists() and not params.overwrite:
+                    raise ToolExecutionError(
+                        f"Cannot copy file '{source.name}' over existing directory '{dest}'."
+                    )
+                if not params.overwrite:
                     raise ToolExecutionError(
                         f"Destination '{dest}' already exists and overwrite=False."
                     )
             size = source.stat().st_size
             if size > self._max_total_bytes:
                 raise ToolExecutionError(
-                    f"File '{source.name}' exceeds max copy limit "
-                    f"({self._max_total_bytes} bytes)."
+                    f"File '{source.name}' exceeds max copy limit ({self._max_total_bytes} bytes)."
                 )
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, dest)
+            if source_id is not None and get_windows_file_identity(source) != source_id:
+                raise PathSecurityError(f"Source '{source}' changed identity before copy.")
+            self._copy_single_file_atomic(source, dest, overwrite=params.overwrite)
             return CopyPathOutput(
                 source_path=str(source),
                 destination_path=str(dest),
@@ -456,37 +594,86 @@ class CopyPathTool(BaseTool[CopyPathInput, CopyPathOutput]):
 
         if dest.is_relative_to(source):
             raise ToolExecutionError("Cannot copy a directory into itself.")
-        if dest.exists() and not params.overwrite:
-            raise ToolExecutionError(
-                f"Destination directory '{dest}' already exists and overwrite=False."
-            )
-
-        files: list[Path] = []
-        total_bytes = 0
-        for entry in sorted(source.rglob("*")):
-            if entry.is_symlink():
+        if dest.exists():
+            if not dest.is_dir():
                 raise ToolExecutionError(
-                    f"Refusing to copy symbolic link '{entry.name}'."
+                    f"Cannot copy directory '{source}' over existing file '{dest}'."
                 )
-            if entry.is_file():
-                files.append(entry)
-                total_bytes += entry.stat().st_size
-                if len(files) > self._max_files:
-                    raise ToolExecutionError(
-                        f"Directory copy exceeds max file count ({self._max_files})."
-                    )
-                if total_bytes > self._max_total_bytes:
-                    raise ToolExecutionError(
-                        f"Directory copy exceeds max byte limit "
-                        f"({self._max_total_bytes} bytes)."
-                    )
+            if not params.overwrite:
+                raise ToolExecutionError(
+                    f"Destination directory '{dest}' already exists and overwrite=False."
+                )
 
-        shutil.copytree(source, dest, dirs_exist_ok=params.overwrite)
+        rel_dirs, rel_files, total_bytes = _scan_directory_tree_safely(
+            source,
+            max_files=self._max_files,
+            max_total_bytes=self._max_total_bytes,
+        )
+
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _revalidate_derived_path(dest.parent, self._roots, must_exist=True)
+            stage_dir = Path(tempfile.mkdtemp(prefix=".aura_copytree_", dir=str(dest.parent)))
+            try:
+                for rel_dir in rel_dirs:
+                    (stage_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+                for rel_file, _ in rel_files:
+                    src_file = source / rel_file
+                    _ensure_not_reparse(src_file, label="Source file")
+                    dst_file = stage_dir / rel_file
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+                _revalidate_derived_path(dest, self._roots, must_exist=False)
+                if dest.exists():
+                    raise ToolExecutionError(f"Destination '{dest}' appeared during copy.")
+                os.rename(stage_dir, dest)
+            except Exception:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+        else:
+            # Pre-validate all derived destination directories and files before mutating.
+            for rel_dir in rel_dirs:
+                target_dir = _revalidate_derived_path(
+                    dest / rel_dir,
+                    self._roots,
+                    must_exist=False,
+                )
+                if target_dir.exists() and not target_dir.is_dir():
+                    raise ToolExecutionError(
+                        f"Directory copy conflict: '{target_dir}' exists as a file."
+                    )
+            for rel_file, _ in rel_files:
+                target_file = _revalidate_derived_path(
+                    dest / rel_file,
+                    self._roots,
+                    must_exist=False,
+                )
+                if target_file.exists() and target_file.is_dir():
+                    raise ToolExecutionError(
+                        f"Directory copy conflict: '{target_file}' exists as a directory."
+                    )
+            for rel_dir in rel_dirs:
+                target_dir = _revalidate_derived_path(
+                    dest / rel_dir,
+                    self._roots,
+                    must_exist=False,
+                )
+                target_dir.mkdir(parents=True, exist_ok=True)
+            for rel_file, _ in rel_files:
+                src_file = source / rel_file
+                _ensure_not_reparse(src_file, label="Source file")
+                target_file = _revalidate_derived_path(
+                    dest / rel_file,
+                    self._roots,
+                    must_exist=False,
+                )
+                self._copy_single_file_atomic(src_file, target_file, overwrite=True)
+
         return CopyPathOutput(
             source_path=str(source),
             destination_path=str(dest),
             is_directory=True,
-            files_copied=len(files),
+            files_copied=len(rel_files),
             bytes_copied=total_bytes,
         )
 
@@ -541,31 +728,71 @@ class MovePathTool(BaseTool[MovePathInput, MovePathOutput]):
         source = _resolve_approved_path(params.source_path, self._roots, must_exist=True)
         if source in self._roots:
             raise ToolExecutionError("Cannot move a configured approved root directory.")
-        dest = _resolve_approved_path(
-            params.destination_path,
-            self._roots,
-            must_exist=False,
-        )
-        if source == dest:
-            raise ToolExecutionError("source_path and destination_path must differ.")
-        if source.is_dir() and dest.is_relative_to(source):
-            raise ToolExecutionError("Cannot move a directory into itself.")
+        _ensure_not_reparse(source, label="Source path")
+        source_id = get_windows_file_identity(source)
+        source_is_dir = source.is_dir()
+
+        dest = _resolve_approved_path(params.destination_path, self._roots, must_exist=False)
+        _ensure_not_reparse(dest, label="Destination path")
 
         if dest.exists() and dest.is_dir():
-            dest = (dest / source.name).resolve()
+            if _same_filesystem_entry(source, dest):
+                raise ToolExecutionError("source_path and destination_path must differ.")
+            dest = _revalidate_derived_path(dest / source.name, self._roots, must_exist=False)
+
+        if source == dest or (dest.exists() and _same_filesystem_entry(source, dest)):
+            raise ToolExecutionError("source_path and destination_path must differ.")
+        if source_is_dir and dest.is_relative_to(source):
+            raise ToolExecutionError("Cannot move a directory into itself.")
+
         if dest.exists():
+            if dest.is_dir():
+                raise ToolExecutionError(f"Cannot overwrite existing directory '{dest}'.")
+            if source_is_dir:
+                raise ToolExecutionError(
+                    f"Cannot move directory '{source}' over existing file '{dest}'."
+                )
             if not params.overwrite:
                 raise ToolExecutionError(
                     f"Destination '{dest}' already exists and overwrite=False."
                 )
-            if dest.is_dir():
-                raise ToolExecutionError(
-                    f"Cannot overwrite existing directory '{dest}'."
-                )
-            dest.unlink()
+
+        if source_is_dir:
+            # Verify no reparse points or junctions are hidden inside the moved tree.
+            _scan_directory_tree_safely(
+                source,
+                max_files=100_000,
+                max_total_bytes=10 * 1024 * 1024 * 1024,
+            )
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(dest))
+        _revalidate_derived_path(dest.parent, self._roots, must_exist=True)
+        _revalidate_derived_path(dest, self._roots, must_exist=False)
+
+        if not source.exists():
+            raise ToolExecutionError(f"Source '{source}' disappeared before move.")
+        if source_id is not None and get_windows_file_identity(source) != source_id:
+            raise PathSecurityError(f"Source '{source}' changed identity before move.")
+
+        if not source_is_dir:
+            try:
+                os.replace(source, dest)
+            except OSError:
+                # Cross-device fallback: copy to temp in dest.parent, replace, then unlink source.
+                fd, tmp_name = tempfile.mkstemp(prefix=".aura_move_", dir=str(dest.parent))
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    shutil.copy2(source, tmp_path)
+                    _revalidate_derived_path(dest, self._roots, must_exist=False)
+                    os.replace(tmp_path, dest)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                source.unlink()
+        else:
+            shutil.move(str(source), str(dest))
+
         return MovePathOutput(source_path=str(source), destination_path=str(dest))
 
     async def execute(self, params: MovePathInput) -> MovePathOutput:
@@ -608,30 +835,56 @@ class ApplyOrganizeFolderOutput(StrictToolModel):
 
 def _compute_organize_plan(
     directory: Path,
+    roots: tuple[Path, ...],
     *,
     allowed_categories: tuple[str, ...],
     max_moves: int,
 ) -> tuple[list[PlannedFileMove], list[str]]:
+    _ensure_not_reparse(directory, label="Directory")
     if not directory.is_dir():
         raise ToolExecutionError(f"Directory '{directory}' does not exist.")
     cat_filter = {c.strip().lower() for c in allowed_categories if c.strip()}
     planned: list[PlannedFileMove] = []
     skipped: list[str] = []
+    reserved_dests: set[str] = set()
 
-    for entry in sorted(directory.iterdir()):
-        if not entry.is_file() or entry.is_symlink() or entry.name.startswith("."):
+    with os.scandir(directory) as it:
+        entries = sorted(it, key=lambda e: (e.name.lower(), e.name))
+
+    for entry in entries:
+        entry_path = Path(entry.path)
+        if entry.name.startswith("."):
             continue
-        category = _categorize_filename(entry)
+        if is_reparse_point_or_symlink(entry_path):
+            skipped.append(f"{entry.name} (skipped: symbolic link or reparse point)")
+            continue
+        if not entry.is_file(follow_symlinks=False):
+            continue
+
+        category = _categorize_filename(entry_path)
         if cat_filter and category not in cat_filter:
             skipped.append(entry.name)
             continue
-        dest = (directory / category / entry.name).resolve()
-        if dest.exists():
+
+        cat_dir = directory / category
+        if is_reparse_point_or_symlink(cat_dir):
+            raise PathSecurityError(
+                f"Organization target folder '{category}' is a symbolic link or reparse point."
+            )
+        if cat_dir.exists() and not cat_dir.is_dir():
+            skipped.append(f"{entry.name} (category path '{category}' is a file)")
+            continue
+
+        dest = _revalidate_derived_path(cat_dir / entry.name, roots, must_exist=False)
+        dest_key = str(dest).lower()
+        if dest.exists() or dest_key in reserved_dests:
             skipped.append(f"{entry.name} (collision at {category}/{entry.name})")
             continue
+
+        reserved_dests.add(dest_key)
         planned.append(
             PlannedFileMove(
-                source_path=str(entry.resolve()),
+                source_path=str(entry_path.resolve()),
                 destination_path=str(dest),
                 category=category,
             )
@@ -641,9 +894,7 @@ def _compute_organize_plan(
     return planned, skipped
 
 
-class PreviewOrganizeFolderTool(
-    BaseTool[OrganizeFolderInput, PreviewOrganizeFolderOutput]
-):
+class PreviewOrganizeFolderTool(BaseTool[OrganizeFolderInput, PreviewOrganizeFolderOutput]):
     """Preview how direct files in an approved folder would be organized by type."""
 
     def __init__(self, approved_directories: Sequence[Path] = ()) -> None:
@@ -682,6 +933,7 @@ class PreviewOrganizeFolderTool(
         )
         planned, skipped = _compute_organize_plan(
             target_dir,
+            self._roots,
             allowed_categories=params.categories,
             max_moves=params.max_moves,
         )
@@ -738,18 +990,41 @@ class ApplyOrganizeFolderTool(BaseTool[OrganizeFolderInput, ApplyOrganizeFolderO
         )
         planned, skipped = _compute_organize_plan(
             target_dir,
+            self._roots,
             allowed_categories=params.categories,
             max_moves=params.max_moves,
         )
         executed: list[PlannedFileMove] = []
         for move in planned:
             src = Path(move.source_path)
-            dst = Path(move.destination_path)
+            if not src.exists():
+                skipped.append(f"{src.name} (source disappeared before move)")
+                continue
+            _ensure_not_reparse(src, label="Source file")
+            cat_dir = _revalidate_derived_path(
+                target_dir / move.category,
+                self._roots,
+                must_exist=False,
+            )
+            if cat_dir.exists() and not cat_dir.is_dir():
+                skipped.append(f"{src.name} (category path '{move.category}' is a file)")
+                continue
+            dst = _revalidate_derived_path(
+                cat_dir / src.name,
+                self._roots,
+                must_exist=False,
+            )
             if dst.exists():
                 skipped.append(f"{src.name} (destination appeared before move)")
                 continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            _revalidate_derived_path(cat_dir, self._roots, must_exist=True)
+            _revalidate_derived_path(dst, self._roots, must_exist=False)
+            try:
+                os.rename(src, dst)
+            except FileNotFoundError:
+                skipped.append(f"{src.name} (source disappeared before move)")
+                continue
             executed.append(move)
 
         return ApplyOrganizeFolderOutput(
@@ -799,8 +1074,7 @@ class CreateProjectStructureTool(
         self._metadata = ToolMetadata(
             name="create_project_structure",
             description=(
-                "Create a starter project folder and file structure inside an "
-                "approved directory."
+                "Create a starter project folder and file structure inside an approved directory."
             ),
             category=ToolCategory.FILESYSTEM,
             risk_level=ToolRiskLevel.LOCAL_WRITE,
@@ -843,7 +1117,7 @@ class CreateProjectStructureTool(
                 {
                     "README.md": f"# {project_name}\n",
                     f"src/{pkg}/__init__.py": "",
-                    f"src/{pkg}/cli.py": 'def main() -> int:\n    return 0\n',
+                    f"src/{pkg}/cli.py": "def main() -> int:\n    return 0\n",
                 },
             )
         if template == "web_static":
@@ -868,44 +1142,77 @@ class CreateProjectStructureTool(
         params: CreateProjectStructureInput,
     ) -> CreateProjectStructureOutput:
         base = _resolve_approved_path(params.root_dir, self._roots, must_exist=True)
+        _ensure_not_reparse(base, label="Root directory")
         if not base.is_dir():
             raise ToolExecutionError(f"Root directory '{base}' does not exist.")
         clean_name = _validate_single_name(
             params.project_name,
             field_label="project_name",
         )
-        project_root = (base / clean_name).resolve()
-        if not any(project_root.is_relative_to(root) for root in self._roots):
-            raise ToolExecutionError("Project root escapes approved directories.")
+        project_root = _revalidate_derived_path(
+            base / clean_name,
+            self._roots,
+            must_exist=False,
+        )
+        if project_root.exists() and not project_root.is_dir():
+            raise ToolExecutionError(f"Project path '{project_root}' already exists as a file.")
 
         dirs, files = self._template_layout(params.template, clean_name)
         all_dirs = list(dirs)
         for extra in params.extra_directories:
             rel = Path(extra)
-            if rel.is_absolute() or ".." in rel.parts:
-                raise ToolExecutionError(
-                    f"Extra directory '{extra}' must be a safe relative path."
-                )
+            if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                raise ToolExecutionError(f"Extra directory '{extra}' must be a safe relative path.")
+            for part in rel.parts:
+                validate_path_component(part)
             all_dirs.append(rel.as_posix())
+
+        # Pre-validate every derived target directory and file against reparse redirection.
+        validated_dirs: list[Path] = []
+        for rel_dir in all_dirs:
+            target_dir = _revalidate_derived_path(
+                project_root / rel_dir,
+                self._roots,
+                must_exist=False,
+            )
+            if not target_dir.is_relative_to(project_root):
+                raise PathSecurityError(f"Directory '{rel_dir}' escapes project root.")
+            if target_dir.exists() and not target_dir.is_dir():
+                raise ToolExecutionError(f"Directory path '{target_dir}' exists as a file.")
+            validated_dirs.append(target_dir)
+
+        validated_files: list[tuple[Path, str]] = []
+        for rel_file, body in files.items():
+            target_file = _revalidate_derived_path(
+                project_root / rel_file,
+                self._roots,
+                must_exist=False,
+            )
+            if not target_file.is_relative_to(project_root):
+                raise PathSecurityError(f"File '{rel_file}' escapes project root.")
+            if target_file.exists() and target_file.is_dir():
+                raise ToolExecutionError(f"Starter file path '{target_file}' exists as a dir.")
+            validated_files.append((target_file, body))
 
         project_root.mkdir(parents=True, exist_ok=True)
         created_dirs: list[str] = []
-        for rel_dir in all_dirs:
-            target_dir = (project_root / rel_dir).resolve()
-            if not target_dir.is_relative_to(project_root):
-                raise ToolExecutionError(f"Directory '{rel_dir}' escapes project root.")
+        for target_dir in validated_dirs:
+            _revalidate_derived_path(target_dir, self._roots, must_exist=False)
             if not target_dir.exists():
                 target_dir.mkdir(parents=True, exist_ok=True)
                 created_dirs.append(str(target_dir))
 
         created_files: list[str] = []
-        for rel_file, body in files.items():
-            target_file = (project_root / rel_file).resolve()
-            if not target_file.is_relative_to(project_root):
-                raise ToolExecutionError(f"File '{rel_file}' escapes project root.")
+        for target_file, body in validated_files:
+            _revalidate_derived_path(target_file, self._roots, must_exist=False)
             if not target_file.exists():
-                target_file.parent.mkdir(parents=True, exist_ok=True)
-                target_file.write_text(body, encoding="utf-8")
+                _atomic_write_bytes(
+                    target_file,
+                    body.encode("utf-8"),
+                    self._roots,
+                    overwrite=False,
+                    create_parents=True,
+                )
                 created_files.append(str(target_file))
 
         return CreateProjectStructureOutput(
@@ -941,7 +1248,7 @@ class ExtractArchiveOutput(StrictToolModel):
 
 
 class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
-    """Extract .zip archives with Zip Slip, symlink, and zip-bomb protections."""
+    """Extract .zip archives transactionally with Zip Slip, Windows, and bomb guards."""
 
     def __init__(
         self,
@@ -959,7 +1266,7 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
             name="extract_archive",
             description=(
                 "Safely extract a .zip archive into an approved directory with "
-                "Zip Slip, symlink, and size-cap protections."
+                "Zip Slip, symlink, Windows-name, and transactional rollback protections."
             ),
             category=ToolCategory.FILESYSTEM,
             risk_level=ToolRiskLevel.LOCAL_WRITE,
@@ -986,12 +1293,297 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
         mode = info.external_attr >> 16
         return stat.S_ISLNK(mode)
 
+    @staticmethod
+    def _parse_member_parts(raw_name: str) -> tuple[str, ...]:
+        """Parse and validate a ZIP member name into safe Windows-compatible parts."""
+        if not raw_name or "\x00" in raw_name:
+            raise PathSecurityError(f"Unsafe archive entry {raw_name!r} rejected.")
+        normalized = raw_name.replace("\\", "/")
+        if normalized.startswith("/") or normalized.startswith("//"):
+            raise PathSecurityError(f"Unsafe archive entry '{raw_name}' rejected (Zip Slip).")
+        if len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha():
+            raise PathSecurityError(f"Unsafe archive entry '{raw_name}' rejected (drive path).")
+
+        raw_parts = [part for part in normalized.split("/") if part not in ("", ".")]
+        if not raw_parts:
+            return ()
+        for part in raw_parts:
+            if part == "..":
+                raise PathSecurityError(f"Unsafe archive entry '{raw_name}' rejected (Zip Slip).")
+            validate_path_component(part)
+        return tuple(raw_parts)
+
+    def _validate_archive_members(
+        self,
+        members: list[zipfile.ZipInfo],
+        extract_root: Path,
+        *,
+        overwrite: bool,
+    ) -> tuple[list[Path], list[tuple[zipfile.ZipInfo, Path, Path]]]:
+        """Validate all archive entries before staging or touching destination paths."""
+        file_entries: list[tuple[zipfile.ZipInfo, Path, Path]] = []
+        dir_rel_paths: list[Path] = []
+        seen_file_keys: dict[str, str] = {}
+        seen_dir_keys: set[str] = set()
+        declared_total = 0
+
+        for info in members:
+            if self._is_zip_symlink(info):
+                raise PathSecurityError(
+                    f"Archive member '{info.filename}' is a symbolic link and cannot be extracted."
+                )
+
+            parts = self._parse_member_parts(info.filename)
+            if not parts:
+                if info.is_dir():
+                    continue
+                raise PathSecurityError(f"Unsafe empty archive entry {info.filename!r} rejected.")
+
+            rel = Path(*parts)
+            norm_key = "/".join(parts).lower()
+
+            if info.is_dir():
+                if norm_key in seen_file_keys:
+                    raise ToolExecutionError(
+                        f"Archive conflict: '{info.filename}' collides with file "
+                        f"'{seen_file_keys[norm_key]}'."
+                    )
+                for depth in range(1, len(parts) + 1):
+                    prefix_key = "/".join(parts[:depth]).lower()
+                    if prefix_key in seen_file_keys:
+                        raise ToolExecutionError(
+                            f"Archive file/directory conflict at '{info.filename}'."
+                        )
+                    seen_dir_keys.add(prefix_key)
+                dir_rel_paths.append(rel)
+                continue
+
+            if norm_key in seen_file_keys:
+                raise ToolExecutionError(
+                    f"Archive contains duplicate or case-colliding path '{info.filename}' "
+                    f"(conflicts with '{seen_file_keys[norm_key]}')."
+                )
+            if norm_key in seen_dir_keys:
+                raise ToolExecutionError(
+                    f"Archive file/directory conflict: '{info.filename}' collides with a directory."
+                )
+            for depth in range(1, len(parts)):
+                ancestor_key = "/".join(parts[:depth]).lower()
+                if ancestor_key in seen_file_keys:
+                    raise ToolExecutionError(
+                        f"Archive file/directory conflict: parent of '{info.filename}' "
+                        f"collides with file '{seen_file_keys[ancestor_key]}'."
+                    )
+                seen_dir_keys.add(ancestor_key)
+            seen_file_keys[norm_key] = info.filename
+
+            if len(file_entries) + 1 > self._max_files:
+                raise ToolExecutionError(
+                    f"Archive contains more than max_files ({self._max_files}) files."
+                )
+
+            declared_total += info.file_size
+            if declared_total > self._max_total_bytes:
+                raise ToolExecutionError(
+                    f"Archive uncompressed size exceeds limit ({self._max_total_bytes} bytes)."
+                )
+            if info.file_size > 64 * 1024:
+                ratio = info.file_size / max(1, info.compress_size)
+                if ratio > self._max_compression_ratio:
+                    raise ToolExecutionError(
+                        f"Archive entry '{info.filename}' exceeds safe compression "
+                        f"ratio ({ratio:.1f}x)."
+                    )
+
+            target = _revalidate_derived_path(
+                extract_root / rel,
+                self._roots,
+                must_exist=False,
+            )
+            if not target.is_relative_to(extract_root):
+                raise PathSecurityError(
+                    f"Archive entry '{info.filename}' escapes extraction directory."
+                )
+            if target.exists():
+                if target.is_dir():
+                    raise ToolExecutionError(
+                        f"Extraction conflict: target '{target}' exists as a directory."
+                    )
+                if not overwrite:
+                    raise ToolExecutionError(
+                        f"Extraction target '{target}' already exists and overwrite=False."
+                    )
+            for ancestor in target.parents:
+                if ancestor == extract_root:
+                    break
+                if ancestor.exists() and not ancestor.is_dir():
+                    raise ToolExecutionError(
+                        f"Extraction conflict: parent '{ancestor}' exists as a file."
+                    )
+
+            file_entries.append((info, rel, target))
+
+        # Validate explicit directory entries against destination reparse points and files.
+        for rel_dir in dir_rel_paths:
+            dest_dir = _revalidate_derived_path(
+                extract_root / rel_dir,
+                self._roots,
+                must_exist=False,
+            )
+            if not dest_dir.is_relative_to(extract_root):
+                raise PathSecurityError(f"Archive directory '{rel_dir}' escapes extraction root.")
+            if dest_dir.exists() and not dest_dir.is_dir():
+                raise ToolExecutionError(
+                    f"Extraction conflict: directory '{dest_dir}' exists as a file."
+                )
+
+        return dir_rel_paths, file_entries
+
+    def _stage_archive(
+        self,
+        zf: zipfile.ZipFile,
+        stage_dir: Path,
+        dir_rel_paths: list[Path],
+        file_entries: list[tuple[zipfile.ZipInfo, Path, Path]],
+    ) -> int:
+        """Stream archive entries into stage_dir while enforcing actual byte & ratio caps."""
+        for rel_dir in dir_rel_paths:
+            (stage_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+
+        actual_total = 0
+        for info, rel, _target in file_entries:
+            staged_file = stage_dir / rel
+            staged_file.parent.mkdir(parents=True, exist_ok=True)
+            entry_bytes = 0
+            try:
+                with zf.open(info, mode="r") as src_stream, staged_file.open("wb") as out:
+                    while True:
+                        chunk = src_stream.read(65536)
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_total > self._max_total_bytes:
+                            raise ToolExecutionError(
+                                f"Archive uncompressed size exceeds limit "
+                                f"({self._max_total_bytes} bytes) during extraction."
+                            )
+                        if entry_bytes > 64 * 1024:
+                            actual_ratio = entry_bytes / max(1, info.compress_size)
+                            if actual_ratio > self._max_compression_ratio:
+                                raise ToolExecutionError(
+                                    f"Archive entry '{info.filename}' exceeds safe "
+                                    f"compression ratio ({actual_ratio:.1f}x)."
+                                )
+                        out.write(chunk)
+            except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+                raise ToolExecutionError(
+                    f"Archive entry '{info.filename}' failed integrity extraction: {exc}"
+                ) from exc
+
+        return actual_total
+
+    def _commit_into_existing_root(
+        self,
+        stage_dir: Path,
+        extract_root: Path,
+        dir_rel_paths: list[Path],
+        file_entries: list[tuple[zipfile.ZipInfo, Path, Path]],
+        *,
+        overwrite: bool,
+        rollback_parent: Path,
+    ) -> list[str]:
+        """Commit staged entries into an existing directory with full rollback on failure."""
+        rollback_dir = Path(tempfile.mkdtemp(prefix=".aura_zip_rb_", dir=str(rollback_parent)))
+        created_dirs: list[Path] = []
+        created_files: list[Path] = []
+        backed_up: list[tuple[Path, Path]] = []
+
+        try:
+            # Ensure all needed directories exist (tracking newly created ones for rollback).
+            needed_dirs: list[Path] = []
+            seen_needed: set[Path] = set()
+            for rel_dir in dir_rel_paths:
+                cur = extract_root
+                for part in rel_dir.parts:
+                    cur = cur / part
+                    if cur not in seen_needed:
+                        seen_needed.add(cur)
+                        needed_dirs.append(cur)
+            for _info, rel, _target in file_entries:
+                cur = extract_root
+                for part in rel.parent.parts:
+                    cur = cur / part
+                    if cur not in seen_needed:
+                        seen_needed.add(cur)
+                        needed_dirs.append(cur)
+
+            for dest_dir in needed_dirs:
+                validated_dir = _revalidate_derived_path(
+                    dest_dir,
+                    self._roots,
+                    must_exist=False,
+                )
+                if validated_dir.exists():
+                    if not validated_dir.is_dir():
+                        raise ToolExecutionError(
+                            f"Extraction conflict: '{validated_dir}' exists as a file."
+                        )
+                else:
+                    validated_dir.mkdir(exist_ok=False)
+                    created_dirs.append(validated_dir)
+
+            extracted: list[str] = []
+            for idx, (_info, rel, target) in enumerate(file_entries):
+                staged_file = stage_dir / rel
+                validated_target = _revalidate_derived_path(
+                    target,
+                    self._roots,
+                    must_exist=False,
+                )
+                if validated_target.exists():
+                    if validated_target.is_dir():
+                        raise ToolExecutionError(
+                            f"Extraction conflict: '{validated_target}' exists as a directory."
+                        )
+                    if not overwrite:
+                        raise ToolExecutionError(
+                            f"Extraction target '{validated_target}' already exists "
+                            "and overwrite=False."
+                        )
+                    backup_copy = rollback_dir / f"orig_{idx}"
+                    os.replace(validated_target, backup_copy)
+                    backed_up.append((backup_copy, validated_target))
+                os.replace(staged_file, validated_target)
+                if not any(dst == validated_target for _, dst in backed_up):
+                    created_files.append(validated_target)
+                extracted.append(str(validated_target))
+            return extracted
+        except Exception:
+            for new_file in reversed(created_files):
+                new_file.unlink(missing_ok=True)
+            for backup_copy, orig_target in reversed(backed_up):
+                try:
+                    if backup_copy.exists():
+                        os.replace(backup_copy, orig_target)
+                except OSError:
+                    pass
+            for new_dir in reversed(created_dirs):
+                try:
+                    new_dir.rmdir()
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(rollback_dir, ignore_errors=True)
+
     def _run_sync(self, params: ExtractArchiveInput) -> ExtractArchiveOutput:
         archive = _resolve_approved_path(
             params.archive_path,
             self._roots,
             must_exist=True,
         )
+        _ensure_not_reparse(archive, label="Archive")
         if not archive.is_file():
             raise ToolExecutionError(f"Archive '{archive}' does not exist.")
         if archive.suffix.lower() != ".zip":
@@ -1004,82 +1596,54 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
             self._roots,
             must_exist=False,
         )
+        _ensure_not_reparse(extract_root, label="Extraction destination")
+        if extract_root.exists() and not extract_root.is_dir():
+            raise ToolExecutionError(
+                f"Extraction destination '{extract_root}' already exists as a file."
+            )
 
         try:
             zf = zipfile.ZipFile(archive, mode="r")
         except zipfile.BadZipFile as exc:
-            raise ToolExecutionError(
-                f"File '{archive.name}' is not a valid .zip archive."
-            ) from exc
+            raise ToolExecutionError(f"File '{archive.name}' is not a valid .zip archive.") from exc
 
         with zf:
             members = zf.infolist()
-            file_members = [m for m in members if not m.is_dir()]
-            if len(file_members) > self._max_files:
-                raise ToolExecutionError(
-                    f"Archive contains {len(file_members)} files, exceeding "
-                    f"max_files ({self._max_files})."
-                )
+            dir_rel_paths, file_entries = self._validate_archive_members(
+                members,
+                extract_root,
+                overwrite=params.overwrite,
+            )
 
-            validated_targets: list[tuple[zipfile.ZipInfo, Path]] = []
-            declared_total = 0
-            for info in file_members:
-                if self._is_zip_symlink(info):
-                    raise ToolExecutionError(
-                        f"Archive member '{info.filename}' is a symbolic link and "
-                        "cannot be extracted."
-                    )
-                rel = Path(info.filename)
-                if rel.is_absolute() or rel.drive or ".." in rel.parts:
-                    raise ToolExecutionError(
-                        f"Unsafe archive entry '{info.filename}' rejected (Zip Slip)."
-                    )
-                target = (extract_root / rel).resolve()
-                if not target.is_relative_to(extract_root):
-                    raise ToolExecutionError(
-                        f"Archive entry '{info.filename}' escapes extraction directory."
-                    )
-                if target.exists() and not params.overwrite:
-                    raise ToolExecutionError(
-                        f"Extraction target '{target}' already exists and overwrite=False."
-                    )
+            # Keep staging directory on the same filesystem AND strictly inside approved roots.
+            if extract_root in self._roots:
+                extract_root.mkdir(parents=True, exist_ok=True)
+                stage_parent = extract_root
+            else:
+                extract_root.parent.mkdir(parents=True, exist_ok=True)
+                _revalidate_derived_path(extract_root.parent, self._roots, must_exist=True)
+                stage_parent = extract_root.parent
 
-                declared_total += info.file_size
-                if declared_total > self._max_total_bytes:
-                    raise ToolExecutionError(
-                        f"Archive uncompressed size exceeds limit "
-                        f"({self._max_total_bytes} bytes)."
+            stage_dir = Path(tempfile.mkdtemp(prefix=".aura_zip_stage_", dir=str(stage_parent)))
+            try:
+                actual_total = self._stage_archive(zf, stage_dir, dir_rel_paths, file_entries)
+
+                _revalidate_derived_path(extract_root, self._roots, must_exist=False)
+                if not extract_root.exists():
+                    os.rename(stage_dir, extract_root)
+                    extracted = [str(target) for _, _, target in file_entries]
+                else:
+                    extracted = self._commit_into_existing_root(
+                        stage_dir,
+                        extract_root,
+                        dir_rel_paths,
+                        file_entries,
+                        overwrite=params.overwrite,
+                        rollback_parent=stage_parent,
                     )
-                if info.file_size > 1024 * 1024:
-                    ratio = info.file_size / max(1, info.compress_size)
-                    if ratio > self._max_compression_ratio:
-                        raise ToolExecutionError(
-                            f"Archive entry '{info.filename}' exceeds safe compression "
-                            f"ratio ({ratio:.1f}x)."
-                        )
-                validated_targets.append((info, target))
-
-            extract_root.mkdir(parents=True, exist_ok=True)
-            extracted: list[str] = []
-            actual_total = 0
-
-            for info, target in validated_targets:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, mode="r") as src_stream, target.open("wb") as out:
-                    while True:
-                        chunk = src_stream.read(65536)
-                        if not chunk:
-                            break
-                        actual_total += len(chunk)
-                        if actual_total > self._max_total_bytes:
-                            out.close()
-                            target.unlink(missing_ok=True)
-                            raise ToolExecutionError(
-                                "Archive exceeded max uncompressed byte limit during "
-                                "extraction."
-                            )
-                        out.write(chunk)
-                extracted.append(str(target))
+            finally:
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
 
         return ExtractArchiveOutput(
             archive_path=str(archive),

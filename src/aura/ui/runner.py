@@ -25,11 +25,7 @@ def run_desktop_app(
     resolved_logger = logger or configure_logging(resolved_settings)
 
     existing_qt = QApplication.instance()
-    qt_app = (
-        existing_qt
-        if isinstance(existing_qt, QApplication)
-        else QApplication(sys.argv)
-    )
+    qt_app = existing_qt if isinstance(existing_qt, QApplication) else QApplication(sys.argv)
     qt_app.setApplicationName(resolved_settings.app_name)
 
     application = Application(resolved_settings, resolved_logger)

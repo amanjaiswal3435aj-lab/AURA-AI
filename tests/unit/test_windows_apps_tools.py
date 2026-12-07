@@ -65,6 +65,8 @@ class _FakeWindowsAppBackend:
                 top=100,
                 width=800,
                 height=600,
+                executable_path="C:\\Windows\\System32\\notepad.exe",
+                create_time=1700000000.0,
             ),
             2002: WindowInfo(
                 hwnd=2002,
@@ -78,6 +80,8 @@ class _FakeWindowsAppBackend:
                 top=0,
                 width=1280,
                 height=720,
+                executable_path="C:\\Windows\\explorer.exe",
+                create_time=1700000001.0,
             ),
         }
 
@@ -91,9 +95,7 @@ class _FakeWindowsAppBackend:
         if query:
             needle = query.lower()
             items = [
-                a
-                for a in items
-                if needle in a.app_name.lower() or needle in a.display_name.lower()
+                a for a in items if needle in a.app_name.lower() or needle in a.display_name.lower()
             ]
         return tuple(items[:limit]), len(items)
 
@@ -122,11 +124,7 @@ class _FakeWindowsAppBackend:
         items = list(self._windows.values())
         if app_name:
             norm = app_name.lower().removesuffix(".exe")
-            items = [
-                w
-                for w in items
-                if w.process_name.lower().removesuffix(".exe") == norm
-            ]
+            items = [w for w in items if w.process_name.lower().removesuffix(".exe") == norm]
         if title_contains:
             items = [w for w in items if title_contains.lower() in w.title.lower()]
         return tuple(items[:limit])
@@ -170,6 +168,9 @@ class _FakeWindowsAppBackend:
         *,
         force: bool,
         timeout_seconds: float,
+        pid: int | None = None,
+        create_time: float | None = None,
+        expected_executable_path: str | None = None,
     ) -> tuple[int, ...]:
         self.closed_apps.append((app_name, force))
         return (4001,)
@@ -213,9 +214,7 @@ async def test_discover_launch_window_and_close_enforce_allowlist_and_protected_
     assert discovered.output is not None
     assert discovered.output["returned_count"] == 1
 
-    windows = await executor.execute(
-        ToolInvocationRequest(tool_name="list_windows", arguments={})
-    )
+    windows = await executor.execute(ToolInvocationRequest(tool_name="list_windows", arguments={}))
     assert windows.status is ToolExecutionStatus.SUCCEEDED
     assert windows.output is not None
     assert windows.output["returned_count"] == 2

@@ -64,6 +64,8 @@ class AsyncBackendBridge(QObject):
         self._ready_event = threading.Event()
         self._start_error: BaseException | None = None
         self._running = False
+        self._starting = False
+        self._stopping = False
         self._lock = threading.Lock()
         self._active_handles: set[AsyncTaskHandle] = set()
 
@@ -75,32 +77,45 @@ class AsyncBackendBridge(QObject):
     @property
     def loop(self) -> asyncio.AbstractEventLoop | None:
         """Return the active background asyncio event loop, if started."""
-        return self._loop
+        with self._lock:
+            return self._loop
 
     @property
     def is_running(self) -> bool:
         """Return whether the background event loop and Application are running."""
-        return self._running
+        with self._lock:
+            return self._running and not self._stopping
+
+    @property
+    def is_thread_alive(self) -> bool:
+        """Return whether the owned background asyncio thread is currently alive."""
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     @property
     def active_task_count(self) -> int:
         """Return number of tracked background tasks currently active."""
-        return len(self._active_handles)
+        with self._lock:
+            return len(self._active_handles)
 
     def _thread_main(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        self._loop = loop
+        with self._lock:
+            self._loop = loop
         try:
             loop.run_until_complete(self._application.start())
         except BaseException as exc:
-            self._start_error = exc
+            with self._lock:
+                self._start_error = exc
+                self._running = False
+                self._loop = None
             self._ready_event.set()
             loop.close()
-            self._loop = None
             return
 
-        self._running = True
+        with self._lock:
+            self._running = True
         self._ready_event.set()
         try:
             loop.run_forever()
@@ -110,44 +125,71 @@ class AsyncBackendBridge(QObject):
                 for task in pending:
                     task.cancel()
                 if pending:
-                    loop.run_until_complete(
-                        asyncio.gather(*pending, return_exceptions=True)
-                    )
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 loop.run_until_complete(self._application.shutdown())
                 loop.run_until_complete(loop.shutdown_asyncgens())
             except Exception as exc:
                 self.backend_error.emit(f"Backend shutdown error: {exc}")
             finally:
-                self._running = False
-                self._loop = None
+                with self._lock:
+                    self._running = False
+                    self._loop = None
                 loop.close()
 
     def start(self, *, timeout_seconds: float = 15.0) -> None:
         """Start the background asyncio thread and boot AURA Application."""
         with self._lock:
+            if self._stopping:
+                raise RuntimeError(
+                    "Cannot start AsyncBackendBridge while previous backend thread is still alive."
+                )
             if self._running:
                 return
+            if self._starting:
+                raise RuntimeError("AsyncBackendBridge startup is already in progress.")
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError(
+                    "Cannot start AsyncBackendBridge while previous backend thread is still alive."
+                )
+            self._starting = True
+            self._stopping = False
             self._ready_event.clear()
             self._start_error = None
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._thread_main,
                 name="aura-asyncio-loop",
                 daemon=True,
             )
-            self._thread.start()
+            self._thread = thread
+            thread.start()
 
-        if not self._ready_event.wait(timeout=timeout_seconds):
-            raise TimeoutError("Timed out starting AURA background asyncio loop.")
-        if self._start_error is not None:
-            err = self._start_error
-            self._start_error = None
-            raise RuntimeError(f"Failed to start AURA Application: {err}") from err
+        try:
+            if not self._ready_event.wait(timeout=timeout_seconds):
+                raise TimeoutError("Timed out starting AURA background asyncio loop.")
+            with self._lock:
+                err = self._start_error
+                self._start_error = None
+            if err is not None:
+                thread.join(timeout=1.0)
+                with self._lock:
+                    if not thread.is_alive():
+                        self._thread = None
+                raise RuntimeError(f"Failed to start AURA Application: {err}") from err
+        finally:
+            with self._lock:
+                self._starting = False
 
         self.started.emit()
 
-    def stop(self, *, timeout_seconds: float = 15.0) -> None:
-        """Cancel active UI tasks, shut down Application, and join the backend thread."""
+    def stop(self, *, timeout_seconds: float = 15.0) -> bool:
+        """Cancel active UI tasks, shut down Application, and join the backend thread.
+
+        Returns True when the background thread has exited cleanly. If join times out
+        while the thread is still alive, returns False without clearing thread ownership
+        or falsely emitting ``stopped``.
+        """
         with self._lock:
+            self._stopping = True
             loop = self._loop
             thread = self._thread
             handles = list(self._active_handles)
@@ -156,16 +198,29 @@ class AsyncBackendBridge(QObject):
             handle.cancel()
 
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(loop.stop)
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
 
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout_seconds)
 
+        still_alive = thread is not None and thread.is_alive()
+        if still_alive:
+            self.backend_error.emit(
+                f"Backend thread did not exit within {timeout_seconds:.2f}s; shutdown incomplete."
+            )
+            return False
+
         with self._lock:
             self._thread = None
+            self._running = False
+            self._stopping = False
             self._active_handles.clear()
 
         self.stopped.emit()
+        return True
 
     def _release_handle(self, handle: AsyncTaskHandle) -> None:
         with self._lock:
@@ -183,10 +238,16 @@ class AsyncBackendBridge(QObject):
         on_finished: Callable[[], Any] | None = None,
     ) -> AsyncTaskHandle:
         """Schedule a coroutine on the backend loop with race-free Qt signal binding."""
-        loop = self._loop
-        if not self._running or loop is None or loop.is_closed():
+        with self._lock:
+            loop = self._loop
+            running = self._running
+            stopping = self._stopping
+
+        if stopping or not running or loop is None or loop.is_closed():
             if asyncio.iscoroutine(coro_factory):
                 coro_factory.close()
+            if stopping:
+                raise RuntimeError("AsyncBackendBridge is stopping and cannot accept new tasks.")
             raise RuntimeError("AsyncBackendBridge is not running. Call start() first.")
 
         handle = AsyncTaskHandle(parent=self)
@@ -206,6 +267,10 @@ class AsyncBackendBridge(QObject):
             handle.finished.connect(on_finished)
 
         with self._lock:
+            if self._stopping or not self._running or self._loop is None or self._loop.is_closed():
+                if asyncio.iscoroutine(coro_factory):
+                    coro_factory.close()
+                raise RuntimeError("AsyncBackendBridge stopped before task could be scheduled.")
             self._active_handles.add(handle)
 
         def emit_progress(payload: Any) -> None:
@@ -232,6 +297,13 @@ class AsyncBackendBridge(QObject):
                 handle.finished.emit()
                 return result
 
-        future = asyncio.run_coroutine_threadsafe(_runner(), loop)
+        try:
+            future = asyncio.run_coroutine_threadsafe(_runner(), loop)
+        except RuntimeError:
+            self._release_handle(handle)
+            if asyncio.iscoroutine(coro_factory):
+                coro_factory.close()
+            raise RuntimeError("AsyncBackendBridge loop closed before task submission.") from None
+
         handle._bind_future(future)
         return handle

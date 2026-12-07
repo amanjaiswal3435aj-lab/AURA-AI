@@ -103,9 +103,25 @@ async def test_clipboard_screenshot_and_notifications_respect_policy_and_directo
     )
     approver = _AlwaysApprove()
 
-    # Clipboard read auto-approves; clipboard write requires approval.
-    read_res = await executor.execute(
+    # Clipboard read is DENIED by default until explicitly opted in AND approved per operation.
+    read_denied = await executor.execute(
+        ToolInvocationRequest(tool_name="read_clipboard", arguments={"max_chars": 10}),
+        approval_handler=approver,
+    )
+    assert read_denied.status is ToolExecutionStatus.DENIED
+
+    clipboard_executor = ToolExecutor(
+        registry,
+        PolicyEngine(PolicyConfig(approved_directories=(approved,), allow_clipboard_read=True)),
+    )
+    read_blocked = await clipboard_executor.execute(
         ToolInvocationRequest(tool_name="read_clipboard", arguments={"max_chars": 10})
+    )
+    assert read_blocked.status is ToolExecutionStatus.APPROVAL_REQUIRED
+
+    read_res = await clipboard_executor.execute(
+        ToolInvocationRequest(tool_name="read_clipboard", arguments={"max_chars": 10}),
+        approval_handler=approver,
     )
     assert read_res.status is ToolExecutionStatus.SUCCEEDED
     assert read_res.output == {"text": "initial cl", "char_count": 10, "truncated": True}

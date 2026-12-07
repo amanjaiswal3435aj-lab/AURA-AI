@@ -48,9 +48,7 @@ class DatabaseManager:
 
     def __init__(self, config: DatabaseConfig) -> None:
         if not isinstance(config, DatabaseConfig):
-            raise DatabaseConfigurationError(
-                "DatabaseManager requires a DatabaseConfig instance."
-            )
+            raise DatabaseConfigurationError("DatabaseManager requires a DatabaseConfig instance.")
 
         self._config = config
         self._engine: Engine | None = None
@@ -165,9 +163,7 @@ class DatabaseManager:
         if self._stopped:
             raise DatabaseStateError("DatabaseManager has been stopped.")
         if not self._started or self._session_factory is None:
-            raise DatabaseStateError(
-                "DatabaseManager is not started. Call start() first."
-            )
+            raise DatabaseStateError("DatabaseManager is not started. Call start() first.")
 
         session = self._session_factory()
         try:

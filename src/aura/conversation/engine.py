@@ -131,9 +131,7 @@ class ConversationEngine:
         self._config = config or ConversationEngineConfig()
         self._preferences = self._config.default_preferences
         self._analyzer = analyzer or TurnAnalyzer()
-        self._context_builder = context_builder or ContextWindowBuilder(
-            self._config.context_window
-        )
+        self._context_builder = context_builder or ContextWindowBuilder(self._config.context_window)
         self._summarizer = summarizer or ConversationSummarizer(
             repository=repository,
             ai_manager=ai_manager,
@@ -592,9 +590,7 @@ class ConversationEngine:
                     await aclose()
 
             if not saw_final:
-                raise ProviderResponseError(
-                    "AI provider stream ended before signaling completion."
-                )
+                raise ProviderResponseError("AI provider stream ended before signaling completion.")
 
             full_content = "".join(deltas)
             if not full_content.strip():

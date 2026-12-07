@@ -23,7 +23,11 @@ from aura.ai.exceptions import (
     ProviderUnavailableError,
     UnsupportedProviderCapabilityError,
 )
-from aura.ai.manager import AIProviderManager
+from aura.ai.manager import (
+    AIProviderManager,
+    ModelDiscoveryReport,
+    ProviderDiscoveryFailure,
+)
 from aura.ai.provider import AIProvider
 from aura.ai.resilience import (
     TRANSIENT_PROVIDER_ERRORS,
@@ -44,11 +48,13 @@ __all__ = [
     "GenerationResponse",
     "Message",
     "MessageRole",
+    "ModelDiscoveryReport",
     "ModelMetadata",
     "ModelNotFoundError",
     "ProviderAuthenticationError",
     "ProviderCapabilities",
     "ProviderConfigurationError",
+    "ProviderDiscoveryFailure",
     "ProviderRateLimitError",
     "ProviderResponseError",
     "ProviderTimeoutError",

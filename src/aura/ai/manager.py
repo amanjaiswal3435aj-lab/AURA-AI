@@ -1,8 +1,12 @@
 """Provider registry, model selection, execution orchestration, and lifecycle."""
 
 import asyncio
+import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
 from aura.ai.contracts import (
@@ -29,6 +33,61 @@ from aura.ai.resilience import (
 
 T = TypeVar("T")
 SleepFunc = Callable[[float], Awaitable[None]]
+ClockFunc = Callable[[], float]
+
+_ERROR_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
+    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"(?i)\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|token)"
+        r"\s*[:=]\s*['\"]?[^\s'\",;]{4,}['\"]?"
+    ),
+)
+
+
+def _redact_error_text(text: str, *, max_len: int = 300) -> str:
+    """Scrub secret tokens from provider error messages before surfacing to UI or logs."""
+    cleaned = text
+    for pattern in _ERROR_SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 14] + "...[truncated]"
+    return cleaned
+
+
+class ProviderDiscoveryFailure(BaseModel):
+    """Structured failure captured when live model discovery fails for one provider."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider_id: str = Field(min_length=1, max_length=100)
+    error_type: str = Field(min_length=1, max_length=100)
+    message: str = Field(min_length=1, max_length=400)
+
+
+class ModelDiscoveryReport(BaseModel):
+    """Structured outcome returned by AIProviderManager.discover_models()."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    models: tuple[ModelMetadata, ...] = ()
+    discovered_models: tuple[ModelMetadata, ...] = ()
+    failures: tuple[ProviderDiscoveryFailure, ...] = ()
+
+    @property
+    def has_failures(self) -> bool:
+        """Return whether one or more providers failed during discovery."""
+        return bool(self.failures)
+
+    @property
+    def error_summary(self) -> str | None:
+        """Return a concise combined error summary when discovery had failures."""
+        if not self.failures:
+            return None
+        return "; ".join(f"{f.provider_id}: {f.message}" for f in self.failures)
 
 
 class AIProviderManager:
@@ -50,6 +109,7 @@ class AIProviderManager:
         default_retry_policy: RetryPolicy | None = None,
         default_fallback_policy: FallbackPolicy | None = None,
         sleep: SleepFunc = asyncio.sleep,
+        clock: ClockFunc = time.monotonic,
     ) -> None:
         if default_retry_policy is not None and not isinstance(default_retry_policy, RetryPolicy):
             raise ProviderConfigurationError("default_retry_policy must be a RetryPolicy.")
@@ -68,6 +128,7 @@ class AIProviderManager:
         self._default_retry_policy = default_retry_policy or RetryPolicy()
         self._default_fallback_policy = default_fallback_policy or FallbackPolicy()
         self._sleep = sleep
+        self._clock = clock
 
     @property
     def provider_ids(self) -> tuple[str, ...]:
@@ -185,6 +246,86 @@ class AIProviderManager:
             metadata
             for metadata in self._models.values()
             if provider_id is None or metadata.provider_id == provider_id
+        )
+
+    def _upsert_discovered_model(self, provider: AIProvider, metadata: ModelMetadata) -> None:
+        """Register or refresh discovered model metadata without failing on duplicates."""
+        if not isinstance(metadata, ModelMetadata):
+            raise ProviderConfigurationError("Model discovery requires ModelMetadata items.")
+        if metadata.provider_id != provider.provider_id:
+            raise ProviderConfigurationError(
+                f"Discovered model '{metadata.model_id}' reported mismatched provider_id "
+                f"'{metadata.provider_id}' (expected '{provider.provider_id}')."
+            )
+        for capability in self._MODEL_CAPABILITIES:
+            model_supports = getattr(metadata.capabilities, capability)
+            provider_supports = getattr(provider.capabilities, capability)
+            if model_supports and not provider_supports:
+                raise ProviderConfigurationError(
+                    f"Model '{metadata.model_id}' declares unsupported "
+                    f"provider capability '{capability}'."
+                )
+        self._models[(metadata.provider_id, metadata.model_id)] = metadata
+
+    async def discover_models(
+        self,
+        *,
+        provider_id: str | None = None,
+        register: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> ModelDiscoveryReport:
+        """Discover models from registered provider(s) under a single monotonic deadline."""
+        self._validate_timeout(timeout_seconds)
+        deadline = self._compute_deadline(timeout_seconds)
+
+        if provider_id is not None:
+            provider = self.get_provider(provider_id)
+            if not provider.capabilities.model_listing:
+                raise UnsupportedProviderCapabilityError(
+                    f"Provider '{provider_id}' does not support model listing."
+                )
+            targets = (provider,)
+        else:
+            targets = tuple(p for p in self._providers.values() if p.capabilities.model_listing)
+
+        discovered: list[ModelMetadata] = []
+        failures: list[ProviderDiscoveryFailure] = []
+
+        for provider in targets:
+            pid = provider.provider_id
+            try:
+                await self._run_until_deadline(
+                    lambda target_pid=pid: self.initialize_provider(target_pid),
+                    deadline=deadline,
+                    timeout_seconds=timeout_seconds,
+                    provider_id=pid,
+                )
+                found = await self._run_until_deadline(
+                    provider.list_models,
+                    deadline=deadline,
+                    timeout_seconds=timeout_seconds,
+                    provider_id=pid,
+                )
+                for item in found:
+                    if register:
+                        self._upsert_discovered_model(provider, item)
+                    discovered.append(item)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures.append(
+                    ProviderDiscoveryFailure(
+                        provider_id=pid,
+                        error_type=type(exc).__name__,
+                        message=_redact_error_text(str(exc) or type(exc).__name__),
+                    )
+                )
+
+        registered = self.list_models(provider_id)
+        return ModelDiscoveryReport(
+            models=registered,
+            discovered_models=tuple(discovered),
+            failures=tuple(failures),
         )
 
     def select_model(self, provider_id: str, model_id: str) -> ModelMetadata:
@@ -308,23 +449,83 @@ class AIProviderManager:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ProviderConfigurationError("timeout_seconds must be positive.")
 
-    async def _run_with_timeout(
+    def _compute_deadline(self, timeout_seconds: float | None) -> float | None:
+        if timeout_seconds is None:
+            return None
+        return self._clock() + timeout_seconds
+
+    def _remaining_seconds(
+        self,
+        *,
+        deadline: float | None,
+        timeout_seconds: float | None,
+        provider_id: str,
+    ) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise ProviderTimeoutError(
+                f"Provider '{provider_id}' exceeded overall timeout budget of {timeout_seconds}s."
+            )
+        return remaining
+
+    async def _run_until_deadline(
         self,
         operation: Callable[[], Awaitable[T]],
+        *,
+        deadline: float | None,
         timeout_seconds: float | None,
         provider_id: str,
     ) -> T:
-        """Execute an async provider operation with an optional hard deadline."""
+        """Execute an async provider step within the remaining monotonic deadline."""
+        remaining = self._remaining_seconds(
+            deadline=deadline,
+            timeout_seconds=timeout_seconds,
+            provider_id=provider_id,
+        )
         try:
-            if timeout_seconds is None:
+            if remaining is None:
                 return await operation()
-            async with asyncio.timeout(timeout_seconds):
+            async with asyncio.timeout(remaining):
                 return await operation()
         except asyncio.CancelledError:
             raise
         except TimeoutError as exc:
             raise ProviderTimeoutError(
-                f"Provider '{provider_id}' exceeded timeout of {timeout_seconds}s."
+                f"Provider '{provider_id}' exceeded overall timeout budget of {timeout_seconds}s."
+            ) from exc
+
+    async def _sleep_until_deadline(
+        self,
+        delay: float,
+        *,
+        deadline: float | None,
+        timeout_seconds: float | None,
+        provider_id: str,
+    ) -> None:
+        """Sleep for retry backoff only if it fits within the overall monotonic deadline."""
+        remaining = self._remaining_seconds(
+            deadline=deadline,
+            timeout_seconds=timeout_seconds,
+            provider_id=provider_id,
+        )
+        if delay <= 0:
+            return
+        if remaining is not None and delay >= remaining:
+            raise ProviderTimeoutError(
+                f"Provider '{provider_id}' exceeded overall timeout budget of "
+                f"{timeout_seconds}s during retry backoff."
+            )
+        if remaining is None:
+            await self._sleep(delay)
+            return
+        try:
+            async with asyncio.timeout(remaining):
+                await self._sleep(delay)
+        except TimeoutError as exc:
+            raise ProviderTimeoutError(
+                f"Provider '{provider_id}' exceeded overall timeout budget of {timeout_seconds}s."
             ) from exc
 
     async def _execute_with_resilience(
@@ -334,17 +535,24 @@ class AIProviderManager:
         timeout_seconds: float | None,
         invoke: Callable[[AIProvider, str], Awaitable[T]],
     ) -> T:
-        """Run an operation across primary and explicit fallback targets with bounded retries."""
+        """Run across primary and fallback targets under ONE overall monotonic deadline."""
         last_error: AIProviderError | None = None
+        deadline = self._compute_deadline(timeout_seconds)
 
         for target_index, (provider, model_id) in enumerate(plan):
             for attempt in range(1, retry_policy.max_attempts + 1):
                 try:
-                    await self.initialize_provider(provider.provider_id)
-                    return await self._run_with_timeout(
+                    await self._run_until_deadline(
+                        lambda pid=provider.provider_id: self.initialize_provider(pid),
+                        deadline=deadline,
+                        timeout_seconds=timeout_seconds,
+                        provider_id=provider.provider_id,
+                    )
+                    return await self._run_until_deadline(
                         lambda p=provider, m=model_id: invoke(p, m),
-                        timeout_seconds,
-                        provider.provider_id,
+                        deadline=deadline,
+                        timeout_seconds=timeout_seconds,
+                        provider_id=provider.provider_id,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -352,12 +560,21 @@ class AIProviderManager:
                     if not is_transient_provider_error(exc):
                         raise
                     last_error = exc
+                    if deadline is not None and (deadline - self._clock()) <= 0:
+                        raise ProviderTimeoutError(
+                            f"Provider '{provider.provider_id}' exceeded overall timeout "
+                            f"budget of {timeout_seconds}s."
+                        ) from exc
                     if attempt < retry_policy.max_attempts:
                         delay = retry_policy.delay_for_retry(attempt)
-                        if delay > 0:
-                            await self._sleep(delay)
+                        await self._sleep_until_deadline(
+                            delay,
+                            deadline=deadline,
+                            timeout_seconds=timeout_seconds,
+                            provider_id=provider.provider_id,
+                        )
                         continue
-                    # Exhausted retries for this target; advance to fallback if available.
+                    # Exhausted retries for this target; advance to fallback if budget remains.
                     if target_index < len(plan) - 1:
                         break
                     raise
@@ -471,8 +688,9 @@ class AIProviderManager:
         retry_policy: RetryPolicy,
         timeout_seconds: float | None,
     ) -> AsyncIterator[StreamingChunk]:
-        """Yield streamed chunks; never retry or fail over after chunk 0 has been yielded."""
+        """Yield streamed chunks under ONE overall deadline; never retry after chunk 0."""
         last_error: AIProviderError | None = None
+        deadline = self._compute_deadline(timeout_seconds)
 
         for target_index, (provider, model_id) in enumerate(plan):
             scoped_request = (
@@ -484,15 +702,25 @@ class AIProviderManager:
                 yielded_any = False
                 iterator: AsyncIterator[StreamingChunk] | None = None
                 try:
-                    await self.initialize_provider(provider.provider_id)
+                    await self._run_until_deadline(
+                        lambda pid=provider.provider_id: self.initialize_provider(pid),
+                        deadline=deadline,
+                        timeout_seconds=timeout_seconds,
+                        provider_id=provider.provider_id,
+                    )
+                    remaining = self._remaining_seconds(
+                        deadline=deadline,
+                        timeout_seconds=timeout_seconds,
+                        provider_id=provider.provider_id,
+                    )
                     iterator = provider.stream(scoped_request)
 
-                    if timeout_seconds is None:
+                    if remaining is None:
                         async for chunk in iterator:
                             yielded_any = True
                             yield chunk
                     else:
-                        async with asyncio.timeout(timeout_seconds):
+                        async with asyncio.timeout(remaining):
                             async for chunk in iterator:
                                 yielded_any = True
                                 yield chunk
@@ -501,15 +729,20 @@ class AIProviderManager:
                     raise
                 except TimeoutError as exc:
                     timeout_error = ProviderTimeoutError(
-                        f"Provider '{provider.provider_id}' exceeded timeout of {timeout_seconds}s."
+                        f"Provider '{provider.provider_id}' exceeded overall timeout "
+                        f"budget of {timeout_seconds}s."
                     )
-                    if yielded_any:
+                    if yielded_any or (deadline is not None and (deadline - self._clock()) <= 0):
                         raise timeout_error from exc
                     last_error = timeout_error
                     if attempt < retry_policy.max_attempts:
                         delay = retry_policy.delay_for_retry(attempt)
-                        if delay > 0:
-                            await self._sleep(delay)
+                        await self._sleep_until_deadline(
+                            delay,
+                            deadline=deadline,
+                            timeout_seconds=timeout_seconds,
+                            provider_id=provider.provider_id,
+                        )
                         continue
                     if target_index < len(plan) - 1:
                         break
@@ -518,10 +751,19 @@ class AIProviderManager:
                     if yielded_any or not is_transient_provider_error(exc):
                         raise
                     last_error = exc
+                    if deadline is not None and (deadline - self._clock()) <= 0:
+                        raise ProviderTimeoutError(
+                            f"Provider '{provider.provider_id}' exceeded overall timeout "
+                            f"budget of {timeout_seconds}s."
+                        ) from exc
                     if attempt < retry_policy.max_attempts:
                         delay = retry_policy.delay_for_retry(attempt)
-                        if delay > 0:
-                            await self._sleep(delay)
+                        await self._sleep_until_deadline(
+                            delay,
+                            deadline=deadline,
+                            timeout_seconds=timeout_seconds,
+                            provider_id=provider.provider_id,
+                        )
                         continue
                     if target_index < len(plan) - 1:
                         break

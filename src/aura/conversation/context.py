@@ -86,9 +86,7 @@ class ContextWindowConfig(BaseModel):
                 "min_free_tokens_for_turn."
             )
         if self.max_summary_tokens >= available:
-            raise ValueError(
-                "max_summary_tokens must be smaller than available input tokens."
-            )
+            raise ValueError("max_summary_tokens must be smaller than available input tokens.")
         return self
 
 

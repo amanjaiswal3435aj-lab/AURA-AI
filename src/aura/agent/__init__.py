@@ -1,6 +1,11 @@
 """Agent policy, approval, execution limits, auditing, planning, and orchestration."""
 
-from aura.agent.audit import AuditRecord, AuditRepository, redact_sensitive_values
+from aura.agent.audit import (
+    AuditRecord,
+    AuditRepository,
+    redact_sensitive_text,
+    redact_sensitive_values,
+)
 from aura.agent.engine import (
     AgentEngine,
     AgentEngineConfig,
@@ -20,7 +25,7 @@ from aura.agent.exceptions import (
     PlanningError,
     PolicyDeniedError,
 )
-from aura.agent.executor import ToolExecutor
+from aura.agent.executor import OperationSnapshot, ToolExecutor, compute_arguments_digest
 from aura.agent.planner import (
     AgentTaskKind,
     ExecutionPlan,
@@ -66,6 +71,7 @@ __all__ = [
     "ExecutionLimitExceededError",
     "ExecutionLimits",
     "ExecutionPlan",
+    "OperationSnapshot",
     "PlanningEngine",
     "PlanningError",
     "PlanStep",
@@ -81,5 +87,7 @@ __all__ = [
     "TaskGoal",
     "TaskInterpreter",
     "ToolExecutor",
+    "compute_arguments_digest",
+    "redact_sensitive_text",
     "redact_sensitive_values",
 ]

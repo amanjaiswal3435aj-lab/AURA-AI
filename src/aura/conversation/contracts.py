@@ -17,10 +17,13 @@ class ConversationStatus(StrEnum):
     ARCHIVED = "archived"
 
 
-StrippedOptionalTitle = Annotated[
-    str,
-    StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
-] | None
+StrippedOptionalTitle = (
+    Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
+    ]
+    | None
+)
 
 
 def _require_aware_datetime(value: datetime, field_name: str) -> datetime:

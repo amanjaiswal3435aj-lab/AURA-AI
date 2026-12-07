@@ -58,10 +58,10 @@ class Settings(BaseSettings):
     conversation_max_context_tokens: int = Field(default=4096, ge=256, le=200000)
     conversation_reserve_output_tokens: int = Field(default=512, ge=64, le=65536)
     agent_allowed_applications: Annotated[frozenset[str], NoDecode] = frozenset()
-    agent_protected_processes: Annotated[frozenset[str], NoDecode] = (
-        DEFAULT_PROTECTED_PROCESSES
-    )
+    agent_protected_processes: Annotated[frozenset[str], NoDecode] = DEFAULT_PROTECTED_PROCESSES
     agent_allow_desktop_input: bool = False
+    agent_allow_clipboard_read: bool = False
+    agent_allow_cloud_sensitive_data: bool = False
     conversation_auto_summarize: bool = True
     conversation_clarify_on_ambiguity: bool = True
 
@@ -119,11 +119,7 @@ class Settings(BaseSettings):
                 items = [part.strip() for part in stripped.split(";") if part.strip()]
             return tuple(Path(item).expanduser().resolve() for item in items)
         if isinstance(value, (list, tuple, set)):
-            return tuple(
-                Path(item).expanduser().resolve()
-                for item in value
-                if str(item).strip()
-            )
+            return tuple(Path(item).expanduser().resolve() for item in value if str(item).strip())
         raise ValueError("agent_approved_directories must be a sequence of paths or string.")
 
     @field_validator(
@@ -184,9 +180,7 @@ class Settings(BaseSettings):
 
     def to_conversation_engine_config(self) -> ConversationEngineConfig:
         """Build validated ConversationEngine configuration."""
-        available = (
-            self.conversation_max_context_tokens - self.conversation_reserve_output_tokens
-        )
+        available = self.conversation_max_context_tokens - self.conversation_reserve_output_tokens
         summary_cap = min(512, max(32, available // 4))
         context_window = ContextWindowConfig(
             max_context_tokens=self.conversation_max_context_tokens,
@@ -200,14 +194,14 @@ class Settings(BaseSettings):
         )
 
     def to_policy_config(self) -> PolicyConfig:
-        """Build deterministic PolicyConfig with directory and process boundaries."""
+        """Build deterministic PolicyConfig with directory, process, and privacy boundaries."""
         return PolicyConfig(
             approved_directories=self.agent_approved_directories,
             allowed_applications=self.agent_allowed_applications,
-            protected_processes=(
-                self.agent_protected_processes | DEFAULT_PROTECTED_PROCESSES
-            ),
+            protected_processes=(self.agent_protected_processes | DEFAULT_PROTECTED_PROCESSES),
             allow_desktop_input=self.agent_allow_desktop_input,
+            allow_clipboard_read=self.agent_allow_clipboard_read,
+            allow_cloud_sensitive_data=self.agent_allow_cloud_sensitive_data,
         )
 
     def to_execution_limits(self) -> ExecutionLimits:

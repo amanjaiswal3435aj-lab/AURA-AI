@@ -1,0 +1,30 @@
+# AURA AI - Phases 1-7 Stabilization Findings Register
+
+**Baseline Verified (S0):**
+- Branch: `main` (`934181b` - *Merge Phase 7: Windows Operating System Automation*) + 46 S0.1 formatting/Ruff-exclusion working-tree edits
+- Environment: CPython 3.14.10 (64-bit Windows), `uv 0.13.8`, `pytest 9.2.0`, `ruff 0.17.5`
+- Baseline checks: 583 tests passing (586 passed, 1 skipped after S1.1), `ruff check .` passing, `ruff format --check .` passing, `uv lock --check` passing, `uv pip check` passing, `uv run aura` resolving 15 services cleanly
+- Secret scan (redacted): 0 working-tree hits, 0 Git-history hits
+
+## Findings Register
+
+| ID | Phase | Severity | File & Symbol | Root Cause | Status | Milestone |
+|---|---|---|---|---|---|---|
+| F-01 | P1/P7 | Low | `.gitattributes`, `.gitignore`, `pyproject.toml`, `tests/unit/test_ai_phase3_integration.py` | Missing `.gitattributes`; `backups/` not in `.gitignore`; mixed `>=`/`==` pins; 0-byte untracked test file. | Fixed (S7) | S7 |
+| F-02 | P5/P7 | High | `src/aura/agent/policy.py` (`is_path_approved`), `src/aura/tools/filesystem.py` (`_resolve_approved_path`, `SearchFilesTool._search_sync`), `src/aura/tools/file_management.py` (`_resolve_approved_path`) | Duplicated path logic; `Path.is_symlink()` misses Windows directory junctions and reparse points; `rglob("*")` can traverse junctions; Windows drive-relative/root-relative paths, ADS, and reserved device names not uniformly blocked. | Fixed (S1.1) | S1.1 |
+| F-03 | P7 | High | `src/aura/tools/file_management.py` (`RenamePathTool`, `CopyPathTool`, `MovePathTool`, `PreviewOrganizeFolderTool`, `ApplyOrganizeFolderTool`, `CreateProjectStructureTool`) | Derived destinations lack pre-operation reparse/junction revalidation; `CopyPathTool` uses `rglob`/`copytree` without reparse-safe traversal; case-insensitive collisions and partial-failure handling need hardening. | Fixed (S1.2-S1.3) | S1.2-S1.3 |
+| F-04 | P7 | High | `src/aura/tools/file_management.py` (`ExtractArchiveTool._run_sync`) | Direct extraction without same-filesystem staging/rollback; missing duplicate normalized/case-insensitive path checks, file/dir conflict checks, reserved Windows names, ADS, trailing dots/spaces, and destination junction checks. | Fixed (S1.4-S1.5) | S1.4 |
+| F-05 | P7 | High | `src/aura/tools/windows_apps.py` (`Win32ApplicationBackend.close_application`, `resolve_executable`, `_resolve_authorized_window`) | `force=False` still calls `proc.terminate()`; basename-only authorization allows PATH spoofing and lacks PID + process creation-time verification against PID reuse. | Fixed (S2.1-S2.3) | S2.1-S2.2 |
+| F-06 | P7 | High | `src/aura/tools/desktop_ops.py` (`Win32DesktopBackend`), `src/aura/tools/windows_apps.py` (`Win32ApplicationBackend`) | Missing explicit `ctypes` `argtypes`/`restype` declarations; `GetDIBits` called while bitmap is selected into `hdc_mem`; primary-monitor-only metrics ignore virtual screen/DPI bounds. | Fixed (S2.4-S2.6) | S2.3-S2.5 |
+| F-07 | P5/P7 | High | `src/aura/tools/desktop_ops.py` (`ReadClipboardTool`), `src/aura/agent/policy.py` | Clipboard reads auto-approve as harmless `READ_ONLY` despite secret/credential exposure risk; lacks explicit privacy opt-in/approval gating and cloud-disclosure protection. | Fixed (S3) | S3 |
+| F-08 | P5 | High | `src/aura/agent/executor.py` (`ToolExecutor.execute`, `_invoke_with_retries`) | Cancelling/timing out `asyncio.to_thread()` does not terminate worker threads; missing explicit lifecycle states (`CANCEL_REQUESTED`, `TIMED_OUT`, `OUTCOME_UNKNOWN`); approvals not bound to invocation ID + exact arguments digest against replay/stale reuse. | Fixed (S4) | S4 |
+| F-09 | P5 | High | `src/aura/agent/executor.py` (`_write_audit`), `src/aura/agent/audit.py` (`AuditRepository`, `redact_sensitive_values`) | Single-stage post-action auditing only; lacks pre-action `INTENT` persistence with fail-closed semantics for side-effectful calls; redaction skips error messages, exception details, summaries, and approval previews. | Fixed (S4) | S4 |
+| F-10 | P3/P6 | High | `src/aura/ai/manager.py`, `src/aura/ai/resilience.py`, `src/aura/ui/widgets/model_selector.py` | Missing provider-neutral `discover_models()` API; `fetch_available_models()` suppresses errors silently; timeout resets per retry/fallback instead of enforcing one monotonic deadline across init, retries, sleep, and fallback. | Fixed (S5) | S5 |
+| F-11 | P6 | High | `src/aura/ui/bridge.py` (`AsyncBackendBridge.start`, `stop`) | `stop()` clears `_thread` and emits `stopped` even if join times out while thread is alive; needs strict startup/shutdown synchronization and active-task tracking. | Fixed (S6) | S6 |
+| F-12 | P6/P7 | Medium | `src/aura/tools/desktop_ops.py` (`send_notification`), `src/aura/ui/widgets/settings_page.py`, `src/aura/ui/widgets/voice_controls.py` | `MessageBeep` fallback reports `delivered=True`; `DesktopPreferences` are unpersisted; unfinished voice UI displays as ready instead of disabled. | Fixed (S6) | S6 |
+| F-13 | P2/P4 | Verified | `src/aura/storage/database.py`, `src/aura/core/*`, `src/aura/conversation/*` | WAL, foreign keys, Alembic migrations (`0001`, `0002`), lifecycle, registry, event bus, sessions, tasks, and conversation engine pass baseline checks; covered by integration/rollback verification in S7-S8. | Verified (S7) | S7-S8 |
+
+## Residual Risk & Scope Notes
+- Phase 8 development is prohibited until all 32 stabilization acceptance criteria pass.
+- Phase 11 voice engine is explicitly out of scope for stabilization; voice UI will be clearly disabled/labeled in S6.
+- Filesystem TOCTOU note: handle-based Windows identity checks narrow race windows where Win32 APIs permit, while path-based stdlib operations retain an inherent micro-window between check and filesystem call unless performed purely on open handles.

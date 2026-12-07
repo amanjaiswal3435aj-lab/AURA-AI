@@ -2,7 +2,7 @@
 
 import asyncio
 import ctypes
-import shutil
+import os
 import subprocess
 import sys
 from collections.abc import Collection
@@ -21,6 +21,7 @@ from aura.tools.contracts import (
     ToolRiskLevel,
 )
 from aura.tools.exceptions import ToolExecutionError
+from aura.tools.path_security import is_reparse_point_or_symlink
 
 if sys.platform == "win32":
     import winreg
@@ -68,13 +69,126 @@ _WM_GETTEXT = 0x000D
 _WM_GETTEXTLENGTH = 0x000E
 _BM_CLICK = 0x00F5
 
+_CREATE_TIME_TOLERANCE_SECONDS = 0.05
+
 WindowAction = Literal["minimize", "maximize", "restore", "move_resize"]
 UIControlAction = Literal["click", "focus", "set_text", "read_text"]
+
+_LRESULT = ctypes.c_ssize_t
+_WNDENUMPROC = (
+    ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    if sys.platform == "win32"
+    else None
+)
+
+_USER32_CACHE: ctypes.WinDLL | None = None
+
+
+def _get_win32_user32() -> ctypes.WinDLL:
+    """Return a privately loaded user32 WinDLL with explicit 64-bit-safe signatures."""
+    global _USER32_CACHE
+    if sys.platform != "win32":
+        raise ToolExecutionError("Win32ApplicationBackend requires Microsoft Windows.")
+    if _USER32_CACHE is not None:
+        return _USER32_CACHE
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.IsZoomed.restype = wintypes.BOOL
+
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    assert _WNDENUMPROC is not None
+    user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumChildWindows.restype = wintypes.BOOL
+
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    user32.MoveWindow.argtypes = [
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.BOOL,
+    ]
+    user32.MoveWindow.restype = wintypes.BOOL
+
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.PostMessageW.restype = wintypes.BOOL
+
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.SendMessageW.restype = _LRESULT
+
+    user32.SetFocus.argtypes = [wintypes.HWND]
+    user32.SetFocus.restype = wintypes.HWND
+
+    _USER32_CACHE = user32
+    return user32
 
 
 def _normalize_app_name(raw: str) -> str:
     cleaned = raw.strip().replace("\\", "/")
     return cleaned.rsplit("/", maxsplit=1)[-1].strip().lower()
+
+
+def _is_path_specification(raw: str) -> bool:
+    stripped = raw.strip()
+    return ("\\" in stripped) or ("/" in stripped) or (len(stripped) >= 2 and stripped[1] == ":")
+
+
+def _normalize_canonical_path(raw_path: str | Path) -> str:
+    text = str(raw_path).strip().strip('"')
+    if not text:
+        return ""
+    try:
+        resolved = str(Path(text).expanduser().resolve(strict=False))
+    except OSError:
+        resolved = os.path.normpath(text)
+    return os.path.normcase(os.path.normpath(resolved))
 
 
 def _app_variants(raw: str) -> set[str]:
@@ -86,6 +200,54 @@ def _app_variants(raw: str) -> set[str]:
     return {base, f"{base}.exe"}
 
 
+def _trusted_system_roots() -> tuple[Path, ...]:
+    """Return canonical Windows system and standard application install directories."""
+    if sys.platform != "win32":
+        return ()
+    candidates: list[str] = []
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidates.extend(
+        [
+            os.path.join(system_root, "System32"),
+            os.path.join(system_root, "SysWOW64"),
+            system_root,
+        ]
+    )
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(val)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(os.path.join(local_app, "Programs"))
+
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        p = Path(raw)
+        if not p.is_dir():
+            continue
+        resolved = p.resolve()
+        key = os.path.normcase(str(resolved))
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _is_path_in_trusted_roots(executable_path: Path, trusted_roots: tuple[Path, ...]) -> bool:
+    try:
+        resolved = executable_path.resolve(strict=False)
+    except OSError:
+        return False
+    norm_exe = os.path.normcase(str(resolved))
+    for root in trusted_roots:
+        norm_root = os.path.normcase(str(root))
+        if norm_exe == norm_root or norm_exe.startswith(norm_root + os.sep):
+            return True
+    return False
+
+
 class _AppBoundaryGuard:
     """Defense-in-depth validator mirroring PolicyEngine process/app boundaries."""
 
@@ -94,12 +256,26 @@ class _AppBoundaryGuard:
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
     ) -> None:
-        self._allowed = frozenset(
+        self._allowed_names: frozenset[str] = frozenset(
+            norm
+            for item in allowed_applications
+            if not _is_path_specification(item) and (norm := _normalize_app_name(item))
+        )
+        self._allowed_paths: frozenset[str] = frozenset(
+            norm
+            for item in allowed_applications
+            if _is_path_specification(item) and (norm := _normalize_canonical_path(item))
+        )
+        self._allowed_path_names: frozenset[str] = frozenset(
             norm for item in allowed_applications if (norm := _normalize_app_name(item))
         )
-        self._protected = frozenset(
+        self._protected: frozenset[str] = frozenset(
             norm for item in protected_processes if (norm := _normalize_app_name(item))
         )
+
+    @property
+    def has_explicit_paths(self) -> bool:
+        return bool(self._allowed_paths)
 
     def is_protected(self, app_or_process: str) -> bool:
         variants = _app_variants(app_or_process)
@@ -108,12 +284,41 @@ class _AppBoundaryGuard:
         return any(bool(variants & _app_variants(p)) for p in self._protected)
 
     def is_allowed(self, app_or_process: str) -> bool:
-        if not self._allowed or self.is_protected(app_or_process):
+        if not self._allowed_path_names or self.is_protected(app_or_process):
             return False
+        if _is_path_specification(app_or_process):
+            canonical = _normalize_canonical_path(app_or_process)
+            if canonical in self._allowed_paths:
+                return True
+            if self._allowed_names:
+                variants = _app_variants(app_or_process)
+                return any(bool(variants & _app_variants(a)) for a in self._allowed_names)
+            return False
+
         variants = _app_variants(app_or_process)
         if not variants:
             return False
-        return any(bool(variants & _app_variants(a)) for a in self._allowed)
+        return any(bool(variants & _app_variants(a)) for a in self._allowed_path_names)
+
+    def is_executable_allowed(self, executable_path: str) -> bool:
+        """Verify a concrete canonical executable path against allowlist & protections."""
+        if not executable_path or not executable_path.strip():
+            return False
+        if self.is_protected(executable_path):
+            return False
+        canonical = _normalize_canonical_path(executable_path)
+        if canonical in self._allowed_paths:
+            return True
+        # If allowlist contains path-pinned entries for this basename, require exact path match.
+        exe_variants = _app_variants(executable_path)
+        pinned_for_basename = any(
+            bool(exe_variants & _app_variants(p)) for p in self._allowed_paths
+        )
+        if pinned_for_basename and not any(
+            bool(exe_variants & _app_variants(name)) for name in self._allowed_names
+        ):
+            return False
+        return any(bool(exe_variants & _app_variants(name)) for name in self._allowed_names)
 
     def ensure_allowed(self, app_or_process: str, *, label: str = "Application") -> None:
         if self.is_protected(app_or_process):
@@ -124,6 +329,43 @@ class _AppBoundaryGuard:
             raise ToolExecutionError(
                 f"{label} '{app_or_process}' is not in the configured allowed_applications list."
             )
+
+    def ensure_executable_allowed(
+        self,
+        executable_path: str,
+        *,
+        label: str = "Executable",
+    ) -> None:
+        if not executable_path or not executable_path.strip():
+            raise ToolExecutionError(f"{label} identity could not be verified.")
+        if self.is_protected(executable_path):
+            raise ToolExecutionError(
+                f"{label} '{executable_path}' belongs to a protected OS process."
+            )
+        if not self.is_executable_allowed(executable_path):
+            raise ToolExecutionError(
+                f"{label} '{executable_path}' is not authorized by allowed_applications."
+            )
+
+    def matching_pinned_path(self, app_name: str) -> str | None:
+        """Return an explicitly allowlisted canonical path matching app_name, if any."""
+        if _is_path_specification(app_name):
+            canonical = _normalize_canonical_path(app_name)
+            return canonical if canonical in self._allowed_paths else None
+        variants = _app_variants(app_name)
+        for pinned in sorted(self._allowed_paths):
+            if variants & _app_variants(pinned):
+                return pinned
+        return None
+
+
+class ProcessIdentityInfo(StrictToolModel):
+    """Verified OS process identity binding PID, creation timestamp, and executable path."""
+
+    pid: int = Field(ge=1)
+    process_name: str = Field(min_length=1)
+    executable_path: str = Field(min_length=1)
+    create_time: float = Field(gt=0.0)
 
 
 class InstalledAppInfo(StrictToolModel):
@@ -153,7 +395,7 @@ class DiscoverInstalledAppsOutput(StrictToolModel):
 class LaunchApplicationInput(StrictToolModel):
     """Launch an allowlisted Windows application without shell expansion."""
 
-    app_name: str = Field(min_length=1, max_length=120)
+    app_name: str = Field(min_length=1, max_length=260)
     arguments: tuple[str, ...] = Field(default=(), max_length=16)
 
 
@@ -180,12 +422,14 @@ class WindowInfo(StrictToolModel):
     top: int
     width: int = Field(ge=0)
     height: int = Field(ge=0)
+    executable_path: str | None = None
+    create_time: float | None = None
 
 
 class ListWindowsInput(StrictToolModel):
     """Filter open visible desktop windows by process name or title."""
 
-    app_name: str | None = Field(default=None, max_length=120)
+    app_name: str | None = Field(default=None, max_length=260)
     title_contains: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=50, ge=1, le=200)
 
@@ -200,7 +444,7 @@ class ListWindowsOutput(StrictToolModel):
 class ActivateWindowInput(StrictToolModel):
     """Bring a supported application's window to the foreground."""
 
-    app_name: str = Field(min_length=1, max_length=120)
+    app_name: str = Field(min_length=1, max_length=260)
     title_contains: str | None = Field(default=None, max_length=200)
     hwnd: int | None = Field(default=None, ge=1)
 
@@ -215,7 +459,7 @@ class ActivateWindowOutput(StrictToolModel):
 class ManageWindowInput(StrictToolModel):
     """Minimize, maximize, restore, or move/resize an allowlisted window."""
 
-    app_name: str = Field(min_length=1, max_length=120)
+    app_name: str = Field(min_length=1, max_length=260)
     action: WindowAction
     title_contains: str | None = Field(default=None, max_length=200)
     hwnd: int | None = Field(default=None, ge=1)
@@ -236,24 +480,37 @@ class ManageWindowOutput(StrictToolModel):
 class CloseApplicationInput(StrictToolModel):
     """Close running instances of an allowlisted application under policy."""
 
-    app_name: str = Field(min_length=1, max_length=120)
+    app_name: str = Field(min_length=1, max_length=260)
     force: bool = False
     timeout_seconds: float = Field(default=5.0, gt=0.0, le=30.0)
+    pid: int | None = Field(default=None, ge=1)
+    create_time: float | None = Field(default=None, gt=0.0)
+
+
+class CloseApplicationReport(StrictToolModel):
+    """Backend outcome distinguishing closed processes from those still running."""
+
+    closed_processes: tuple[ProcessIdentityInfo, ...] = ()
+    remaining_processes: tuple[ProcessIdentityInfo, ...] = ()
 
 
 class CloseApplicationOutput(StrictToolModel):
-    """Summary of processes closed for an allowlisted application."""
+    """Summary of processes closed and remaining open for an allowlisted application."""
 
     app_name: str
     closed_pids: tuple[int, ...]
     closed_count: int = Field(ge=0)
+    remaining_pids: tuple[int, ...] = ()
+    remaining_count: int = Field(default=0, ge=0)
     forced: bool
+    closed_processes: tuple[ProcessIdentityInfo, ...] = ()
+    remaining_processes: tuple[ProcessIdentityInfo, ...] = ()
 
 
 class InteractUIControlInput(StrictToolModel):
     """Interact with a named Win32 UI control inside an allowlisted window."""
 
-    app_name: str = Field(min_length=1, max_length=120)
+    app_name: str = Field(min_length=1, max_length=260)
     control_name: str = Field(min_length=1, max_length=200)
     action: UIControlAction
     text: str | None = Field(default=None, max_length=4000)
@@ -318,7 +575,10 @@ class WindowsAppBackend(Protocol):
         *,
         force: bool,
         timeout_seconds: float,
-    ) -> tuple[int, ...]: ...
+        pid: int | None = None,
+        create_time: float | None = None,
+        expected_executable_path: str | None = None,
+    ) -> CloseApplicationReport | tuple[int, ...]: ...
 
     def interact_ui_control(
         self,
@@ -331,14 +591,56 @@ class WindowsAppBackend(Protocol):
 
 
 class Win32ApplicationBackend:
-    """Native Windows backend using winreg, ctypes user32, subprocess, and psutil."""
+    """Native Windows backend using winreg, typed ctypes user32, subprocess, and psutil."""
 
     @staticmethod
     def _ensure_windows() -> None:
         if sys.platform != "win32":
-            raise ToolExecutionError(
-                "Win32ApplicationBackend requires Microsoft Windows."
-            )
+            raise ToolExecutionError("Win32ApplicationBackend requires Microsoft Windows.")
+
+    @staticmethod
+    def _inspect_process_identity(proc: psutil.Process) -> ProcessIdentityInfo | None:
+        """Return verified (pid, name, canonical_exe, create_time) or None if unverifiable."""
+        try:
+            pid = int(proc.pid)
+            if pid <= 0:
+                return None
+            name = str(proc.name() or "").strip()
+            raw_exe = str(proc.exe() or "").strip()
+            ctime = float(proc.create_time())
+        except psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError:
+            return None
+
+        if not name or not raw_exe or ctime <= 0.0:
+            return None
+        try:
+            canonical_exe = str(Path(raw_exe).resolve(strict=False))
+        except OSError:
+            return None
+        return ProcessIdentityInfo(
+            pid=pid,
+            process_name=name,
+            executable_path=canonical_exe,
+            create_time=ctime,
+        )
+
+    @classmethod
+    def _verify_live_identity(cls, expected: ProcessIdentityInfo) -> psutil.Process | None:
+        """Re-verify PID, creation timestamp, and canonical exe to prevent PID reuse."""
+        try:
+            proc = psutil.Process(expected.pid)
+        except psutil.NoSuchProcess, psutil.AccessDenied:
+            return None
+        live = cls._inspect_process_identity(proc)
+        if live is None:
+            return None
+        if abs(live.create_time - expected.create_time) > _CREATE_TIME_TOLERANCE_SECONDS:
+            return None
+        if _normalize_canonical_path(live.executable_path) != _normalize_canonical_path(
+            expected.executable_path
+        ):
+            return None
+        return proc
 
     def _collect_registry_apps(self) -> list[InstalledAppInfo]:
         if winreg is None:
@@ -366,20 +668,37 @@ class Win32ApplicationBackend:
                             raw_val, _ = winreg.QueryValueEx(app_key, "")
                     except OSError:
                         continue
-                    exe_str = str(raw_val).strip().strip('"')
+                    exe_str = os.path.expandvars(str(raw_val).strip().strip('"'))
                     if not exe_str:
                         continue
                     exe_path = Path(exe_str)
-                    if exe_path.is_file():
-                        found.append(
-                            InstalledAppInfo(
-                                app_name=sub_name.lower(),
-                                display_name=exe_path.stem,
-                                executable_path=str(exe_path.resolve()),
-                                source=f"registry:{hive_name}",
-                            )
+                    if not exe_path.is_file() or exe_path.suffix.lower() != ".exe":
+                        continue
+                    if is_reparse_point_or_symlink(exe_path):
+                        continue
+                    found.append(
+                        InstalledAppInfo(
+                            app_name=sub_name.lower(),
+                            display_name=exe_path.stem,
+                            executable_path=str(exe_path.resolve()),
+                            source=f"registry:{hive_name}",
                         )
+                    )
         return found
+
+    @staticmethod
+    def _find_in_trusted_roots(exe_name: str, roots: tuple[Path, ...]) -> Path | None:
+        """Locate an executable only inside trusted system directories (never CWD/PATH)."""
+        clean_name = _normalize_app_name(exe_name)
+        if not clean_name.endswith(".exe"):
+            clean_name = f"{clean_name}.exe"
+        for root in roots:
+            candidate = root / clean_name
+            if candidate.is_file() and not is_reparse_point_or_symlink(candidate):
+                resolved = candidate.resolve()
+                if _is_path_in_trusted_roots(resolved, roots):
+                    return resolved
+        return None
 
     def _collect_all_apps(self) -> list[InstalledAppInfo]:
         self._ensure_windows()
@@ -387,17 +706,17 @@ class Win32ApplicationBackend:
         for info in self._collect_registry_apps():
             by_name.setdefault(info.app_name, info)
 
+        trusted_roots = _trusted_system_roots()
         for exe_name, display_name in _WELL_KNOWN_APPS:
             if exe_name in by_name:
                 continue
-            located = shutil.which(exe_name)
-            if located:
-                resolved = str(Path(located).resolve())
+            located = self._find_in_trusted_roots(exe_name, trusted_roots)
+            if located is not None:
                 by_name[exe_name] = InstalledAppInfo(
                     app_name=exe_name,
                     display_name=display_name,
-                    executable_path=resolved,
-                    source="system_path",
+                    executable_path=str(located),
+                    source="trusted_system_dir",
                 )
         return sorted(by_name.values(), key=lambda item: item.app_name)
 
@@ -418,19 +737,41 @@ class Win32ApplicationBackend:
         return tuple(all_apps[:limit]), len(all_apps)
 
     def resolve_executable(self, app_name: str) -> InstalledAppInfo | None:
+        self._ensure_windows()
+        if _is_path_specification(app_name):
+            raw_path = Path(app_name.strip().strip('"')).expanduser()
+            if not raw_path.is_absolute():
+                raise ToolExecutionError(
+                    f"Relative executable path '{app_name}' is rejected to prevent PATH spoofing."
+                )
+            if is_reparse_point_or_symlink(raw_path):
+                raise ToolExecutionError(
+                    f"Executable path '{app_name}' is a symbolic link or reparse point."
+                )
+            if not raw_path.is_file() or raw_path.suffix.lower() != ".exe":
+                return None
+            resolved = raw_path.resolve()
+            return InstalledAppInfo(
+                app_name=resolved.name.lower(),
+                display_name=resolved.stem,
+                executable_path=str(resolved),
+                source="explicit_path",
+            )
+
         variants = _app_variants(app_name)
         for app in self._collect_all_apps():
             if variants & _app_variants(app.app_name):
                 return app
+
+        trusted_roots = _trusted_system_roots()
         for candidate in sorted(variants):
-            located = shutil.which(candidate)
-            if located:
-                resolved = Path(located).resolve()
+            located = self._find_in_trusted_roots(candidate, trusted_roots)
+            if located is not None:
                 return InstalledAppInfo(
-                    app_name=resolved.name.lower(),
-                    display_name=resolved.stem,
-                    executable_path=str(resolved),
-                    source="system_path",
+                    app_name=located.name.lower(),
+                    display_name=located.stem,
+                    executable_path=str(located),
+                    source="trusted_system_dir",
                 )
         return None
 
@@ -441,18 +782,22 @@ class Win32ApplicationBackend:
     ) -> int:
         self._ensure_windows()
         exe = Path(executable_path)
-        if not exe.is_file():
+        if not exe.is_absolute() or is_reparse_point_or_symlink(exe):
+            raise ToolExecutionError(
+                f"Executable '{executable_path}' must be a canonical non-reparse path."
+            )
+        if not exe.is_file() or exe.suffix.lower() != ".exe":
             raise ToolExecutionError(f"Executable '{executable_path}' does not exist.")
         proc = subprocess.Popen(
-            [str(exe), *arguments],
+            [str(exe.resolve()), *arguments],
             shell=False,
             close_fds=True,
         )
         return int(proc.pid)
 
-    @staticmethod
-    def _window_info_for_hwnd(hwnd: int) -> WindowInfo | None:
-        user32 = ctypes.windll.user32
+    @classmethod
+    def _window_info_for_hwnd(cls, hwnd: int) -> WindowInfo | None:
+        user32 = _get_win32_user32()
         if not user32.IsWindow(hwnd):
             return None
         visible = bool(user32.IsWindowVisible(hwnd))
@@ -467,14 +812,24 @@ class Win32ApplicationBackend:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
         pid = int(pid_val.value)
         proc_name = ""
+        exe_path: str | None = None
+        create_time: float | None = None
         if pid > 0:
             try:
-                proc_name = psutil.Process(pid).name()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                proc = psutil.Process(pid)
+                identity = cls._inspect_process_identity(proc)
+                if identity is not None:
+                    proc_name = identity.process_name
+                    exe_path = identity.executable_path
+                    create_time = identity.create_time
+                else:
+                    proc_name = proc.name()
+            except psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess:
                 proc_name = f"pid-{pid}"
 
         rect = wintypes.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            rect = wintypes.RECT(0, 0, 0, 0)
         return WindowInfo(
             hwnd=hwnd,
             title=title,
@@ -487,6 +842,8 @@ class Win32ApplicationBackend:
             top=int(rect.top),
             width=max(0, int(rect.right - rect.left)),
             height=max(0, int(rect.bottom - rect.top)),
+            executable_path=exe_path,
+            create_time=create_time,
         )
 
     def list_windows(
@@ -497,19 +854,24 @@ class Win32ApplicationBackend:
         limit: int,
     ) -> tuple[WindowInfo, ...]:
         self._ensure_windows()
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
+        assert _WNDENUMPROC is not None
         hwnds: list[int] = []
-
-        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _callback(hwnd: int, _lparam: int) -> bool:
             if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
                 hwnds.append(int(hwnd))
             return True
 
-        user32.EnumWindows(enum_proc(_callback), 0)
+        cb = _WNDENUMPROC(_callback)
+        user32.EnumWindows(cb, 0)
 
         app_variants = _app_variants(app_name) if app_name else set()
+        pinned_path = (
+            _normalize_canonical_path(app_name)
+            if app_name and _is_path_specification(app_name)
+            else None
+        )
         title_needle = title_contains.strip().lower() if title_contains else None
 
         results: list[WindowInfo] = []
@@ -517,7 +879,13 @@ class Win32ApplicationBackend:
             info = self._window_info_for_hwnd(hwnd)
             if info is None or not info.title:
                 continue
-            if app_variants and not (app_variants & _app_variants(info.process_name)):
+            if pinned_path is not None:
+                if (
+                    info.executable_path is None
+                    or _normalize_canonical_path(info.executable_path) != pinned_path
+                ):
+                    continue
+            elif app_variants and not (app_variants & _app_variants(info.process_name)):
                 continue
             if title_needle and title_needle not in info.title.lower():
                 continue
@@ -526,9 +894,27 @@ class Win32ApplicationBackend:
                 break
         return tuple(results)
 
+    def _list_top_level_hwnds_for_pids(self, target_pids: set[int]) -> list[tuple[int, int]]:
+        """Return (hwnd, owner_pid) for all top-level windows belonging to target_pids."""
+        user32 = _get_win32_user32()
+        assert _WNDENUMPROC is not None
+        matched: list[tuple[int, int]] = []
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            pid_val = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            pid = int(pid_val.value)
+            if pid in target_pids:
+                matched.append((int(hwnd), pid))
+            return True
+
+        cb = _WNDENUMPROC(_cb)
+        user32.EnumWindows(cb, 0)
+        return matched
+
     def activate_window(self, hwnd: int) -> WindowInfo:
         self._ensure_windows()
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
         info = self._window_info_for_hwnd(hwnd)
         if info is None:
             raise ToolExecutionError(f"Window handle {hwnd} does not exist.")
@@ -549,7 +935,7 @@ class Win32ApplicationBackend:
         height: int | None,
     ) -> WindowInfo:
         self._ensure_windows()
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
         info = self._window_info_for_hwnd(hwnd)
         if info is None:
             raise ToolExecutionError(f"Window handle {hwnd} does not exist.")
@@ -564,7 +950,11 @@ class Win32ApplicationBackend:
             assert x is not None and y is not None
             assert width is not None and height is not None
             user32.ShowWindow(hwnd, _SW_RESTORE)
-            user32.MoveWindow(hwnd, int(x), int(y), int(width), int(height), True)
+            if not user32.MoveWindow(hwnd, int(x), int(y), int(width), int(height), True):
+                err = ctypes.get_last_error()
+                raise ToolExecutionError(
+                    f"MoveWindow failed for handle {hwnd} (Win32 error {err})."
+                )
 
         updated = self._window_info_for_hwnd(hwnd)
         return updated or info
@@ -575,44 +965,146 @@ class Win32ApplicationBackend:
         *,
         force: bool,
         timeout_seconds: float,
-    ) -> tuple[int, ...]:
+        pid: int | None = None,
+        create_time: float | None = None,
+        expected_executable_path: str | None = None,
+    ) -> CloseApplicationReport:
         self._ensure_windows()
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
         variants = _app_variants(app_name)
+        expected_canonical = (
+            _normalize_canonical_path(expected_executable_path)
+            if expected_executable_path
+            else None
+        )
+        current_pid = os.getpid()
 
-        matched: list[psutil.Process] = []
-        for proc in psutil.process_iter(attrs=("pid", "name")):
+        verified_targets: list[tuple[psutil.Process, ProcessIdentityInfo]] = []
+
+        if pid is not None:
+            if pid == current_pid:
+                raise ToolExecutionError("Refusing to close the active AURA process itself.")
             try:
-                name = str(proc.info.get("name") or "")
-                if variants & _app_variants(name):
-                    matched.append(proc)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+                proc = psutil.Process(pid)
+            except psutil.NoSuchProcess as exc:
+                raise ToolExecutionError(f"Process PID {pid} is not running.") from exc
+            except psutil.AccessDenied as exc:
+                raise ToolExecutionError(
+                    f"Process PID {pid} cannot be verified (access denied)."
+                ) from exc
 
-        if not matched:
-            return ()
+            ident = self._inspect_process_identity(proc)
+            if ident is None:
+                raise ToolExecutionError(
+                    f"Process PID {pid} identity could not be verified; refusing action."
+                )
+            if create_time is not None and (
+                abs(ident.create_time - create_time) > _CREATE_TIME_TOLERANCE_SECONDS
+            ):
+                raise ToolExecutionError(
+                    f"Process PID {pid} creation time mismatch (possible PID reuse)."
+                )
+            if not (variants & _app_variants(ident.process_name)):
+                raise ToolExecutionError(
+                    f"Process PID {pid} belongs to '{ident.process_name}', not '{app_name}'."
+                )
+            if (
+                expected_canonical is not None
+                and _normalize_canonical_path(ident.executable_path) != expected_canonical
+            ):
+                raise ToolExecutionError(
+                    f"Process PID {pid} executable '{ident.executable_path}' does not match "
+                    "the authorized canonical executable path."
+                )
+            verified_targets.append((proc, ident))
+        else:
+            if force:
+                raise ToolExecutionError("force=True requires an explicit verified target pid.")
+            for proc in psutil.process_iter(attrs=("pid", "name")):
+                try:
+                    raw_pid = int(proc.info.get("pid") or 0)
+                    raw_name = str(proc.info.get("name") or "")
+                except psutil.NoSuchProcess, psutil.AccessDenied:
+                    continue
+                if raw_pid <= 0 or raw_pid == current_pid:
+                    continue
+                if not (variants & _app_variants(raw_name)):
+                    continue
+                ident = self._inspect_process_identity(proc)
+                if ident is None:
+                    continue
+                if (
+                    expected_canonical is not None
+                    and _normalize_canonical_path(ident.executable_path) != expected_canonical
+                ):
+                    continue
+                verified_targets.append((proc, ident))
 
-        # Attempt graceful window close before terminate/kill.
-        for win in self.list_windows(app_name=app_name, title_contains=None, limit=50):
-            user32.PostMessageW(win.hwnd, _WM_CLOSE, 0, 0)
+        if not verified_targets:
+            return CloseApplicationReport()
 
-        gone, alive = psutil.wait_procs(matched, timeout=min(1.5, timeout_seconds))
-        closed_pids = [p.pid for p in gone]
+        by_pid: dict[int, ProcessIdentityInfo] = {ident.pid: ident for _, ident in verified_targets}
 
-        for proc in alive:
-            try:
-                if force:
-                    proc.kill()
-                else:
-                    proc.terminate()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+        if not force:
+            # Graceful close ONLY: send WM_CLOSE to verified windows, wait, NEVER terminate/kill.
+            for hwnd, owner_pid in self._list_top_level_hwnds_for_pids(set(by_pid)):
+                expected_ident = by_pid.get(owner_pid)
+                if expected_ident is None:
+                    continue
+                if self._verify_live_identity(expected_ident) is None:
+                    continue
+                user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
 
-        if alive:
-            gone2, _ = psutil.wait_procs(alive, timeout=max(0.5, timeout_seconds - 1.5))
-            closed_pids.extend(p.pid for p in gone2)
+            procs = [proc for proc, _ in verified_targets]
+            gone, alive = psutil.wait_procs(procs, timeout=timeout_seconds)
+            closed_set = {p.pid for p in gone}
+            remaining_set = {p.pid for p in alive}
+            return CloseApplicationReport(
+                closed_processes=tuple(by_pid[p] for p in sorted(closed_set) if p in by_pid),
+                remaining_processes=tuple(by_pid[p] for p in sorted(remaining_set) if p in by_pid),
+            )
 
-        return tuple(sorted(set(closed_pids)))
+        # Forced close: revalidate exact PID + create_time + canonical exe before terminating.
+        target_proc, target_ident = verified_targets[0]
+        live_proc = self._verify_live_identity(target_ident)
+        if live_proc is None:
+            raise ToolExecutionError(
+                f"Target process PID {target_ident.pid} changed or exited before force-close."
+            )
+
+        try:
+            live_proc.terminate()
+        except psutil.NoSuchProcess:
+            return CloseApplicationReport(closed_processes=(target_ident,))
+        except psutil.AccessDenied as exc:
+            raise ToolExecutionError(
+                f"Access denied terminating process PID {target_ident.pid}."
+            ) from exc
+
+        grace = min(1.5, timeout_seconds)
+        gone, alive = psutil.wait_procs([live_proc], timeout=grace)
+        if gone:
+            return CloseApplicationReport(closed_processes=(target_ident,))
+
+        # Re-verify identity again before hard kill to guarantee no PID reuse race.
+        still_live = self._verify_live_identity(target_ident)
+        if still_live is None:
+            return CloseApplicationReport(closed_processes=(target_ident,))
+
+        try:
+            still_live.kill()
+        except psutil.NoSuchProcess:
+            return CloseApplicationReport(closed_processes=(target_ident,))
+        except psutil.AccessDenied as exc:
+            raise ToolExecutionError(
+                f"Access denied force-killing process PID {target_ident.pid}."
+            ) from exc
+
+        remaining_wait = max(0.25, timeout_seconds - grace)
+        gone2, alive2 = psutil.wait_procs([still_live], timeout=remaining_wait)
+        if gone2 and not alive2:
+            return CloseApplicationReport(closed_processes=(target_ident,))
+        return CloseApplicationReport(remaining_processes=(target_ident,))
 
     def interact_ui_control(
         self,
@@ -623,11 +1115,10 @@ class Win32ApplicationBackend:
         text: str | None,
     ) -> tuple[bool, str | None]:
         self._ensure_windows()
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
+        assert _WNDENUMPROC is not None
         needle = control_name.strip().lower()
         found_child: list[int] = []
-
-        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _child_cb(child_hwnd: int, _lparam: int) -> bool:
             length = int(user32.GetWindowTextLengthW(child_hwnd))
@@ -644,7 +1135,8 @@ class Win32ApplicationBackend:
                 return False
             return True
 
-        user32.EnumChildWindows(hwnd, enum_proc(_child_cb), 0)
+        cb = _WNDENUMPROC(_child_cb)
+        user32.EnumChildWindows(hwnd, cb, 0)
         if not found_child:
             raise ToolExecutionError(
                 f"UI control '{control_name}' was not found inside window {hwnd}."
@@ -659,15 +1151,63 @@ class Win32ApplicationBackend:
             return True, None
         if action == "set_text":
             assert text is not None
-            user32.SendMessageW(target, _WM_SETTEXT, 0, ctypes.c_wchar_p(text))
+            text_buf = ctypes.create_unicode_buffer(text)
+            user32.SendMessageW(target, _WM_SETTEXT, 0, ctypes.addressof(text_buf))
             return True, text
 
         length = int(user32.SendMessageW(target, _WM_GETTEXTLENGTH, 0, 0))
         if length <= 0:
             return True, ""
         buf = ctypes.create_unicode_buffer(length + 1)
-        user32.SendMessageW(target, _WM_GETTEXT, length + 1, buf)
+        user32.SendMessageW(target, _WM_GETTEXT, length + 1, ctypes.addressof(buf))
         return True, buf.value
+
+
+def _verify_window_identity(
+    window: WindowInfo,
+    guard: _AppBoundaryGuard,
+    *,
+    app_name: str,
+    expected_executable_path: str | None,
+) -> None:
+    """Enforce verified process identity, canonical exe, and boundaries on a window."""
+    if window.pid <= 0 or not window.process_name.strip():
+        raise ToolExecutionError(f"Window handle {window.hwnd} has an unverifiable owning process.")
+    if not window.executable_path or window.create_time is None or window.create_time <= 0.0:
+        raise ToolExecutionError(
+            f"Window handle {window.hwnd} ({window.process_name}) executable or creation "
+            "identity could not be verified; refusing action."
+        )
+    guard.ensure_allowed(window.process_name, label="Owning window process")
+    guard.ensure_executable_allowed(window.executable_path, label="Owning window executable")
+    if not (_app_variants(app_name) & _app_variants(window.process_name)):
+        raise ToolExecutionError(
+            f"Window {window.hwnd} belongs to '{window.process_name}', not '{app_name}'."
+        )
+    if expected_executable_path is not None and _normalize_canonical_path(
+        window.executable_path
+    ) != _normalize_canonical_path(expected_executable_path):
+        raise ToolExecutionError(
+            f"Window {window.hwnd} executable '{window.executable_path}' does not match "
+            "the authorized canonical executable path."
+        )
+
+
+def _resolve_expected_executable_path(
+    backend: WindowsAppBackend,
+    guard: _AppBoundaryGuard,
+    app_name: str,
+) -> str | None:
+    """Resolve the canonical executable path required for app_name when available."""
+    pinned = guard.matching_pinned_path(app_name)
+    if pinned is not None:
+        return pinned
+    if _is_path_specification(app_name):
+        return _normalize_canonical_path(app_name)
+    resolved = backend.resolve_executable(app_name)
+    if resolved is not None and resolved.executable_path:
+        return resolved.executable_path
+    return None
 
 
 def _resolve_authorized_window(
@@ -680,6 +1220,8 @@ def _resolve_authorized_window(
 ) -> WindowInfo:
     """Resolve target window and verify its owning process passes app boundaries."""
     guard.ensure_allowed(app_name)
+    expected_exe = _resolve_expected_executable_path(backend, guard, app_name)
+
     if hwnd is not None:
         all_windows = backend.list_windows(
             app_name=None,
@@ -689,12 +1231,12 @@ def _resolve_authorized_window(
         matched = next((w for w in all_windows if w.hwnd == hwnd), None)
         if matched is None:
             raise ToolExecutionError(f"Window handle {hwnd} was not found.")
-        guard.ensure_allowed(matched.process_name, label="Owning window process")
-        if not (_app_variants(app_name) & _app_variants(matched.process_name)):
-            raise ToolExecutionError(
-                f"Window {hwnd} belongs to '{matched.process_name}', "
-                f"not '{app_name}'."
-            )
+        _verify_window_identity(
+            matched,
+            guard,
+            app_name=app_name,
+            expected_executable_path=expected_exe,
+        )
         return matched
 
     windows = backend.list_windows(
@@ -703,17 +1245,18 @@ def _resolve_authorized_window(
         limit=10,
     )
     if not windows:
-        raise ToolExecutionError(
-            f"No open window matched application '{app_name}'."
-        )
+        raise ToolExecutionError(f"No open window matched application '{app_name}'.")
     chosen = windows[0]
-    guard.ensure_allowed(chosen.process_name, label="Owning window process")
+    _verify_window_identity(
+        chosen,
+        guard,
+        app_name=app_name,
+        expected_executable_path=expected_exe,
+    )
     return chosen
 
 
-class DiscoverInstalledAppsTool(
-    BaseTool[DiscoverInstalledAppsInput, DiscoverInstalledAppsOutput]
-):
+class DiscoverInstalledAppsTool(BaseTool[DiscoverInstalledAppsInput, DiscoverInstalledAppsOutput]):
     """Discover supported installed Windows applications."""
 
     def __init__(self, backend: WindowsAppBackend | None = None) -> None:
@@ -805,12 +1348,13 @@ class LaunchApplicationTool(BaseTool[LaunchApplicationInput, LaunchApplicationOu
             if len(arg) > 500 or "\x00" in arg:
                 raise ToolExecutionError("Invalid application launch argument.")
 
-        resolved = self._backend.resolve_executable(params.app_name)
+        pinned = self._guard.matching_pinned_path(params.app_name)
+        lookup_target = pinned if pinned is not None else params.app_name
+        resolved = self._backend.resolve_executable(lookup_target)
         if resolved is None:
-            raise ToolExecutionError(
-                f"Installed executable for '{params.app_name}' was not found."
-            )
+            raise ToolExecutionError(f"Installed executable for '{params.app_name}' was not found.")
         self._guard.ensure_allowed(resolved.app_name)
+        self._guard.ensure_executable_allowed(resolved.executable_path)
         pid = self._backend.launch_application(
             resolved.executable_path,
             params.arguments,
@@ -930,9 +1474,7 @@ class ManageWindowTool(BaseTool[ManageWindowInput, ManageWindowOutput]):
         self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
         self._metadata = ToolMetadata(
             name="manage_window",
-            description=(
-                "Minimize, maximize, restore, or move/resize an allowlisted window."
-            ),
+            description=("Minimize, maximize, restore, or move/resize an allowlisted window."),
             category=ToolCategory.SYSTEM,
             risk_level=ToolRiskLevel.SYSTEM_ACTION,
             side_effects=True,
@@ -1000,7 +1542,10 @@ class CloseApplicationTool(BaseTool[CloseApplicationInput, CloseApplicationOutpu
         self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
         self._metadata = ToolMetadata(
             name="close_application",
-            description="Close running instances of an allowlisted application.",
+            description=(
+                "Gracefully close an allowlisted application via WM_CLOSE, or force-close "
+                "a verified PID/create_time target when explicitly approved."
+            ),
             category=ToolCategory.SYSTEM,
             risk_level=ToolRiskLevel.SYSTEM_ACTION,
             side_effects=True,
@@ -1023,16 +1568,45 @@ class CloseApplicationTool(BaseTool[CloseApplicationInput, CloseApplicationOutpu
 
     def _run_sync(self, params: CloseApplicationInput) -> CloseApplicationOutput:
         self._guard.ensure_allowed(params.app_name)
-        closed_pids = self._backend.close_application(
+        if params.force and params.pid is None:
+            raise ToolExecutionError("force=True requires an explicit verified target pid.")
+
+        expected_exe = _resolve_expected_executable_path(
+            self._backend,
+            self._guard,
+            params.app_name,
+        )
+        if expected_exe is not None:
+            self._guard.ensure_executable_allowed(expected_exe)
+
+        outcome = self._backend.close_application(
             params.app_name,
             force=params.force,
             timeout_seconds=params.timeout_seconds,
+            pid=params.pid,
+            create_time=params.create_time,
+            expected_executable_path=expected_exe,
         )
+        if isinstance(outcome, CloseApplicationReport):
+            closed_pids = tuple(p.pid for p in outcome.closed_processes)
+            remaining_pids = tuple(p.pid for p in outcome.remaining_processes)
+            closed_procs = outcome.closed_processes
+            remaining_procs = outcome.remaining_processes
+        else:
+            closed_pids = tuple(int(p) for p in outcome)
+            remaining_pids = ()
+            closed_procs = ()
+            remaining_procs = ()
+
         return CloseApplicationOutput(
             app_name=_normalize_app_name(params.app_name),
             closed_pids=closed_pids,
             closed_count=len(closed_pids),
+            remaining_pids=remaining_pids,
+            remaining_count=len(remaining_pids),
             forced=params.force,
+            closed_processes=closed_procs,
+            remaining_processes=remaining_procs,
         )
 
     async def execute(self, params: CloseApplicationInput) -> CloseApplicationOutput:

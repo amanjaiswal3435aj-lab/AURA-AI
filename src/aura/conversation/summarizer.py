@@ -48,9 +48,7 @@ class SummarizationConfig(BaseModel):
     def validate_thresholds(self) -> SummarizationConfig:
         """Ensure retained tail leaves room for older turns to summarize."""
         if self.keep_recent_messages >= self.trigger_message_count:
-            raise ValueError(
-                "keep_recent_messages must be smaller than trigger_message_count."
-            )
+            raise ValueError("keep_recent_messages must be smaller than trigger_message_count.")
         return self
 
 
@@ -88,8 +86,7 @@ class ConversationSummarizer:
 
     def _estimate_messages_tokens(self, messages: Sequence[ConversationMessage]) -> int:
         return sum(
-            estimate_message_tokens(message.content, self._estimator)
-            for message in messages
+            estimate_message_tokens(message.content, self._estimator) for message in messages
         )
 
     def should_summarize(
@@ -128,10 +125,7 @@ class ConversationSummarizer:
 
     @staticmethod
     def _format_transcript(messages: Sequence[ConversationMessage]) -> str:
-        lines = [
-            f"[{msg.sequence}] {msg.role.value.upper()}: {msg.content}"
-            for msg in messages
-        ]
+        lines = [f"[{msg.sequence}] {msg.role.value.upper()}: {msg.content}" for msg in messages]
         return "\n".join(lines)
 
     def _resolve_model(
@@ -189,8 +183,7 @@ class ConversationSummarizer:
         if conversation.summary:
             prompt_parts.append(f"Existing summary:\n{conversation.summary}")
         prompt_parts.append(
-            "New conversation turns to fold into the summary:\n"
-            f"{self._format_transcript(batch)}"
+            f"New conversation turns to fold into the summary:\n{self._format_transcript(batch)}"
         )
         prompt_parts.append(
             "Write a concise updated summary covering both the existing summary "

@@ -55,9 +55,7 @@ class AutomationDashboardView(QWidget):
         )
         self._tools_table.setAlternatingRowColors(True)
         self._tools_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._tools_table.horizontalHeader().setSectionResizeMode(
-            5, QHeaderView.ResizeMode.Stretch
-        )
+        self._tools_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self._tools_table, 2)
 
         roots_label = QLabel("Approved Read-Only Directories")

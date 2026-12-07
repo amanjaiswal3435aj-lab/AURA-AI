@@ -14,6 +14,13 @@ from aura.tools.contracts import (
     ToolRiskLevel,
 )
 from aura.tools.exceptions import ToolExecutionError
+from aura.tools.path_security import (
+    PathSecurityError,
+    is_reparse_point_or_symlink,
+    iter_approved_files,
+    normalize_approved_roots,
+    resolve_approved_path,
+)
 
 _DEFAULT_TEXT_EXTENSIONS = frozenset(
     {
@@ -35,39 +42,14 @@ _DEFAULT_TEXT_EXTENSIONS = frozenset(
 
 
 def _normalize_roots(approved_directories: Sequence[Path]) -> tuple[Path, ...]:
-    roots: list[Path] = []
-    seen: set[Path] = set()
-    for raw in approved_directories:
-        resolved = raw.expanduser().resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            roots.append(resolved)
-    return tuple(roots)
+    return normalize_approved_roots(approved_directories)
 
 
 def _resolve_approved_path(
     raw_path: str,
     roots: tuple[Path, ...],
 ) -> Path:
-    if not roots:
-        raise ToolExecutionError("No approved directories are configured.")
-
-    candidate = Path(raw_path).expanduser()
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-        if any(resolved.is_relative_to(root) for root in roots):
-            return resolved
-        raise ToolExecutionError(f"Path '{raw_path}' is outside approved directories.")
-
-    if ".." in candidate.parts:
-        raise ToolExecutionError(f"Path '{raw_path}' must not contain parent traversal.")
-
-    for root in roots:
-        resolved = (root / candidate).resolve()
-        if resolved.is_relative_to(root) and resolved.exists():
-            return resolved
-
-    raise ToolExecutionError(f"Path '{raw_path}' was not found inside approved directories.")
+    return resolve_approved_path(raw_path, roots, must_exist=True)
 
 
 class SearchFilesInput(StrictToolModel):
@@ -156,18 +138,12 @@ class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
         seen_paths: set[Path] = set()
 
         for root in search_roots:
-            if not root.exists() or not root.is_dir():
+            if not root.exists() or not root.is_dir() or is_reparse_point_or_symlink(root):
                 continue
-            for entry in sorted(root.rglob("*")):
+            for resolved in iter_approved_files(root):
                 if scanned_files >= self._max_scanned_files:
                     break
-                if not entry.is_file():
-                    continue
-                try:
-                    resolved = entry.resolve()
-                except OSError:
-                    continue
-                if not resolved.is_relative_to(root) or resolved in seen_paths:
+                if resolved in seen_paths:
                     continue
                 seen_paths.add(resolved)
                 scanned_files += 1
@@ -189,7 +165,7 @@ class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
                 ):
                     try:
                         text = resolved.read_text(encoding="utf-8")
-                    except (OSError, UnicodeDecodeError):
+                    except OSError, UnicodeDecodeError:
                         text = ""
                     lower_text = text.lower()
                     if text and all(tok in lower_text for tok in tokens):
@@ -284,6 +260,10 @@ class ReadTextFileTool(BaseTool[ReadTextFileInput, ReadTextFileOutput]):
 
     def _read_sync(self, params: ReadTextFileInput) -> ReadTextFileOutput:
         resolved = _resolve_approved_path(params.path, self._roots)
+        if is_reparse_point_or_symlink(resolved):
+            raise PathSecurityError(
+                f"Path '{params.path}' resolves through a symbolic link or reparse point."
+            )
         if not resolved.is_file():
             raise ToolExecutionError(f"File '{params.path}' does not exist.")
 
@@ -303,9 +283,7 @@ class ReadTextFileTool(BaseTool[ReadTextFileInput, ReadTextFileOutput]):
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise ToolExecutionError(
-                f"File '{resolved.name}' is not valid UTF-8 text."
-            ) from exc
+            raise ToolExecutionError(f"File '{resolved.name}' is not valid UTF-8 text.") from exc
 
         truncated = len(text) > params.max_chars
         content = text[: params.max_chars] if truncated else text

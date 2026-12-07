@@ -37,13 +37,23 @@ from aura.ui.widgets.approval_dialog import ApprovalDialog
 from aura.ui.widgets.automation_dashboard import AutomationDashboardView
 from aura.ui.widgets.chat_workspace import ChatWorkspace
 from aura.ui.widgets.memory_dashboard import MemoryDashboardView
-from aura.ui.widgets.model_selector import ModelSelectorBar, fetch_available_models
+from aura.ui.widgets.model_selector import (
+    ModelFetchResult,
+    ModelSelectorBar,
+    fetch_available_models_with_status,
+)
 from aura.ui.widgets.notifications import (
     NotificationBanner,
     NotificationItem,
     NotificationManager,
 )
-from aura.ui.widgets.settings_page import DesktopPreferences, SettingsPage
+from aura.ui.widgets.settings_page import (
+    DESKTOP_PREFERENCES_FILENAME,
+    DesktopPreferences,
+    SettingsPage,
+    load_desktop_preferences,
+    save_desktop_preferences,
+)
 from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
@@ -84,6 +94,7 @@ class MainWindow(QMainWindow):
             theme_mode=self._theme_manager.mode,
             minimize_to_tray=enable_tray,
         )
+        self._preferences_path: Path | None = None
         self._enable_tray = enable_tray
         self._force_closing = False
         self._active_conversation_id: UUID | None = None
@@ -328,16 +339,30 @@ class MainWindow(QMainWindow):
             notifications_enabled=self._preferences.notifications_enabled,
             minimize_to_tray=self._preferences.minimize_to_tray,
         )
+        self._persist_preferences(self._preferences)
         self.statusBar().showMessage(f"Switched to {new_mode.value} theme", 3000)
 
-    def _apply_preferences(self, prefs: object) -> None:
-        if not isinstance(prefs, DesktopPreferences):
+    def _persist_preferences(self, prefs: DesktopPreferences) -> None:
+        if self._preferences_path is None:
             return
+        try:
+            save_desktop_preferences(self._preferences_path, prefs)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Failed to save preferences: {exc}", 5000)
+
+    def _apply_preferences_runtime(self, prefs: DesktopPreferences) -> None:
         self._preferences = prefs
         self._theme_manager.set_theme(prefs.theme_mode, target=self)
         self._model_bar.set_theme_label(prefs.theme_mode.value)
         self._chat_workspace.set_mode(prefs.default_workspace_mode)
         self._notification_manager.set_enabled(prefs.notifications_enabled)
+        self._settings_page.set_preferences(prefs)
+
+    def _apply_preferences(self, prefs: object) -> None:
+        if not isinstance(prefs, DesktopPreferences):
+            return
+        self._apply_preferences_runtime(prefs)
+        self._persist_preferences(prefs)
         self.statusBar().showMessage("Desktop preferences updated", 3000)
         if prefs.notifications_enabled:
             self._notification_manager.notify(
@@ -418,7 +443,8 @@ class MainWindow(QMainWindow):
             app = self._bridge.application
             session = await app.session_manager.create_session()
             conversations = await app.conversation_engine.list_conversations()
-            models = await fetch_available_models(app.ai_manager, refresh=False)
+            model_result = await fetch_available_models_with_status(app.ai_manager, refresh=False)
+            models = model_result.models
             audits = await app.audit_repository.list_records(limit=100)
             tools = tuple(
                 (meta, app.policy_engine.evaluate(meta, {}).decision.value)
@@ -468,6 +494,10 @@ class MainWindow(QMainWindow):
             limits=limits,
         )
         self._settings_page.set_runtime_settings(settings)
+        self._preferences_path = settings.data_dir / DESKTOP_PREFERENCES_FILENAME
+        saved_prefs = load_desktop_preferences(self._preferences_path)
+        if saved_prefs is not None:
+            self._apply_preferences_runtime(saved_prefs)
         if first_id is not None:
             self.load_conversation(first_id)
         else:
@@ -476,19 +506,38 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready")
 
     def refresh_models(self, *, refresh: bool = False) -> AsyncTaskHandle:
-        """Refresh model selector options in the background."""
+        """Refresh model selector options in the background with honest error reporting."""
 
-        async def _load(_emit: ProgressEmitter) -> tuple[tuple, object]:
+        async def _load(_emit: ProgressEmitter) -> tuple[ModelFetchResult, object, bool]:
             ai = self._bridge.application.ai_manager
-            models = await fetch_available_models(ai, refresh=refresh)
-            return models, ai.selected_model
+            result = await fetch_available_models_with_status(ai, refresh=refresh)
+            return result, ai.selected_model, refresh
+
+        def _on_loaded(payload: object) -> None:
+            assert isinstance(payload, tuple)
+            result, selected, was_refresh = payload
+            assert isinstance(result, ModelFetchResult)
+            self._model_bar.set_models(
+                result.models,
+                selected=selected,
+                error_message=result.error_message,
+            )
+            if result.error_message:
+                if was_refresh:
+                    self._show_error(f"Model discovery issue: {result.error_message}")
+                else:
+                    self.statusBar().showMessage(
+                        f"Model provider issue: {result.error_message}",
+                        6000,
+                    )
+            elif was_refresh:
+                count = len(result.models)
+                suffix = "model" if count == 1 else "models"
+                self.statusBar().showMessage(f"Refreshed {count} {suffix}", 3000)
 
         return self._bridge.submit(
             _load,
-            on_succeeded=lambda data: self._model_bar.set_models(
-                data[0],
-                selected=data[1],
-            ),
+            on_succeeded=_on_loaded,
             on_failed=self._show_error,
         )
 
@@ -673,9 +722,7 @@ class MainWindow(QMainWindow):
         def _after_delete(convs: object) -> None:
             assert isinstance(convs, tuple)
             if self._active_conversation_id == conversation_id:
-                self._active_conversation_id = (
-                    convs[0].conversation_id if convs else None
-                )
+                self._active_conversation_id = convs[0].conversation_id if convs else None
             self._sidebar.set_conversations(convs, select_id=self._active_conversation_id)
             self._memory_dashboard.set_conversations(convs)
             if self._active_conversation_id is not None:
@@ -733,9 +780,7 @@ class MainWindow(QMainWindow):
             engine = self._bridge.application.conversation_engine
             conv_id = target_conv_id
             if conv_id is None:
-                created = await engine.create_conversation(
-                    session_id=self._active_session_id
-                )
+                created = await engine.create_conversation(session_id=self._active_session_id)
                 conv_id = created.conversation_id
 
             final_conv: ConversationRecord | None = None
@@ -816,9 +861,7 @@ class MainWindow(QMainWindow):
 
         def _on_progress_event(event: object) -> None:
             if isinstance(event, AgentProgressEvent):
-                self.statusBar().showMessage(
-                    f"Agent [{event.status.value}]: {event.message}"
-                )
+                self.statusBar().showMessage(f"Agent [{event.status.value}]: {event.message}")
                 self.agent_progress_received.emit(event)
 
         def _on_result(result: object) -> None:

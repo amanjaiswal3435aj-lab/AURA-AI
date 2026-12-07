@@ -113,9 +113,7 @@ class _FakeAIProvider:
     ) -> StructuredGenerationResponse:
         self.structured_requests.append(request)
         assert self._structured_payload is not None
-        validated = request.response_model.model_validate_json(
-            json.dumps(self._structured_payload)
-        )
+        validated = request.response_model.model_validate_json(json.dumps(self._structured_payload))
         return StructuredGenerationResponse(
             provider_id=self.provider_id,
             model_id=request.model_id,
@@ -148,9 +146,7 @@ def _make_ai_manager(provider: _FakeAIProvider) -> AIProviderManager:
 
 def test_task_interpreter_extracts_retrieval_and_summarization_goal() -> None:
     interpreter = TaskInterpreter()
-    goal = interpreter.interpret(
-        "Find my Python notes and summarize the important concepts."
-    )
+    goal = interpreter.interpret("Find my Python notes and summarize the important concepts.")
 
     assert goal.task_kind is AgentTaskKind.RETRIEVE_AND_SUMMARIZE
     assert goal.requires_tools is True
@@ -327,9 +323,7 @@ async def test_agent_engine_enforces_step_and_tool_call_execution_limits(
         files.append(f)
 
     async def search_files(params: _SearchInput) -> _SearchOutput:
-        return _SearchOutput(
-            matches=tuple(_SearchMatch(path=str(f), name=f.name) for f in files)
-        )
+        return _SearchOutput(matches=tuple(_SearchMatch(path=str(f), name=f.name) for f in files))
 
     async def read_text_file(params: _ReadInput) -> _ReadOutput:
         return _ReadOutput(path=params.path, content="ok")

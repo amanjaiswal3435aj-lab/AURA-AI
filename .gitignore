@@ -25,6 +25,7 @@ env/
 *.db-*
 /data/
 /storage/
+backups/
 
 # Build and packaging output
 build/

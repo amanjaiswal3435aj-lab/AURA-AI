@@ -1,13 +1,16 @@
 """Controlled Windows desktop operations: clipboard, shortcuts, mouse, screen, alerts."""
 
 import asyncio
+import contextlib
 import ctypes
 import struct
 import sys
+import time
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from ctypes import wintypes
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import Field
 
@@ -19,7 +22,11 @@ from aura.tools.contracts import (
     ToolRiskLevel,
 )
 from aura.tools.exceptions import ToolExecutionError
-from aura.tools.file_management import _normalize_roots, _resolve_approved_path
+from aura.tools.file_management import (
+    _atomic_write_bytes,
+    _normalize_roots,
+    _resolve_approved_path,
+)
 
 NotificationSink = Callable[[str, str, str], None]
 
@@ -169,9 +176,7 @@ def normalize_shortcut_keys(keys: Sequence[str]) -> tuple[str, ...]:
     )
     non_modifiers = [k for k in normalized if k not in _MODIFIER_ORDER]
     if len(non_modifiers) != 1:
-        raise ToolExecutionError(
-            "Keyboard shortcut must contain exactly one non-modifier key."
-        )
+        raise ToolExecutionError("Keyboard shortcut must contain exactly one non-modifier key.")
     return tuple(modifiers + non_modifiers)
 
 
@@ -247,11 +252,11 @@ class SendKeyboardShortcutOutput(StrictToolModel):
 
 
 class PerformMouseActionInput(StrictToolModel):
-    """Input model for an authorized mouse action within screen bounds."""
+    """Input model for an authorized mouse action within virtual screen bounds."""
 
     action: MouseAction
-    x: int = Field(ge=0, le=15360)
-    y: int = Field(ge=0, le=8640)
+    x: int = Field(ge=-32768, le=32768)
+    y: int = Field(ge=-32768, le=32768)
     scroll_delta: int = Field(default=0, ge=-2400, le=2400)
 
 
@@ -270,10 +275,10 @@ class CaptureScreenshotInput(StrictToolModel):
 
     output_path: str = Field(min_length=1, max_length=600)
     overwrite: bool = False
-    region_left: int | None = Field(default=None, ge=0)
-    region_top: int | None = Field(default=None, ge=0)
-    region_width: int | None = Field(default=None, ge=1, le=7680)
-    region_height: int | None = Field(default=None, ge=1, le=4320)
+    region_left: int | None = Field(default=None, ge=-32768, le=32768)
+    region_top: int | None = Field(default=None, ge=-32768, le=32768)
+    region_width: int | None = Field(default=None, ge=1, le=16384)
+    region_height: int | None = Field(default=None, ge=1, le=8640)
 
 
 class CaptureScreenshotOutput(StrictToolModel):
@@ -300,6 +305,7 @@ class SendDesktopNotificationOutput(StrictToolModel):
     message: str
     level: NotificationLevel
     delivered: bool
+    note: str | None = None
 
 
 @runtime_checkable
@@ -340,119 +346,311 @@ class DesktopBackend(Protocol):
 
 class _MOUSEINPUT(ctypes.Structure):
     _fields_ = [
-        ("dx", ctypes.c_long),
-        ("dy", ctypes.c_long),
-        ("mouseData", ctypes.c_ulong),
-        ("dwFlags", ctypes.c_ulong),
-        ("time", ctypes.c_ulong),
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
 class _KEYBDINPUT(ctypes.Structure):
     _fields_ = [
-        ("wVk", ctypes.c_ushort),
-        ("wScan", ctypes.c_ushort),
-        ("dwFlags", ctypes.c_ulong),
-        ("time", ctypes.c_ulong),
+        ("wVk", ctypes.c_uint16),
+        ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", ctypes.c_uint16),
+        ("wParamH", ctypes.c_uint16),
+    ]
+
+
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
 
 
 class _INPUT(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("union", _INPUT_UNION),
+    ]
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
-        ("biSize", ctypes.c_ulong),
-        ("biWidth", ctypes.c_long),
-        ("biHeight", ctypes.c_long),
-        ("biPlanes", ctypes.c_ushort),
-        ("biBitCount", ctypes.c_ushort),
-        ("biCompression", ctypes.c_ulong),
-        ("biSizeImage", ctypes.c_ulong),
-        ("biXPelsPerMeter", ctypes.c_long),
-        ("biYPelsPerMeter", ctypes.c_long),
-        ("biClrUsed", ctypes.c_ulong),
-        ("biClrImportant", ctypes.c_ulong),
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
     ]
 
 
 class _BITMAPINFO(ctypes.Structure):
-    _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", ctypes.c_ulong * 3)]
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", ctypes.c_uint32 * 3),
+    ]
+
+
+_SM_CXSCREEN = 0
+_SM_CYSCREEN = 1
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_CAPTUREBLT = 0x40000000
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+_HGDI_ERROR = ctypes.c_void_p(-1).value
+_GR_GDIOBJECTS = 0
+_CLIPBOARD_OPEN_RETRIES = 5
+_CLIPBOARD_RETRY_DELAY_SECONDS = 0.015
+
+_WIN32_APIS_CACHE: tuple[ctypes.WinDLL, ctypes.WinDLL, ctypes.WinDLL] | None = None
+
+
+def _get_win32_desktop_apis() -> tuple[ctypes.WinDLL, ctypes.WinDLL, ctypes.WinDLL]:
+    """Load private user32, kernel32, and gdi32 handles with 64-bit-safe signatures."""
+    global _WIN32_APIS_CACHE
+    if sys.platform != "win32":
+        raise ToolExecutionError("Win32DesktopBackend requires Microsoft Windows.")
+    if _WIN32_APIS_CACHE is not None:
+        return _WIN32_APIS_CACHE
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    # user32 clipboard, input, display, DC, and resource signatures
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wintypes.BOOL
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.MessageBeep.argtypes = [wintypes.UINT]
+    user32.MessageBeep.restype = wintypes.BOOL
+    user32.GetGuiResources.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    user32.GetGuiResources.restype = wintypes.DWORD
+
+    if hasattr(user32, "SetThreadDpiAwarenessContext"):
+        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+
+    # kernel32 global memory and process handle signatures
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+    # gdi32 DC and DIB-section signatures
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.POINTER(_BITMAPINFO),
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.POINTER(_BITMAPINFO),
+        wintypes.UINT,
+    ]
+    gdi32.GetDIBits.restype = ctypes.c_int
+    gdi32.GdiFlush.argtypes = []
+    gdi32.GdiFlush.restype = wintypes.BOOL
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+
+    _WIN32_APIS_CACHE = (user32, kernel32, gdi32)
+    return _WIN32_APIS_CACHE
+
+
+def _get_current_process_gdi_count() -> int:
+    """Return the active process GDI handle count on Windows for leak verification."""
+    user32, kernel32, _ = _get_win32_desktop_apis()
+    proc = kernel32.GetCurrentProcess()
+    return int(user32.GetGuiResources(proc, _GR_GDIOBJECTS))
+
+
+@contextlib.contextmanager
+def _per_monitor_dpi_context(user32: Any) -> Iterator[None]:
+    """Temporarily enter per-monitor-v2 DPI awareness on the calling worker thread."""
+    setter = getattr(user32, "SetThreadDpiAwarenessContext", None)
+    if setter is None:
+        yield
+        return
+    prev = setter(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    try:
+        yield
+    finally:
+        if prev:
+            setter(prev)
+
+
+def _backend_screen_bounds(backend: DesktopBackend) -> tuple[int, int, int, int]:
+    """Return (left, top, width, height) virtual screen bounds from a DesktopBackend."""
+    bounds_fn = getattr(backend, "get_virtual_screen_bounds", None)
+    if callable(bounds_fn):
+        return bounds_fn()
+    width, height = backend.get_screen_size()
+    return 0, 0, width, height
 
 
 class Win32DesktopBackend:
-    """Native Windows desktop backend using ctypes user32/kernel32/gdi32."""
+    """Native Windows desktop backend using typed ctypes user32/kernel32/gdi32."""
 
-    def __init__(self, notification_sink: NotificationSink | None = None) -> None:
+    def __init__(
+        self,
+        notification_sink: NotificationSink | None = None,
+        *,
+        apis_provider: Callable[[], tuple[Any, Any, Any]] | None = None,
+    ) -> None:
         self._notification_sink = notification_sink
+        self._apis_provider = apis_provider
+
+    def _apis(self) -> tuple[Any, Any, Any]:
+        if self._apis_provider is not None:
+            return self._apis_provider()
+        return _get_win32_desktop_apis()
 
     @staticmethod
-    def _ensure_windows() -> None:
-        if sys.platform != "win32":
-            raise ToolExecutionError("Win32DesktopBackend requires Microsoft Windows.")
+    def _open_clipboard_with_retry(user32: Any) -> None:
+        for attempt in range(_CLIPBOARD_OPEN_RETRIES):
+            if user32.OpenClipboard(None):
+                return
+            if attempt + 1 < _CLIPBOARD_OPEN_RETRIES:
+                time.sleep(_CLIPBOARD_RETRY_DELAY_SECONDS)
+        raise ToolExecutionError("Could not open Windows clipboard.")
 
     def read_clipboard(self) -> str:
-        self._ensure_windows()
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        if not user32.OpenClipboard(None):
-            raise ToolExecutionError("Could not open Windows clipboard.")
+        user32, kernel32, _ = self._apis()
+        self._open_clipboard_with_retry(user32)
         try:
             if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
                 return ""
             handle = user32.GetClipboardData(_CF_UNICODETEXT)
             if not handle:
                 return ""
-            kernel32.GlobalLock.restype = ctypes.c_void_p
+            size_bytes = int(kernel32.GlobalSize(handle))
+            if size_bytes <= 0:
+                return ""
             ptr = kernel32.GlobalLock(handle)
             if not ptr:
                 return ""
             try:
-                return ctypes.wstring_at(ptr)
+                max_utf16_units = min(size_bytes // 2, _MAX_CLIPBOARD_CHARS + 1)
+                if max_utf16_units <= 0:
+                    return ""
+                raw_text = ctypes.wstring_at(ptr, max_utf16_units)
+                nul_idx = raw_text.find("\x00")
+                return raw_text[:nul_idx] if nul_idx >= 0 else raw_text
             finally:
                 kernel32.GlobalUnlock(handle)
         finally:
             user32.CloseClipboard()
 
     def write_clipboard(self, text: str) -> None:
-        self._ensure_windows()
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
+        user32, kernel32, _ = self._apis()
         encoded = text.encode("utf-16-le") + b"\x00\x00"
 
-        if not user32.OpenClipboard(None):
-            raise ToolExecutionError("Could not open Windows clipboard.")
+        self._open_clipboard_with_retry(user32)
         try:
-            user32.EmptyClipboard()
-            kernel32.GlobalAlloc.restype = ctypes.c_void_p
+            if not user32.EmptyClipboard():
+                raise ToolExecutionError("Failed to clear Windows clipboard.")
             hglobal = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
             if not hglobal:
                 raise ToolExecutionError("Failed to allocate clipboard memory.")
-            kernel32.GlobalLock.restype = ctypes.c_void_p
-            ptr = kernel32.GlobalLock(hglobal)
-            if not ptr:
-                kernel32.GlobalFree(hglobal)
-                raise ToolExecutionError("Failed to lock clipboard memory.")
+            ownership_transferred = False
             try:
-                ctypes.memmove(ptr, encoded, len(encoded))
+                ptr = kernel32.GlobalLock(hglobal)
+                if not ptr:
+                    raise ToolExecutionError("Failed to lock clipboard memory.")
+                try:
+                    ctypes.memmove(ptr, encoded, len(encoded))
+                finally:
+                    kernel32.GlobalUnlock(hglobal)
+                if not user32.SetClipboardData(_CF_UNICODETEXT, hglobal):
+                    raise ToolExecutionError("Failed to set clipboard text data.")
+                ownership_transferred = True
             finally:
-                kernel32.GlobalUnlock(hglobal)
-            if not user32.SetClipboardData(_CF_UNICODETEXT, hglobal):
-                kernel32.GlobalFree(hglobal)
-                raise ToolExecutionError("Failed to set clipboard text data.")
+                # Windows owns hglobal once SetClipboardData succeeds; never double-free.
+                if not ownership_transferred:
+                    kernel32.GlobalFree(hglobal)
         finally:
             user32.CloseClipboard()
 
     def send_keyboard_shortcut(self, keys: tuple[str, ...]) -> None:
-        self._ensure_windows()
-        user32 = ctypes.windll.user32
+        user32, _, _ = self._apis()
         inputs: list[_INPUT] = []
         for key in keys:
             vk = _VK_CODES[key]
@@ -466,15 +664,26 @@ class Win32DesktopBackend:
                 )
             )
         array = (_INPUT * len(inputs))(*inputs)
-        sent = user32.SendInput(len(inputs), ctypes.byref(array), ctypes.sizeof(_INPUT))
+        sent = int(user32.SendInput(len(inputs), array, ctypes.sizeof(_INPUT)))
         if sent != len(inputs):
             raise ToolExecutionError("Windows rejected part of the keyboard input sequence.")
 
+    def get_virtual_screen_bounds(self) -> tuple[int, int, int, int]:
+        """Return (left, top, width, height) of the DPI-aware virtual desktop."""
+        user32, _, _ = self._apis()
+        with _per_monitor_dpi_context(user32):
+            v_width = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+            v_height = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+            if v_width > 0 and v_height > 0:
+                v_left = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+                v_top = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+                return v_left, v_top, v_width, v_height
+            width = max(1, int(user32.GetSystemMetrics(_SM_CXSCREEN)))
+            height = max(1, int(user32.GetSystemMetrics(_SM_CYSCREEN)))
+            return 0, 0, width, height
+
     def get_screen_size(self) -> tuple[int, int]:
-        self._ensure_windows()
-        user32 = ctypes.windll.user32
-        width = max(1, int(user32.GetSystemMetrics(0)))
-        height = max(1, int(user32.GetSystemMetrics(1)))
+        _, _, width, height = self.get_virtual_screen_bounds()
         return width, height
 
     def perform_mouse_action(
@@ -485,101 +694,135 @@ class Win32DesktopBackend:
         y: int,
         scroll_delta: int,
     ) -> None:
-        self._ensure_windows()
-        user32 = ctypes.windll.user32
-        user32.SetCursorPos(int(x), int(y))
-        if action == "move":
-            return
+        user32, _, _ = self._apis()
+        with _per_monitor_dpi_context(user32):
+            if not user32.SetCursorPos(int(x), int(y)):
+                raise ToolExecutionError(f"Failed to move mouse cursor to ({x}, {y}).")
+            if action == "move":
+                return
 
-        events: list[_INPUT] = []
-        if action == "click":
-            flags = (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
-        elif action == "double_click":
-            flags = (
-                _MOUSEEVENTF_LEFTDOWN,
-                _MOUSEEVENTF_LEFTUP,
-                _MOUSEEVENTF_LEFTDOWN,
-                _MOUSEEVENTF_LEFTUP,
-            )
-        elif action == "right_click":
-            flags = (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
-        else:
-            events.append(
-                _INPUT(
-                    type=_INPUT_MOUSE,
-                    union=_INPUT_UNION(
-                        mi=_MOUSEINPUT(
-                            mouseData=ctypes.c_ulong(scroll_delta & 0xFFFFFFFF).value,
-                            dwFlags=_MOUSEEVENTF_WHEEL,
-                        )
-                    ),
+            events: list[_INPUT] = []
+            if action == "click":
+                flags = (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
+            elif action == "double_click":
+                flags = (
+                    _MOUSEEVENTF_LEFTDOWN,
+                    _MOUSEEVENTF_LEFTUP,
+                    _MOUSEEVENTF_LEFTDOWN,
+                    _MOUSEEVENTF_LEFTUP,
                 )
-            )
-            flags = ()
+            elif action == "right_click":
+                flags = (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
+            else:
+                events.append(
+                    _INPUT(
+                        type=_INPUT_MOUSE,
+                        union=_INPUT_UNION(
+                            mi=_MOUSEINPUT(
+                                mouseData=ctypes.c_uint32(scroll_delta & 0xFFFFFFFF).value,
+                                dwFlags=_MOUSEEVENTF_WHEEL,
+                            )
+                        ),
+                    )
+                )
+                flags = ()
 
-        for flag in flags:
-            events.append(
-                _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=flag)))
-            )
+            for flag in flags:
+                events.append(
+                    _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=flag)))
+                )
 
-        if events:
-            arr = (_INPUT * len(events))(*events)
-            user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(_INPUT))
+            if events:
+                arr = (_INPUT * len(events))(*events)
+                sent = int(user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT)))
+                if sent != len(events):
+                    raise ToolExecutionError("Windows rejected part of the mouse input sequence.")
 
     def capture_screenshot(
         self,
         *,
         region: tuple[int, int, int, int] | None,
     ) -> tuple[bytes, int, int]:
-        self._ensure_windows()
-        screen_w, screen_h = self.get_screen_size()
-        if region is None:
-            left, top, width, height = 0, 0, screen_w, screen_h
-        else:
-            left, top, width, height = region
-            if left + width > screen_w or top + height > screen_h:
-                raise ToolExecutionError(
-                    f"Screenshot region exceeds primary display bounds ({screen_w}x{screen_h})."
-                )
+        user32, _, gdi32 = self._apis()
+        with _per_monitor_dpi_context(user32):
+            v_left, v_top, v_width, v_height = self.get_virtual_screen_bounds()
+            if region is None:
+                left, top, width, height = v_left, v_top, v_width, v_height
+            else:
+                left, top, width, height = region
+                if (
+                    width <= 0
+                    or height <= 0
+                    or left < v_left
+                    or top < v_top
+                    or left + width > v_left + v_width
+                    or top + height > v_top + v_height
+                ):
+                    raise ToolExecutionError(
+                        f"Screenshot region ({left}, {top}, {width}x{height}) exceeds "
+                        f"virtual display bounds ({v_left}, {v_top}, {v_width}x{v_height})."
+                    )
 
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        hdc_screen = user32.GetDC(None)
-        if not hdc_screen:
-            raise ToolExecutionError("Could not acquire screen device context.")
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, width, height)
-        try:
-            old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+            hdc_screen = user32.GetDC(None)
+            if not hdc_screen:
+                raise ToolExecutionError("Could not acquire screen device context.")
+            hdc_mem = None
+            hbmp = None
             try:
-                if not gdi32.BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, left, top, _SRCCOPY):
-                    raise ToolExecutionError("Screen BitBlt capture failed.")
+                hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+                if not hdc_mem:
+                    raise ToolExecutionError("Could not create compatible memory DC.")
+
                 bmi = _BITMAPINFO()
                 bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
                 bmi.bmiHeader.biWidth = width
-                bmi.bmiHeader.biHeight = -height  # top-down DIB
+                bmi.bmiHeader.biHeight = -height  # top-down 32-bit BGRA DIB section
                 bmi.bmiHeader.biPlanes = 1
                 bmi.bmiHeader.biBitCount = 32
                 bmi.bmiHeader.biCompression = _BI_RGB
-                buf = ctypes.create_string_buffer(width * height * 4)
-                lines = gdi32.GetDIBits(
+
+                bits_ptr = ctypes.c_void_p()
+                hbmp = gdi32.CreateDIBSection(
                     hdc_mem,
-                    hbmp,
-                    0,
-                    height,
-                    buf,
                     ctypes.byref(bmi),
                     _DIB_RGB_COLORS,
+                    ctypes.byref(bits_ptr),
+                    None,
+                    0,
                 )
-                if lines != height:
-                    raise ToolExecutionError("Failed to read captured screen pixels.")
-                return encode_rgba_to_png(width, height, buf.raw), width, height
+                if not hbmp or not bits_ptr.value:
+                    raise ToolExecutionError("Failed to allocate DIB section for screenshot.")
+
+                old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+                if not old_obj or old_obj == _HGDI_ERROR:
+                    raise ToolExecutionError("Failed to select DIB section into memory DC.")
+                try:
+                    ok = gdi32.BitBlt(
+                        hdc_mem,
+                        0,
+                        0,
+                        width,
+                        height,
+                        hdc_screen,
+                        left,
+                        top,
+                        _SRCCOPY | _CAPTUREBLT,
+                    )
+                    if not ok:
+                        raise ToolExecutionError("Screen BitBlt capture failed.")
+                    gdi32.GdiFlush()
+                finally:
+                    # Always deselect hbmp before reading/deleting GDI objects.
+                    gdi32.SelectObject(hdc_mem, old_obj)
+
+                pixel_bytes = ctypes.string_at(bits_ptr.value, width * height * 4)
+                return encode_rgba_to_png(width, height, pixel_bytes), width, height
             finally:
-                gdi32.SelectObject(hdc_mem, old_obj)
-        finally:
-            gdi32.DeleteObject(hbmp)
-            gdi32.DeleteDC(hdc_mem)
-            user32.ReleaseDC(None, hdc_screen)
+                if hbmp:
+                    gdi32.DeleteObject(hbmp)
+                if hdc_mem:
+                    gdi32.DeleteDC(hdc_mem)
+                user32.ReleaseDC(None, hdc_screen)
 
     def send_notification(
         self,
@@ -591,9 +834,7 @@ class Win32DesktopBackend:
         if self._notification_sink is not None:
             self._notification_sink(title, message, level)
             return True
-        if sys.platform == "win32":
-            ctypes.windll.user32.MessageBeep(0x00000040)
-            return True
+        # No GUI/toast notification sink is attached; do not claim visual delivery.
         return False
 
 
@@ -604,12 +845,15 @@ class ReadClipboardTool(BaseTool[ReadClipboardInput, ReadClipboardOutput]):
         self._backend = backend or Win32DesktopBackend()
         self._metadata = ToolMetadata(
             name="read_clipboard",
-            description="Read plain text currently stored on the Windows clipboard.",
+            description=(
+                "Read bounded plain text from the Windows clipboard "
+                "(requires privacy opt-in and per-operation approval; never auto-sent to cloud)."
+            ),
             category=ToolCategory.SYSTEM,
             risk_level=ToolRiskLevel.READ_ONLY,
             side_effects=False,
             idempotent=True,
-            retryable=True,
+            retryable=False,
             timeout_seconds=5.0,
         )
 
@@ -671,9 +915,7 @@ class WriteClipboardTool(BaseTool[WriteClipboardInput, WriteClipboardOutput]):
         return await asyncio.to_thread(self._run_sync, params)
 
 
-class SendKeyboardShortcutTool(
-    BaseTool[SendKeyboardShortcutInput, SendKeyboardShortcutOutput]
-):
+class SendKeyboardShortcutTool(BaseTool[SendKeyboardShortcutInput, SendKeyboardShortcutOutput]):
     """Send an allowlisted keyboard shortcut when desktop input is enabled."""
 
     def __init__(self, backend: DesktopBackend | None = None) -> None:
@@ -725,9 +967,7 @@ class SendKeyboardShortcutTool(
         return await asyncio.to_thread(self._run_sync, params)
 
 
-class PerformMouseActionTool(
-    BaseTool[PerformMouseActionInput, PerformMouseActionOutput]
-):
+class PerformMouseActionTool(BaseTool[PerformMouseActionInput, PerformMouseActionOutput]):
     """Perform a bounded mouse move, click, or scroll when desktop input is enabled."""
 
     def __init__(self, backend: DesktopBackend | None = None) -> None:
@@ -758,11 +998,16 @@ class PerformMouseActionTool(
         return PerformMouseActionOutput
 
     def _run_sync(self, params: PerformMouseActionInput) -> PerformMouseActionOutput:
-        screen_w, screen_h = self._backend.get_screen_size()
-        if params.x >= screen_w or params.y >= screen_h:
+        v_left, v_top, v_width, v_height = _backend_screen_bounds(self._backend)
+        if (
+            params.x < v_left
+            or params.y < v_top
+            or params.x >= v_left + v_width
+            or params.y >= v_top + v_height
+        ):
             raise ToolExecutionError(
-                f"Coordinates ({params.x}, {params.y}) are outside screen bounds "
-                f"({screen_w}x{screen_h})."
+                f"Coordinates ({params.x}, {params.y}) are outside virtual screen bounds "
+                f"({v_left}, {v_top}, {v_width}x{v_height})."
             )
         if params.action == "scroll" and params.scroll_delta == 0:
             raise ToolExecutionError("scroll action requires a non-zero scroll_delta.")
@@ -787,9 +1032,7 @@ class PerformMouseActionTool(
         return await asyncio.to_thread(self._run_sync, params)
 
 
-class CaptureScreenshotTool(
-    BaseTool[CaptureScreenshotInput, CaptureScreenshotOutput]
-):
+class CaptureScreenshotTool(BaseTool[CaptureScreenshotInput, CaptureScreenshotOutput]):
     """Capture a PNG screenshot strictly into an approved directory."""
 
     def __init__(
@@ -831,10 +1074,13 @@ class CaptureScreenshotTool(
         )
         if target.suffix.lower() != ".png":
             raise ToolExecutionError("Screenshot output_path must end with '.png'.")
-        if target.exists() and not params.overwrite:
-            raise ToolExecutionError(
-                f"Screenshot file '{target}' already exists and overwrite=False."
-            )
+        if target.exists():
+            if target.is_dir():
+                raise ToolExecutionError(f"Screenshot path '{target}' is a directory.")
+            if not params.overwrite:
+                raise ToolExecutionError(
+                    f"Screenshot file '{target}' already exists and overwrite=False."
+                )
 
         region_values = (
             params.region_left,
@@ -863,8 +1109,13 @@ class CaptureScreenshotTool(
         )
 
         png_bytes, width, height = self._backend.capture_screenshot(region=region)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(png_bytes)
+        _atomic_write_bytes(
+            target,
+            png_bytes,
+            self._roots,
+            overwrite=params.overwrite,
+            create_parents=True,
+        )
         return CaptureScreenshotOutput(
             output_path=str(target),
             width=width,
@@ -915,11 +1166,17 @@ class SendDesktopNotificationTool(
             message=params.message,
             level=params.level,
         )
+        note = (
+            None
+            if delivered
+            else "No desktop notification sink is attached; notification was not displayed."
+        )
         return SendDesktopNotificationOutput(
             title=params.title,
             message=params.message,
             level=params.level,
             delivered=delivered,
+            note=note,
         )
 
     async def execute(

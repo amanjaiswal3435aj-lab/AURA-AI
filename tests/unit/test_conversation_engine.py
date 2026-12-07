@@ -249,9 +249,7 @@ async def test_stream_message_emits_ordered_events_persists_and_triggers_summary
     try:
         conv = await engine.create_conversation(title="Streaming Chat")
 
-        events1 = [
-            ev async for ev in engine.stream_message(conv.conversation_id, "Say hello")
-        ]
+        events1 = [ev async for ev in engine.stream_message(conv.conversation_id, "Say hello")]
         assert [e.index for e in events1] == [0, 1]
         assert "".join(e.delta for e in events1) == "Hello world"
         assert events1[-1].is_final is True
@@ -260,9 +258,7 @@ async def test_stream_message_emits_ordered_events_persists_and_triggers_summary
         assert events1[-1].turn_result.summarization is not None
         assert events1[-1].turn_result.summarization.updated is False
 
-        events2 = [
-            ev async for ev in engine.stream_message(conv.conversation_id, "Tell me more")
-        ]
+        events2 = [ev async for ev in engine.stream_message(conv.conversation_id, "Tell me more")]
         final_turn = events2[-1].turn_result
         assert final_turn is not None
         assert final_turn.summarization is not None

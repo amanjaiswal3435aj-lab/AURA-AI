@@ -249,9 +249,7 @@ def test_main_window_runs_agent_mode_end_to_end_and_reports_sources(
             return httpx.Response(
                 200,
                 json={
-                    "message": {
-                        "content": "Key Python concept: asyncio (python_concepts.md)."
-                    },
+                    "message": {"content": "Key Python concept: asyncio (python_concepts.md)."},
                     "done": True,
                     "done_reason": "stop",
                 },

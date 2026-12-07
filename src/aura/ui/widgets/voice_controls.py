@@ -1,9 +1,11 @@
-"""Voice input and text-to-speech controls with pluggable backend hooks."""
+"""Voice input and text-to-speech controls with honest disabled state until Phase 11."""
 
 from typing import Protocol, runtime_checkable
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
+
+_DISABLED_TOOLTIP = "Voice input and TTS are disabled (no voice backend attached; Phase 11)."
 
 
 @runtime_checkable
@@ -24,7 +26,7 @@ class VoiceBackend(Protocol):
 
 
 class VoiceControlsWidget(QWidget):
-    """Compact voice toggle bar for microphone capture and TTS playback."""
+    """Compact voice toggle bar; disabled cleanly until a real VoiceBackend is attached."""
 
     listening_toggled = Signal(bool)
     tts_toggled = Signal(bool)
@@ -36,7 +38,7 @@ class VoiceControlsWidget(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._backend = backend
+        self._backend: VoiceBackend | None = None
         self._listening = False
         self._tts_enabled = False
 
@@ -44,19 +46,26 @@ class VoiceControlsWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._mic_button = QPushButton("Mic: Off")
+        self._mic_button = QPushButton("Mic: Unavailable")
         self._mic_button.setCheckable(True)
         self._mic_button.clicked.connect(self._on_mic_clicked)
         layout.addWidget(self._mic_button)
 
-        self._tts_button = QPushButton("TTS: Off")
+        self._tts_button = QPushButton("TTS: Unavailable")
         self._tts_button.setCheckable(True)
         self._tts_button.clicked.connect(self._on_tts_clicked)
         layout.addWidget(self._tts_button)
 
-        self._status_label = QLabel("Voice idle")
+        self._status_label = QLabel("Voice disabled (Phase 11)")
         self._status_label.setProperty("role", "muted")
         layout.addWidget(self._status_label)
+
+        self.set_backend(backend)
+
+    @property
+    def is_available(self) -> bool:
+        """Return whether a real VoiceBackend is currently attached."""
+        return self._backend is not None
 
     @property
     def is_listening(self) -> bool:
@@ -68,29 +77,58 @@ class VoiceControlsWidget(QWidget):
         """Return whether assistant replies should be spoken automatically."""
         return self._tts_enabled
 
+    @property
+    def status_text(self) -> str:
+        """Return current voice status text."""
+        return self._status_label.text()
+
     def set_backend(self, backend: VoiceBackend | None) -> None:
-        """Attach or replace the optional voice backend."""
+        """Attach or detach a VoiceBackend and update control enabled state honestly."""
         self._backend = backend
+        if backend is None:
+            self._listening = False
+            self._tts_enabled = False
+            self._mic_button.setChecked(False)
+            self._tts_button.setChecked(False)
+            self._mic_button.setEnabled(False)
+            self._tts_button.setEnabled(False)
+            self._mic_button.setText("Mic: Unavailable")
+            self._tts_button.setText("TTS: Unavailable")
+            self._mic_button.setToolTip(_DISABLED_TOOLTIP)
+            self._tts_button.setToolTip(_DISABLED_TOOLTIP)
+            self._status_label.setText("Voice disabled (Phase 11)")
+            self._status_label.setToolTip(_DISABLED_TOOLTIP)
+        else:
+            self._mic_button.setEnabled(True)
+            self._tts_button.setEnabled(True)
+            self._mic_button.setText("Mic: Listening" if self._listening else "Mic: Off")
+            self._tts_button.setText("TTS: On" if self._tts_enabled else "TTS: Off")
+            self._mic_button.setToolTip("Toggle microphone capture")
+            self._tts_button.setToolTip("Toggle text-to-speech playback")
+            self._status_label.setText("Listening..." if self._listening else "Voice idle")
+            self._status_label.setToolTip("")
 
     def _on_mic_clicked(self, checked: bool) -> None:
+        if self._backend is None:
+            self._listening = False
+            self._mic_button.setChecked(False)
+            self._status_label.setText("Voice disabled (Phase 11)")
+            return
         self._listening = checked
         self._mic_button.setText("Mic: Listening" if checked else "Mic: Off")
-        if self._backend is not None:
-            if checked:
-                self._backend.start_listening()
-                self._status_label.setText("Listening...")
-            else:
-                self._backend.stop_listening()
-                self._status_label.setText("Voice idle")
+        if checked:
+            self._backend.start_listening()
+            self._status_label.setText("Listening...")
         else:
-            self._status_label.setText(
-                "Voice capture ready (no audio device attached)"
-                if checked
-                else "Voice idle"
-            )
+            self._backend.stop_listening()
+            self._status_label.setText("Voice idle")
         self.listening_toggled.emit(checked)
 
     def _on_tts_clicked(self, checked: bool) -> None:
+        if self._backend is None:
+            self._tts_enabled = False
+            self._tts_button.setChecked(False)
+            return
         self._tts_enabled = checked
         self._tts_button.setText("TTS: On" if checked else "TTS: Off")
         self.tts_toggled.emit(checked)

@@ -1,0 +1,413 @@
+"""Shared filesystem security boundary for PolicyEngine and all path-using tools."""
+
+import ctypes
+import os
+import stat
+import sys
+from collections.abc import Iterator, Sequence
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
+
+from aura.tools.exceptions import ToolExecutionError
+
+_INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+_OPEN_EXISTING = 3
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+_INVALID_COMPONENT_CHARS = frozenset('<>:"/\\|?*')
+
+
+class PathSecurityError(ToolExecutionError):
+    """Raised when a filesystem path violates approved-directory security rules."""
+
+
+@dataclass(frozen=True, slots=True)
+class WindowsFileIdentity:
+    """Handle-backed Windows file identity used to detect redirects or swaps."""
+
+    volume_serial_number: int
+    file_index: int
+    file_attributes: int
+
+    @property
+    def is_reparse_point(self) -> bool:
+        """Return whether the inspected handle carries FILE_ATTRIBUTE_REPARSE_POINT."""
+        return bool(self.file_attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", wintypes.DWORD),
+        ("dwHighDateTime", wintypes.DWORD),
+    ]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", _FILETIME),
+        ("ftLastAccessTime", _FILETIME),
+        ("ftLastWriteTime", _FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+def _get_win32_kernel32() -> ctypes.WinDLL | None:
+    if sys.platform != "win32":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+_KERNEL32 = _get_win32_kernel32()
+
+
+def normalize_approved_roots(approved_directories: Sequence[Path]) -> tuple[Path, ...]:
+    """Resolve and deduplicate configured approved root directories."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for raw in approved_directories:
+        resolved = Path(raw).expanduser().resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def is_reparse_point_or_symlink(path: Path) -> bool:
+    """Detect symlinks, Windows directory junctions, mount points, and reparse points.
+
+    Uses non-following metadata checks so dangling links and Windows junctions
+    are detected reliably without traversing the link target.
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+
+    is_junction_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junction_fn):
+        try:
+            if is_junction_fn(path):
+                return True
+        except OSError:
+            pass
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        st = None
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        file_attrs = getattr(st, "st_file_attributes", 0)
+        if file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        if reparse_tag != 0:
+            return True
+
+    if _KERNEL32 is not None:
+        attrs = int(_KERNEL32.GetFileAttributesW(str(path)))
+        if attrs != _INVALID_FILE_ATTRIBUTES and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+
+    return False
+
+
+def get_windows_file_identity(path: Path) -> WindowsFileIdentity | None:
+    """Return handle-backed Windows file identity without following reparse points."""
+    if _KERNEL32 is None:
+        return None
+    handle = _KERNEL32.CreateFileW(
+        str(path),
+        0,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle is None or handle == _INVALID_HANDLE_VALUE:
+        return None
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _KERNEL32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            return None
+        file_index = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+        return WindowsFileIdentity(
+            volume_serial_number=int(info.dwVolumeSerialNumber),
+            file_index=file_index,
+            file_attributes=int(info.dwFileAttributes),
+        )
+    finally:
+        _KERNEL32.CloseHandle(handle)
+
+
+def validate_path_component(component: str) -> str:
+    """Validate one path segment below an approved root against Windows hazards."""
+    if not component or component == ".":
+        return component
+    if component == "..":
+        raise PathSecurityError("Path must not contain parent traversal ('..').")
+    if any(ord(ch) < 32 for ch in component):
+        raise PathSecurityError(f"Path component {component!r} contains control characters.")
+    if ":" in component:
+        raise PathSecurityError(
+            f"Path component '{component}' contains ':' (alternate data streams are forbidden)."
+        )
+    if any(ch in _INVALID_COMPONENT_CHARS for ch in component):
+        raise PathSecurityError(
+            f"Path component '{component}' contains invalid Windows filename characters."
+        )
+    if component.endswith((" ", ".")):
+        raise PathSecurityError(
+            f"Path component '{component}' must not end with a trailing dot or space."
+        )
+    stem = component.split(".", maxsplit=1)[0].lower()
+    if stem in _RESERVED_WINDOWS_NAMES:
+        raise PathSecurityError(
+            f"Path component '{component}' uses a reserved Windows device name."
+        )
+    return component
+
+
+def _validate_raw_path_syntax(raw_path: str) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise PathSecurityError("Path must be a non-empty string.")
+    if "\x00" in raw_path:
+        raise PathSecurityError("Path must not contain NUL bytes.")
+    if raw_path.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+        raise PathSecurityError(f"Device or extended path prefix is forbidden: '{raw_path}'.")
+
+    candidate = Path(raw_path).expanduser()
+    if ".." in candidate.parts:
+        raise PathSecurityError(f"Path '{raw_path}' must not contain parent traversal ('..').")
+
+    if sys.platform == "win32":
+        if (candidate.drive or candidate.root) and not candidate.is_absolute():
+            raise PathSecurityError(
+                f"Drive-relative or root-relative Windows path '{raw_path}' is not allowed."
+            )
+    return candidate
+
+
+def _match_deepest_root(
+    lexical: Path,
+    roots: tuple[Path, ...],
+) -> tuple[Path, tuple[str, ...]] | None:
+    """Match an absolute lexical path to the deepest approved root."""
+    direct = [root for root in roots if lexical.is_relative_to(root)]
+    if direct:
+        chosen = max(direct, key=lambda r: len(r.parts))
+        return chosen, lexical.relative_to(chosen).parts
+
+    # Fallback for Windows 8.3 short-name ancestor prefixes above an approved root.
+    best: tuple[Path, tuple[str, ...]] | None = None
+    for root in roots:
+        if len(lexical.parts) < len(root.parts):
+            continue
+        prefix = Path(*lexical.parts[: len(root.parts)])
+        try:
+            if prefix.resolve(strict=False) == root:
+                if best is None or len(root.parts) > len(best[0].parts):
+                    best = (root, lexical.parts[len(root.parts) :])
+        except OSError:
+            continue
+    return best
+
+
+def _walk_and_verify_under_root(root: Path, rel_parts: Sequence[str], raw_path: str) -> Path:
+    """Verify root and every relative segment below root against reparse redirection."""
+    if is_reparse_point_or_symlink(root):
+        raise PathSecurityError(
+            f"Approved root '{root}' is a symbolic link or reparse point and cannot be used."
+        )
+
+    current = root
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        validate_path_component(part)
+        current = current / part
+        if is_reparse_point_or_symlink(current):
+            raise PathSecurityError(
+                f"Path '{raw_path}' traverses a symbolic link, junction, or reparse point "
+                f"at '{current.name}'."
+            )
+
+    try:
+        resolved = current.resolve(strict=False)
+    except OSError as exc:
+        raise PathSecurityError(f"Path '{raw_path}' could not be resolved safely.") from exc
+
+    if not resolved.is_relative_to(root):
+        raise PathSecurityError(f"Path '{raw_path}' resolves outside approved directories.")
+    return resolved
+
+
+def resolve_approved_path(
+    raw_path: str | Path,
+    approved_roots: Sequence[Path],
+    *,
+    must_exist: bool,
+) -> Path:
+    """Resolve and validate a path strictly within approved_roots without following redirects."""
+    roots = normalize_approved_roots(approved_roots)
+    if not roots:
+        raise PathSecurityError("No approved directories are configured.")
+
+    raw_str = str(raw_path)
+    candidate = _validate_raw_path_syntax(raw_str)
+
+    if candidate.is_absolute():
+        lexical = Path(os.path.normpath(str(candidate)))
+        matched = _match_deepest_root(lexical, roots)
+        if matched is None:
+            raise PathSecurityError(f"Path '{raw_str}' is outside approved directories.")
+        chosen_root, rel_parts = matched
+        resolved = _walk_and_verify_under_root(chosen_root, rel_parts, raw_str)
+        if must_exist and not resolved.exists():
+            raise PathSecurityError(f"Path '{raw_str}' does not exist.")
+        return resolved
+
+    rel_parts = tuple(part for part in candidate.parts if part not in ("", "."))
+    for part in rel_parts:
+        validate_path_component(part)
+
+    if must_exist:
+        for root in roots:
+            current = root
+            for part in rel_parts:
+                current = current / part
+                if is_reparse_point_or_symlink(current):
+                    raise PathSecurityError(
+                        f"Path '{raw_str}' traverses a symbolic link, junction, or reparse point."
+                    )
+            if current.exists():
+                return _walk_and_verify_under_root(root, rel_parts, raw_str)
+        raise PathSecurityError(f"Path '{raw_str}' was not found inside approved directories.")
+
+    for root in roots:
+        current = root
+        for part in rel_parts:
+            current = current / part
+            if is_reparse_point_or_symlink(current):
+                raise PathSecurityError(
+                    f"Path '{raw_str}' traverses a symbolic link, junction, or reparse point."
+                )
+
+    return _walk_and_verify_under_root(roots[0], rel_parts, raw_str)
+
+
+def is_path_within_approved_roots(
+    candidate: str | Path,
+    approved_roots: Sequence[Path],
+) -> bool:
+    """Boolean policy predicate sharing the exact same boundary rules as file tools."""
+    roots = normalize_approved_roots(approved_roots)
+    if not roots:
+        return False
+
+    try:
+        raw_str = str(candidate)
+        parsed = _validate_raw_path_syntax(raw_str)
+        if parsed.is_absolute():
+            resolve_approved_path(raw_str, roots, must_exist=False)
+            return True
+
+        rel_parts = tuple(part for part in parsed.parts if part not in ("", "."))
+        for part in rel_parts:
+            validate_path_component(part)
+
+        for root in roots:
+            if is_reparse_point_or_symlink(root):
+                return False
+            current = root
+            for part in rel_parts:
+                current = current / part
+                if is_reparse_point_or_symlink(current):
+                    return False
+
+        return any(
+            (root.joinpath(*rel_parts)).resolve(strict=False).is_relative_to(root) for root in roots
+        )
+    except PathSecurityError:
+        return False
+
+
+def iter_approved_files(root: Path) -> Iterator[Path]:
+    """Deterministically yield regular files inside root without following reparse points."""
+    canonical_root = root.expanduser().resolve()
+    if not canonical_root.is_dir() or is_reparse_point_or_symlink(canonical_root):
+        return
+
+    stack: list[Path] = [canonical_root]
+    while stack:
+        current_dir = stack.pop()
+        try:
+            with os.scandir(current_dir) as it:
+                entries = sorted(it, key=lambda e: (e.name.lower(), e.name))
+        except OSError:
+            continue
+
+        subdirs: list[Path] = []
+        for entry in entries:
+            entry_path = Path(entry.path)
+            if is_reparse_point_or_symlink(entry_path):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    resolved_dir = entry_path.resolve()
+                    if resolved_dir.is_relative_to(canonical_root):
+                        subdirs.append(resolved_dir)
+                elif entry.is_file(follow_symlinks=False):
+                    resolved_file = entry_path.resolve()
+                    if resolved_file.is_relative_to(canonical_root):
+                        yield resolved_file
+            except OSError:
+                continue
+
+        stack.extend(reversed(subdirs))

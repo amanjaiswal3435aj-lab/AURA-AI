@@ -461,9 +461,7 @@ class PlanningEngine:
         assert self._ai_manager is not None
         selected = self._ai_manager.selected_model
         resolved_model = model_id or (selected.model_id if selected is not None else None)
-        resolved_provider = provider_id or (
-            selected.provider_id if selected is not None else None
-        )
+        resolved_provider = provider_id or (selected.provider_id if selected is not None else None)
         if resolved_model is None:
             return None
 
@@ -522,5 +520,5 @@ class PlanningEngine:
             )
             plan = ExecutionPlan(goal=goal, steps=steps)
             return self.validate_plan(plan)
-        except (ValueError, PlanningError, ExecutionLimitExceededError):
+        except ValueError, PlanningError, ExecutionLimitExceededError:
             return None

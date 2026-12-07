@@ -243,7 +243,7 @@ class PsutilSystemInfoBackend:
                     continue
             try:
                 usage = psutil.disk_usage(part.mountpoint)
-            except (PermissionError, OSError):
+            except PermissionError, OSError:
                 continue
             disks.append(
                 DiskPartitionInfo(
@@ -374,7 +374,7 @@ class PsutilSystemInfoBackend:
                         num_threads=max(0, int(info.get("num_threads") or 0)),
                     )
                 )
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            except psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess:
                 continue
 
         if sort_by == "memory":
@@ -501,8 +501,7 @@ class GetBatteryStatusTool(BaseTool[GetBatteryStatusInput, GetBatteryStatusOutpu
         self._metadata = ToolMetadata(
             name="get_battery_status",
             description=(
-                "Return laptop battery charge percentage and AC power status "
-                "where available."
+                "Return laptop battery charge percentage and AC power status where available."
             ),
             category=ToolCategory.SYSTEM,
             risk_level=ToolRiskLevel.READ_ONLY,
@@ -563,9 +562,7 @@ class GetNetworkStatusTool(BaseTool[GetNetworkStatusInput, GetNetworkStatusOutpu
         )
 
 
-class ListRunningProcessesTool(
-    BaseTool[ListRunningProcessesInput, ListRunningProcessesOutput]
-):
+class ListRunningProcessesTool(BaseTool[ListRunningProcessesInput, ListRunningProcessesOutput]):
     """Return a bounded, privacy-safe summary of running processes."""
 
     def __init__(self, backend: SystemInfoBackend | None = None) -> None:
@@ -573,8 +570,7 @@ class ListRunningProcessesTool(
         self._metadata = ToolMetadata(
             name="list_running_processes",
             description=(
-                "List running OS processes with CPU and memory usage "
-                "(omits command lines)."
+                "List running OS processes with CPU and memory usage (omits command lines)."
             ),
             category=ToolCategory.SYSTEM,
             risk_level=ToolRiskLevel.READ_ONLY,

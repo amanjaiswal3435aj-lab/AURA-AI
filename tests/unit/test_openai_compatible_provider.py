@@ -326,9 +326,9 @@ async def test_stream_parses_sse_preserving_whitespace_and_usage() -> None:
 async def test_stream_propagates_cancellation_and_closes_stream() -> None:
     emitted = asyncio.Event()
     allow_finish = asyncio.Event()
-    frame = (
-        "data: " + json.dumps({"choices": [{"delta": {"content": "First"}}]}) + "\n\n"
-    ).encode("utf-8")
+    frame = ("data: " + json.dumps({"choices": [{"delta": {"content": "First"}}]}) + "\n\n").encode(
+        "utf-8"
+    )
     stream_body = _BlockingSSEStream(frame, emitted, allow_finish)
 
     async def handler(request: httpx.Request) -> httpx.Response:

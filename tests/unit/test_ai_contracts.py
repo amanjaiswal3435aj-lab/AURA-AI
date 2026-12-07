@@ -165,6 +165,7 @@ def test_model_metadata_validates_identity_and_limits() -> None:
     with pytest.raises(ValidationError):
         ModelMetadata(provider_id="ollama", model_id="model", context_window=0)
 
+
 def test_streaming_chunk_preserves_token_whitespace_while_validating_ids() -> None:
     chunk = StreamingChunk(
         provider_id=" ollama ",

@@ -15,6 +15,7 @@ from aura.tools.contracts import (
     ToolRiskLevel,
     risk_level_rank,
 )
+from aura.tools.path_security import is_path_within_approved_roots
 
 _PATH_ARGUMENT_KEYS = frozenset(
     {
@@ -51,6 +52,19 @@ _DESKTOP_INPUT_TOOLS = frozenset(
         "send_keyboard_shortcut",
         "perform_mouse_action",
         "interact_ui_control",
+    }
+)
+
+_CLIPBOARD_READ_TOOLS = frozenset({"read_clipboard"})
+
+SENSITIVE_LOCAL_DATA_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_clipboard",
+        "capture_screenshot",
+        "get_system_info",
+        "get_network_status",
+        "list_running_processes",
+        "list_windows",
     }
 )
 
@@ -131,6 +145,8 @@ class PolicyConfig(BaseModel):
     auto_approve_max_risk: ToolRiskLevel = ToolRiskLevel.READ_ONLY
     allow_destructive_with_approval: bool = False
     allow_desktop_input: bool = False
+    allow_clipboard_read: bool = False
+    allow_cloud_sensitive_data: bool = False
     allowed_tools: frozenset[str] = frozenset()
     denied_tools: frozenset[str] = frozenset()
     approval_required_tools: frozenset[str] = frozenset()
@@ -154,15 +170,36 @@ class PolicyConfig(BaseModel):
                 resolved.append(normalized)
         return tuple(resolved)
 
-    @field_validator("allowed_applications", "protected_processes")
+    @field_validator("protected_processes")
     @classmethod
-    def normalize_process_sets(cls, values: frozenset[str]) -> frozenset[str]:
-        """Normalize configured application and process names to lowercase basenames."""
+    def normalize_protected_processes(cls, values: frozenset[str]) -> frozenset[str]:
+        """Normalize protected process names to lowercase basenames."""
         return frozenset(
-            normalized
-            for item in values
-            if (normalized := _normalize_process_name(item))
+            normalized for item in values if (normalized := _normalize_process_name(item))
         )
+
+    @field_validator("allowed_applications")
+    @classmethod
+    def normalize_allowed_applications(cls, values: frozenset[str]) -> frozenset[str]:
+        """Preserve canonical executable paths while normalizing bare names to lowercase."""
+        normalized_items: set[str] = set()
+        for raw_item in values:
+            stripped = str(raw_item).strip().strip('"')
+            if not stripped:
+                continue
+            is_path = (
+                ("\\" in stripped)
+                or ("/" in stripped)
+                or (len(stripped) >= 2 and stripped[1] == ":")
+            )
+            if is_path:
+                resolved = str(Path(stripped).expanduser().resolve(strict=False))
+                normalized_items.add(resolved)
+            else:
+                base = _normalize_process_name(stripped)
+                if base:
+                    normalized_items.add(base)
+        return frozenset(normalized_items)
 
 
 class PolicyDecision(BaseModel):
@@ -187,7 +224,9 @@ class ApprovalRequest(BaseModel):
     risk_level: ToolRiskLevel
     reason: str
     arguments_preview: dict[str, Any] = Field(default_factory=dict)
+    arguments_digest: str | None = Field(default=None, max_length=128)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    expires_at: datetime | None = None
 
 
 class ApprovalDecision(BaseModel):
@@ -200,6 +239,8 @@ class ApprovalDecision(BaseModel):
     decided_by: str = Field(default="user", min_length=1, max_length=100)
     note: str | None = Field(default=None, max_length=500)
     decided_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    invocation_id: UUID | None = None
+    arguments_digest: str | None = Field(default=None, max_length=128)
 
 
 @runtime_checkable
@@ -254,25 +295,10 @@ class PolicyEngine:
         return self._config
 
     def is_path_approved(self, candidate: str | Path) -> bool:
-        """Return whether a candidate path resolves inside an approved directory."""
-        if not self._config.approved_directories:
-            return False
-
-        raw = Path(candidate).expanduser()
-        if raw.is_absolute():
-            resolved = raw.resolve()
-            return any(
-                resolved.is_relative_to(root)
-                for root in self._config.approved_directories
-            )
-
-        # Reject relative paths containing traversal segments outright.
-        if ".." in raw.parts:
-            return False
-
-        return any(
-            (root / raw).resolve().is_relative_to(root)
-            for root in self._config.approved_directories
+        """Return whether a candidate path stays safely inside an approved directory."""
+        return is_path_within_approved_roots(
+            candidate,
+            self._config.approved_directories,
         )
 
     def is_process_protected(self, process_or_app: str) -> bool:
@@ -294,7 +320,21 @@ class PolicyEngine:
         variants = _process_name_variants(process_or_app)
         if not variants:
             return False
+        target_is_path = ("\\" in process_or_app) or ("/" in process_or_app)
+        target_norm = (
+            str(Path(process_or_app.strip().strip('"')).expanduser().resolve(strict=False)).lower()
+            if target_is_path
+            else ""
+        )
         for allowed in self._config.allowed_applications:
+            allowed_is_path = ("\\" in allowed) or ("/" in allowed)
+            if target_is_path and allowed_is_path:
+                allowed_norm = str(
+                    Path(allowed.strip().strip('"')).expanduser().resolve(strict=False)
+                ).lower()
+                if target_norm == allowed_norm:
+                    return True
+                continue
             if variants & _process_name_variants(allowed):
                 return True
         return False
@@ -325,10 +365,7 @@ class PolicyEngine:
                 risk_level=risk,
             )
 
-        if (
-            risk is ToolRiskLevel.DESTRUCTIVE
-            and not self._config.allow_destructive_with_approval
-        ):
+        if risk is ToolRiskLevel.DESTRUCTIVE and not self._config.allow_destructive_with_approval:
             return PolicyDecision(
                 decision=PolicyDecisionKind.DENY,
                 reason=f"Destructive tool '{name}' is disabled by policy.",
@@ -353,8 +390,7 @@ class PolicyEngine:
                     return PolicyDecision(
                         decision=PolicyDecisionKind.DENY,
                         reason=(
-                            f"Path '{raw_path}' for tool '{name}' is outside approved "
-                            "directories."
+                            f"Path '{raw_path}' for tool '{name}' is outside approved directories."
                         ),
                         tool_name=name,
                         risk_level=risk,
@@ -364,8 +400,7 @@ class PolicyEngine:
                 return PolicyDecision(
                     decision=PolicyDecisionKind.DENY,
                     reason=(
-                        f"System tool '{name}' requires approved directories to access "
-                        "file paths."
+                        f"System tool '{name}' requires approved directories to access file paths."
                     ),
                     tool_name=name,
                     risk_level=risk,
@@ -375,8 +410,7 @@ class PolicyEngine:
                     return PolicyDecision(
                         decision=PolicyDecisionKind.DENY,
                         reason=(
-                            f"Path '{raw_path}' for tool '{name}' is outside approved "
-                            "directories."
+                            f"Path '{raw_path}' for tool '{name}' is outside approved directories."
                         ),
                         tool_name=name,
                         risk_level=risk,
@@ -419,6 +453,39 @@ class PolicyEngine:
                         tool_name=name,
                         risk_level=risk,
                     )
+
+            if name == "close_application" and bool(args.get("force")):
+                raw_pid = args.get("pid")
+                if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            "Force-closing an application requires an explicit verified target pid."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+
+        if name in _CLIPBOARD_READ_TOOLS:
+            if not self._config.allow_clipboard_read:
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.DENY,
+                    reason=(
+                        f"Clipboard tool '{name}' is disabled by privacy policy "
+                        "(allow_clipboard_read=False)."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+            return PolicyDecision(
+                decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                reason=(
+                    f"Clipboard tool '{name}' may access passwords, tokens, or private data "
+                    "and requires explicit per-operation approval."
+                ),
+                tool_name=name,
+                risk_level=risk,
+            )
 
         if name in self._config.approval_required_tools:
             return PolicyDecision(

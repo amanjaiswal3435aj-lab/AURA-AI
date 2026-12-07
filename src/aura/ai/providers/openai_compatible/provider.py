@@ -316,9 +316,7 @@ class OpenAICompatibleProvider:
         choice = choices[0]
         message = choice.get("message")
         if not isinstance(message, dict):
-            raise ProviderResponseError(
-                "Cloud provider chat choice is missing a 'message' object."
-            )
+            raise ProviderResponseError("Cloud provider chat choice is missing a 'message' object.")
 
         content = message.get("content")
         if not isinstance(content, str):
@@ -332,9 +330,7 @@ class OpenAICompatibleProvider:
                 "Cloud provider chat choice contained a non-string 'finish_reason'."
             )
         finish_reason = (
-            raw_finish.strip()
-            if isinstance(raw_finish, str) and raw_finish.strip()
-            else None
+            raw_finish.strip() if isinstance(raw_finish, str) and raw_finish.strip() else None
         )
         return content, finish_reason
 

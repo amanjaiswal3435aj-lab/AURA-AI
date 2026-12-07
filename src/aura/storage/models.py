@@ -92,6 +92,7 @@ class MessageRow(Base):
 
     conversation: Mapped[ConversationRow] = relationship(back_populates="messages")
 
+
 class AuditRecordRow(Base):
     """Persisted audit trail entry for every policy check and tool invocation."""
 

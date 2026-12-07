@@ -153,9 +153,7 @@ class OllamaProvider:
         except asyncio.CancelledError:
             raise
         except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(
-                f"Local Ollama request to '{path}' timed out."
-            ) from exc
+            raise ProviderTimeoutError(f"Local Ollama request to '{path}' timed out.") from exc
         except httpx.RequestError as exc:
             raise ProviderUnavailableError(
                 f"Unable to reach local Ollama server at {self._config.base_url}."
@@ -235,10 +233,7 @@ class OllamaProvider:
     @staticmethod
     def _serialize_messages(messages: tuple[Message, ...]) -> list[dict[str, str]]:
         """Convert provider-neutral messages into Ollama chat message dictionaries."""
-        return [
-            {"role": message.role.value, "content": message.content}
-            for message in messages
-        ]
+        return [{"role": message.role.value, "content": message.content} for message in messages]
 
     @staticmethod
     def _serialize_options(parameters: GenerationParameters) -> dict[str, Any]:
@@ -419,9 +414,7 @@ class OllamaProvider:
         """Extract loaded model IDs from GET /api/ps for explicit unloading."""
         raw_models = payload.get("models")
         if not isinstance(raw_models, list):
-            raise ProviderResponseError(
-                "Local Ollama /api/ps response is missing a 'models' list."
-            )
+            raise ProviderResponseError("Local Ollama /api/ps response is missing a 'models' list.")
 
         loaded: list[str] = []
         seen: set[str] = set()
@@ -629,9 +622,7 @@ class OllamaProvider:
         if model_id is not None:
             normalized = model_id.strip()
             if not normalized:
-                raise ProviderConfigurationError(
-                    "Model ID to unload must be a non-empty string."
-                )
+                raise ProviderConfigurationError("Model ID to unload must be a non-empty string.")
             targets: tuple[str, ...] = (normalized,)
         else:
             ps_payload = await self._request_json(client, "GET", "/api/ps")

@@ -43,9 +43,7 @@ class ApprovalDialog(QDialog):
         heading.setProperty("role", "title")
         layout.addWidget(heading)
 
-        meta = QLabel(
-            f"Risk level: {request.risk_level.value} | Reason: {request.reason}"
-        )
+        meta = QLabel(f"Risk level: {request.risk_level.value} | Reason: {request.reason}")
         meta.setWordWrap(True)
         meta.setProperty("role", "muted")
         layout.addWidget(meta)

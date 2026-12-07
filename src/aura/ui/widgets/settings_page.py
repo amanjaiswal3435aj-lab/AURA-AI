@@ -1,6 +1,10 @@
 """Desktop Settings page for runtime UI preferences and read-only runtime info."""
 
+import json
+import os
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
@@ -28,6 +32,59 @@ class DesktopPreferences:
     default_workspace_mode: str = "chat"
     notifications_enabled: bool = True
     minimize_to_tray: bool = True
+
+
+DESKTOP_PREFERENCES_FILENAME = "desktop_preferences.json"
+
+
+def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
+    """Load persisted DesktopPreferences from JSON, returning None if absent or invalid."""
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    raw_theme = str(raw.get("theme_mode", ThemeMode.DARK.value)).strip().lower()
+    theme_mode = ThemeMode.LIGHT if raw_theme == ThemeMode.LIGHT.value else ThemeMode.DARK
+
+    raw_mode = str(raw.get("default_workspace_mode", "chat")).strip().lower()
+    workspace_mode = raw_mode if raw_mode in {"chat", "agent"} else "chat"
+
+    notifications_enabled = bool(raw.get("notifications_enabled", True))
+    minimize_to_tray = bool(raw.get("minimize_to_tray", True))
+
+    return DesktopPreferences(
+        theme_mode=theme_mode,
+        default_workspace_mode=workspace_mode,
+        notifications_enabled=notifications_enabled,
+        minimize_to_tray=minimize_to_tray,
+    )
+
+
+def save_desktop_preferences(path: Path, preferences: DesktopPreferences) -> None:
+    """Atomically persist DesktopPreferences as UTF-8 JSON inside the data directory."""
+    payload = {
+        "theme_mode": preferences.theme_mode.value,
+        "default_workspace_mode": preferences.default_workspace_mode,
+        "notifications_enabled": bool(preferences.notifications_enabled),
+        "minimize_to_tray": bool(preferences.minimize_to_tray),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".aura_prefs_", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class SettingsPage(QWidget):
@@ -74,15 +131,11 @@ class SettingsPage(QWidget):
             self._mode_combo.setCurrentIndex(mode_idx)
         prefs_form.addRow("Default Workspace Mode:", self._mode_combo)
 
-        self._notifications_checkbox = QCheckBox(
-            "Enable in-app and system tray notifications"
-        )
+        self._notifications_checkbox = QCheckBox("Enable in-app and system tray notifications")
         self._notifications_checkbox.setChecked(prefs.notifications_enabled)
         prefs_form.addRow("Notifications:", self._notifications_checkbox)
 
-        self._tray_checkbox = QCheckBox(
-            "Minimize window to system tray when closed"
-        )
+        self._tray_checkbox = QCheckBox("Minimize window to system tray when closed")
         self._tray_checkbox.setChecked(prefs.minimize_to_tray)
         prefs_form.addRow("System Tray:", self._tray_checkbox)
 
@@ -108,6 +161,8 @@ class SettingsPage(QWidget):
         self._limits_label = QLabel("—")
         self._allowed_apps_label = QLabel("—")
         self._desktop_input_label = QLabel("—")
+        self._clipboard_read_label = QLabel("-")
+        self._cloud_sensitive_label = QLabel("-")
         self._approved_dirs_list = QListWidget()
         self._approved_dirs_list.setMaximumHeight(96)
 
@@ -117,6 +172,8 @@ class SettingsPage(QWidget):
         runtime_form.addRow("Agent Execution Limits:", self._limits_label)
         runtime_form.addRow("Allowed Applications:", self._allowed_apps_label)
         runtime_form.addRow("Desktop Input Policy:", self._desktop_input_label)
+        runtime_form.addRow("Clipboard Read Policy:", self._clipboard_read_label)
+        runtime_form.addRow("Cloud Sensitive Data:", self._cloud_sensitive_label)
         runtime_form.addRow("Approved Directories:", self._approved_dirs_list)
 
         layout.addWidget(runtime_card)
@@ -130,6 +187,17 @@ class SettingsPage(QWidget):
             notifications_enabled=self._notifications_checkbox.isChecked(),
             minimize_to_tray=self._tray_checkbox.isChecked(),
         )
+
+    def set_preferences(self, prefs: DesktopPreferences) -> None:
+        """Populate all preference controls from a snapshot without emitting signals."""
+        theme_idx = self._theme_combo.findData(prefs.theme_mode.value)
+        if theme_idx >= 0:
+            self._theme_combo.setCurrentIndex(theme_idx)
+        mode_idx = self._mode_combo.findData(prefs.default_workspace_mode)
+        if mode_idx >= 0:
+            self._mode_combo.setCurrentIndex(mode_idx)
+        self._notifications_checkbox.setChecked(prefs.notifications_enabled)
+        self._tray_checkbox.setChecked(prefs.minimize_to_tray)
 
     def sync_theme_mode(self, mode: ThemeMode) -> None:
         """Sync the theme selector without re-emitting preferences_applied."""
@@ -156,11 +224,19 @@ class SettingsPage(QWidget):
             if settings.agent_allow_desktop_input
             else "Disabled (default-deny)"
         )
+        self._clipboard_read_label.setText(
+            "Opted-in (per-operation approval required)"
+            if settings.agent_allow_clipboard_read
+            else "Disabled (default-deny)"
+        )
+        self._cloud_sensitive_label.setText(
+            "Allowed (explicit opt-in)"
+            if settings.agent_allow_cloud_sensitive_data
+            else "Blocked for cloud providers (local-only)"
+        )
         self._approved_dirs_list.clear()
         if not settings.agent_approved_directories:
-            self._approved_dirs_list.addItem(
-                "(None configured — filesystem tools default-deny)"
-            )
+            self._approved_dirs_list.addItem("(None configured — filesystem tools default-deny)")
         else:
             for directory in settings.agent_approved_directories:
                 self._approved_dirs_list.addItem(str(directory))

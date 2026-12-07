@@ -475,6 +475,7 @@ async def test_unload_and_close_all_release_resources_even_when_one_fails() -> N
     assert not manager.is_initialized("first")
     assert not manager.is_initialized("second")
 
+
 @pytest.mark.asyncio
 async def test_ai_provider_manager_integrates_with_lifecycle_manager_lazily() -> None:
     lifecycle = LifecycleManager()

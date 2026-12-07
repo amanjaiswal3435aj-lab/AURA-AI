@@ -66,9 +66,7 @@ def validate_tool_input(
 ) -> BaseModel:
     """Validate raw invocation arguments against the tool's strict input_model."""
     if not isinstance(arguments, Mapping):
-        raise ToolValidationError(
-            f"Tool '{tool.metadata.name}' arguments must be a mapping."
-        )
+        raise ToolValidationError(f"Tool '{tool.metadata.name}' arguments must be a mapping.")
     try:
         return tool.input_model.model_validate(dict(arguments))
     except ValidationError as exc:

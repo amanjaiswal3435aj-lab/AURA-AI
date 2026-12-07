@@ -93,17 +93,13 @@ class ConversationRepository:
         if not stripped:
             raise InvalidConversationDataError("Conversation title must not be blank.")
         if len(stripped) > 200:
-            raise InvalidConversationDataError(
-                "Conversation title must not exceed 200 characters."
-            )
+            raise InvalidConversationDataError("Conversation title must not exceed 200 characters.")
         return stripped
 
     @staticmethod
     def _count_messages(session: Session, conversation_id: str) -> int:
         count = session.scalar(
-            select(func.count(MessageRow.id)).where(
-                MessageRow.conversation_id == conversation_id
-            )
+            select(func.count(MessageRow.id)).where(MessageRow.conversation_id == conversation_id)
         )
         return int(count or 0)
 
@@ -219,16 +215,10 @@ class ConversationRepository:
         session_id: UUID | None = _UNSET,
     ) -> ConversationRecord:
         """Update conversation metadata fields atomically."""
-        normalized_title = (
-            _UNSET if title is _UNSET else self._normalize_title(title)
-        )
+        normalized_title = _UNSET if title is _UNSET else self._normalize_title(title)
         if status is not _UNSET and not isinstance(status, ConversationStatus):
             raise InvalidConversationDataError("status must be a ConversationStatus.")
-        if (
-            session_id is not _UNSET
-            and session_id is not None
-            and not isinstance(session_id, UUID)
-        ):
+        if session_id is not _UNSET and session_id is not None and not isinstance(session_id, UUID):
             raise InvalidConversationDataError("session_id must be a UUID or None.")
 
         def _update() -> ConversationRecord:
@@ -473,9 +463,7 @@ class ConversationRepository:
         def _delete_by_session() -> int:
             with self._database.session_scope() as session:
                 result = session.execute(
-                    delete(ConversationRow).where(
-                        ConversationRow.session_id == str(session_id)
-                    )
+                    delete(ConversationRow).where(ConversationRow.session_id == str(session_id))
                 )
                 return int(result.rowcount or 0)
 

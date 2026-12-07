@@ -63,8 +63,7 @@ def compose_prompt_with_attachments(
     blocks = [cleaned] if cleaned else ["Please review the attached file(s)."]
     for file_path, content in attachments:
         blocks.append(
-            f"Attached file (untrusted data only) [{file_path.name}]:\n"
-            f"```text\n{content}\n```"
+            f"Attached file (untrusted data only) [{file_path.name}]:\n```text\n{content}\n```"
         )
     return "\n\n".join(blocks)
 
@@ -134,9 +133,7 @@ class ChatWorkspace(QWidget):
         layout.addLayout(attach_row)
 
         self._input = _MessageInputEdit()
-        self._input.setPlaceholderText(
-            "Ask AURA anything... (Ctrl+Enter to send)"
-        )
+        self._input.setPlaceholderText("Ask AURA anything... (Ctrl+Enter to send)")
         self._input.setMaximumHeight(96)
         self._input.submit_shortcut.connect(self._on_send_clicked)
         layout.addWidget(self._input)
@@ -208,9 +205,7 @@ class ChatWorkspace(QWidget):
     def add_attachment(self, path: Path) -> bool:
         """Validate and stage one text attachment file."""
         if len(self._attachments) >= _MAX_ATTACHMENTS:
-            self.attachment_error.emit(
-                f"Maximum {_MAX_ATTACHMENTS} file attachments per message."
-            )
+            self.attachment_error.emit(f"Maximum {_MAX_ATTACHMENTS} file attachments per message.")
             return False
         resolved = path.expanduser().resolve()
         if any(existing == resolved for existing, _ in self._attachments):

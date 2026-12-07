@@ -45,14 +45,34 @@ class ToolCategory(StrEnum):
     UTILITY = "utility"
 
 
+class OperationLifecycleState(StrEnum):
+    """Explicit lifecycle state of a controlled tool operation."""
+
+    PENDING = "pending"
+    VALIDATED = "validated"
+    AUTHORIZED = "authorized"
+    APPROVED = "approved"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCEL_REQUESTED = "cancel_requested"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
 class ToolExecutionStatus(StrEnum):
     """Outcome state of one tool invocation attempt."""
 
+    RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     DENIED = "denied"
     APPROVAL_REQUIRED = "approval_required"
+    CANCEL_REQUESTED = "cancel_requested"
+    CANCELLED = "cancelled"
     TIMED_OUT = "timed_out"
+    OUTCOME_UNKNOWN = "outcome_unknown"
     VALIDATION_ERROR = "validation_error"
 
 
@@ -134,9 +154,12 @@ class ToolExecutionResult(BaseModel):
     invocation_id: UUID
     tool_name: str
     status: ToolExecutionStatus
+    lifecycle_state: OperationLifecycleState | None = None
     output: dict[str, Any] | None = None
     summary: str | None = None
     error: str | None = None
     truncated: bool = False
     attempts: int = Field(default=0, ge=0)
     duration_ms: int = Field(default=0, ge=0)
+    audit_persisted: bool = True
+    audit_warning: str | None = None
