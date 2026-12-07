@@ -14,6 +14,7 @@ from aura.agent.policy import PolicyEngine
 from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
 from aura.ai.manager import AIProviderManager
 from aura.ai.providers.ollama import OllamaProvider
+from aura.browser.session_manager import BrowserSessionManager
 from aura.conversation.engine import ConversationEngine
 from aura.core.config import Settings, get_settings
 from aura.core.event_bus import EventBus
@@ -29,6 +30,7 @@ from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
+from aura.tools.browser_automation import create_browser_tools
 from aura.tools.desktop_ops import create_desktop_ops_tools
 from aura.tools.file_management import create_file_management_tools
 from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
@@ -170,6 +172,14 @@ class Application:
         self._lifecycle.register(self._conversation_engine)
         self._registered_component_ids.add(id(self._conversation_engine))
 
+        # Isolated Browser Session Manager stays lazy until an authorized web tool runs.
+        self._browser_manager = BrowserSessionManager(settings.to_browser_config())
+        self._services.register_instance(BrowserSessionManager, self._browser_manager)
+        self._component_service_keys.add(BrowserSessionManager)
+
+        self._lifecycle.register(self._browser_manager)
+        self._registered_component_ids.add(id(self._browser_manager))
+
         # Controlled Agent Architecture: ToolRegistry, PolicyEngine, ToolExecutor, AgentEngine.
         policy_config = settings.to_policy_config()
         self._tool_registry = ToolRegistry()
@@ -185,6 +195,11 @@ class Application:
         ):
             self._tool_registry.register(tool)
         for tool in create_desktop_ops_tools(settings.agent_approved_directories):
+            self._tool_registry.register(tool)
+        for tool in create_browser_tools(
+            self._browser_manager,
+            approved_directories=settings.agent_approved_directories,
+        ):
             self._tool_registry.register(tool)
         self._services.register_instance(ToolRegistry, self._tool_registry)
 
@@ -265,6 +280,11 @@ class Application:
     def conversation_engine(self) -> ConversationEngine:
         """Return the application's shared Conversation Engine."""
         return self._conversation_engine
+
+    @property
+    def browser_manager(self) -> BrowserSessionManager:
+        """Return the application's isolated Browser Session Manager."""
+        return self._browser_manager
 
     @property
     def tool_registry(self) -> ToolRegistry:

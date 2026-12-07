@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from aura.browser.contracts import normalize_domain_pattern
+from aura.browser.url_security import is_sensitive_form_field, is_url_allowed
 from aura.tools.contracts import (
     ToolCategory,
     ToolMetadata,
@@ -56,6 +58,28 @@ _DESKTOP_INPUT_TOOLS = frozenset(
 )
 
 _CLIPBOARD_READ_TOOLS = frozenset({"read_clipboard"})
+
+_URL_ARGUMENT_KEYS = frozenset(
+    {
+        "url",
+        "urls",
+        "start_url",
+        "target_url",
+        "search_url",
+    }
+)
+
+_BROWSER_NETWORK_TOOLS = frozenset(
+    {
+        "browser_open_tab",
+        "browser_navigate",
+        "browser_search",
+        "browser_research",
+    }
+)
+
+_BROWSER_FORM_TOOLS = frozenset({"browser_fill_form"})
+_BROWSER_FILE_TRANSFER_TOOLS = frozenset({"browser_download_file", "browser_upload_file"})
 
 SENSITIVE_LOCAL_DATA_TOOLS: frozenset[str] = frozenset(
     {
@@ -156,6 +180,19 @@ class PolicyConfig(BaseModel):
     approved_directories: tuple[Path, ...] = ()
     allowed_applications: frozenset[str] = frozenset()
     protected_processes: frozenset[str] = DEFAULT_PROTECTED_PROCESSES
+    browser_allowed_domains: frozenset[str] = frozenset()
+    browser_blocked_domains: frozenset[str] = frozenset()
+    browser_allow_http: bool = False
+    allow_browser_form_submission: bool = False
+    allow_browser_file_transfer: bool = False
+
+    @field_validator("browser_allowed_domains", "browser_blocked_domains")
+    @classmethod
+    def normalize_browser_domains(cls, values: frozenset[str]) -> frozenset[str]:
+        """Normalize browser domain allowlist/blocklist entries to lowercase hostnames."""
+        return frozenset(
+            cleaned for item in values if (cleaned := normalize_domain_pattern(str(item)))
+        )
 
     @field_validator("approved_directories")
     @classmethod
@@ -499,6 +536,124 @@ class PolicyEngine:
                 tool_name=name,
                 risk_level=risk,
             )
+
+        if metadata.category is ToolCategory.WEB:
+            url_candidates = _extract_string_candidates(args, _URL_ARGUMENT_KEYS)
+            if name in _BROWSER_FORM_TOOLS:
+                if not self._config.allow_browser_form_submission:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Browser form tool '{name}' is disabled by policy "
+                            "(allow_browser_form_submission=False)."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                raw_fields = args.get("fields")
+                if isinstance(raw_fields, Mapping):
+                    for selector in raw_fields:
+                        if is_sensitive_form_field(str(selector)):
+                            return PolicyDecision(
+                                decision=PolicyDecisionKind.DENY,
+                                reason=(
+                                    f"Form selector '{selector}' targets a sensitive "
+                                    "credential or payment field and is blocked."
+                                ),
+                                tool_name=name,
+                                risk_level=risk,
+                            )
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                    reason=(
+                        f"Browser form tool '{name}' submits data to an external "
+                        "website and requires explicit user approval."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+
+            if name in _BROWSER_FILE_TRANSFER_TOOLS:
+                if not self._config.allow_browser_file_transfer:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Browser file transfer tool '{name}' is disabled by "
+                            "policy (allow_browser_file_transfer=False)."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                if not self._config.approved_directories:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Browser tool '{name}' denied because no approved "
+                            "directories are configured."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                for raw_path in path_candidates:
+                    if not self.is_path_approved(raw_path):
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=(
+                                f"Path '{raw_path}' for browser tool '{name}' "
+                                "is outside approved directories."
+                            ),
+                            tool_name=name,
+                            risk_level=risk,
+                        )
+                for raw_url in url_candidates:
+                    url_ok, url_reason = is_url_allowed(
+                        raw_url,
+                        allowed_domains=self._config.browser_allowed_domains,
+                        blocked_domains=self._config.browser_blocked_domains,
+                        allow_http=self._config.browser_allow_http,
+                    )
+                    if not url_ok:
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=url_reason,
+                            tool_name=name,
+                            risk_level=risk,
+                        )
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                    reason=(
+                        f"Browser file transfer tool '{name}' requires explicit user approval."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+
+            if name in _BROWSER_NETWORK_TOOLS:
+                for raw_url in url_candidates:
+                    url_ok, url_reason = is_url_allowed(
+                        raw_url,
+                        allowed_domains=self._config.browser_allowed_domains,
+                        blocked_domains=self._config.browser_blocked_domains,
+                        allow_http=self._config.browser_allow_http,
+                    )
+                    if not url_ok:
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=url_reason,
+                            tool_name=name,
+                            risk_level=risk,
+                        )
+                needs_allowlist = name != "browser_open_tab" or bool(url_candidates)
+                if needs_allowlist and not self._config.browser_allowed_domains:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Browser tool '{name}' denied because no "
+                            "browser_allowed_domains are configured."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
 
         if name in self._config.approval_required_tools:
             return PolicyDecision(

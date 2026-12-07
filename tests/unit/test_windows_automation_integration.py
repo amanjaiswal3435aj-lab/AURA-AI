@@ -69,7 +69,7 @@ async def test_application_registers_all_30_tools_with_policy_and_audit_trails(
 
     try:
         names = {meta.name for meta in app.tool_registry.list_metadata()}
-        assert len(names) == 30
+        assert len(names) == 42
         assert {
             "search_files",
             "read_text_file",
@@ -101,7 +101,7 @@ async def test_application_registers_all_30_tools_with_policy_and_audit_trails(
             "perform_mouse_action",
             "capture_screenshot",
             "send_desktop_notification",
-        } == names
+        } <= names
 
         # 1. Read-only system telemetry executes and logs a SUCCEEDED audit row.
         sys_res = await app.tool_executor.execute(

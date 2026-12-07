@@ -199,3 +199,7 @@ cleanup is performed without explicit authorization.
 ## Stabilization Gate Status (2026-12-07)
 
 Phases 1--7 remediation and hardening are complete and tracked in `docs/STABILIZATION_FINDINGS.md`, `docs/STABILIZATION_TEST_MATRIX.md`, and `docs/STABILIZATION_ACCEPTANCE_REPORT.md`. Phase 8 remains gated until final verification acceptance passes.
+
+## Phase 8 Status (2026-12-07)
+
+Phase 8 (Browser and Internet Automation) is implemented and verified with 12 controlled Playwright-backed web tools, isolated ephemeral browser contexts, default-deny domain and SSRF boundaries, untrusted-input fencing, citation collection, and deterministic result verification. See `docs/browser-automation.md`.

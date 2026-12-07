@@ -17,3 +17,11 @@ All notable project changes are documented here.
 
 ### Added
 - Initial Python `src`-layout package, Pydantic Settings, rotating logging, bootstrap, pytest, and Ruff configuration (Phases 1--7 subsequently built through `934181b`).
+
+## [0.2.0-phase8] - 2026-12-07
+
+### Added (Phase 8 -- Browser and Internet Automation)
+- Added `aura.browser` package (`contracts`, `url_security`, `untrusted`, `research`, `backend`, `session_manager`) implementing lazy isolated Playwright Chromium sessions.
+- Enforced HTTPS-by-default, default-deny domain allowlist, SSRF protection, route-level redirect validation, sensitive credential/payment selector blocking, and `<UNTRUSTED_WEB_DATA>` fencing so webpage content can never modify AURA policies.
+- Registered 12 controlled `ToolCategory.WEB` tools (`browser_list_tabs`, `browser_open_tab`, `browser_switch_tab`, `browser_close_tab`, `browser_navigate`, `browser_search`, `browser_extract_text`, `browser_summarize_page`, `browser_fill_form`, `browser_download_file`, `browser_upload_file`, `browser_research`), expanding the built-in tool suite to 42 tools across 16 application services.
+- Added Phase 8 unit and integration test suites (`test_browser_security.py`, `test_browser_tools.py`, `test_browser_integration.py`) and `docs/browser-automation.md`.

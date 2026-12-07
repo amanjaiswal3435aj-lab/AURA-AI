@@ -59,3 +59,7 @@ uv run aura-gui
 - `docs/windows-automation.md` -- All 30 built-in tools and Win32/filesystem safety boundaries
 - `docs/desktop-interface.md` -- PySide6 GUI, AsyncBackendBridge, persistent preferences, and tray behavior
 - `docs/STABILIZATION_FINDINGS.md`, `docs/STABILIZATION_TEST_MATRIX.md`, `docs/STABILIZATION_ACCEPTANCE_REPORT.md`
+
+### Phase 8 -- Browser and Internet Automation
+
+Phase 8 adds isolated Playwright browser lifecycle management (`BrowserSessionManager`), strict HTTPS/domain-allowlist/SSRF validation (`url_security.py`), untrusted webpage data fencing (`untrusted.py`), grounded extractive summarization with verifiable citations and result verification (`research.py`), and 12 controlled `ToolCategory.WEB` tools (bringing total built-in tools to 42 across 16 wired services). See `docs/browser-automation.md` for configuration (`AURA_BROWSER_*`) and optional Playwright Chromium installation.

@@ -17,6 +17,7 @@ from aura.agent.policy import (
 )
 from aura.ai.providers.ollama.config import OllamaProviderConfig
 from aura.ai.resilience import RetryPolicy
+from aura.browser.contracts import BrowserConfig
 from aura.conversation.context import ContextWindowConfig
 from aura.conversation.engine import ConversationEngineConfig
 from aura.storage.database import DatabaseConfig
@@ -72,6 +73,21 @@ class Settings(BaseSettings):
     agent_use_llm_planner: bool = False
     agent_use_llm_synthesis: bool = True
 
+    browser_allowed_domains: Annotated[frozenset[str], NoDecode] = frozenset()
+    browser_blocked_domains: Annotated[frozenset[str], NoDecode] = frozenset()
+    browser_allow_http: bool = False
+    browser_headless: bool = True
+    browser_max_tabs: int = Field(default=8, ge=1, le=32)
+    browser_navigation_timeout_seconds: float = Field(default=20.0, gt=0.0, le=120.0)
+    browser_action_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+    browser_max_download_bytes: int = Field(
+        default=25 * 1024 * 1024,
+        ge=1024,
+        le=500 * 1024 * 1024,
+    )
+    browser_allow_form_submission: bool = False
+    browser_allow_file_transfer: bool = False
+
     @field_validator("data_dir")
     @classmethod
     def normalize_data_dir(cls, value: Path) -> Path:
@@ -125,6 +141,8 @@ class Settings(BaseSettings):
     @field_validator(
         "agent_allowed_applications",
         "agent_protected_processes",
+        "browser_allowed_domains",
+        "browser_blocked_domains",
         mode="before",
     )
     @classmethod
@@ -157,6 +175,7 @@ class Settings(BaseSettings):
         self.to_retry_policy()
         self.to_database_config()
         self.to_conversation_engine_config()
+        self.to_browser_config()
         self.to_policy_config()
         self.to_execution_limits()
         self.to_agent_engine_config()
@@ -193,6 +212,21 @@ class Settings(BaseSettings):
             clarify_on_ambiguity=self.conversation_clarify_on_ambiguity,
         )
 
+    def to_browser_config(self) -> BrowserConfig:
+        """Build validated isolated browser session configuration."""
+        return BrowserConfig(
+            allowed_domains=self.browser_allowed_domains,
+            blocked_domains=self.browser_blocked_domains,
+            allow_http=self.browser_allow_http,
+            headless=self.browser_headless,
+            max_tabs=self.browser_max_tabs,
+            navigation_timeout_seconds=self.browser_navigation_timeout_seconds,
+            action_timeout_seconds=self.browser_action_timeout_seconds,
+            max_download_bytes=self.browser_max_download_bytes,
+            allow_form_submission=self.browser_allow_form_submission,
+            allow_file_transfer=self.browser_allow_file_transfer,
+        )
+
     def to_policy_config(self) -> PolicyConfig:
         """Build deterministic PolicyConfig with directory, process, and privacy boundaries."""
         return PolicyConfig(
@@ -202,6 +236,11 @@ class Settings(BaseSettings):
             allow_desktop_input=self.agent_allow_desktop_input,
             allow_clipboard_read=self.agent_allow_clipboard_read,
             allow_cloud_sensitive_data=self.agent_allow_cloud_sensitive_data,
+            browser_allowed_domains=self.browser_allowed_domains,
+            browser_blocked_domains=self.browser_blocked_domains,
+            browser_allow_http=self.browser_allow_http,
+            allow_browser_form_submission=self.browser_allow_form_submission,
+            allow_browser_file_transfer=self.browser_allow_file_transfer,
         )
 
     def to_execution_limits(self) -> ExecutionLimits:
