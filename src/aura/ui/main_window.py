@@ -1,6 +1,7 @@
 """Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
 
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from PySide6.QtCore import Qt, Signal
@@ -36,6 +37,7 @@ from aura.ui.tray import SystemTrayController, create_default_aura_icon
 from aura.ui.widgets.approval_dialog import ApprovalDialog
 from aura.ui.widgets.automation_dashboard import AutomationDashboardView
 from aura.ui.widgets.chat_workspace import ChatWorkspace
+from aura.ui.widgets.knowledge_dashboard import KnowledgeDashboardView
 from aura.ui.widgets.memory_dashboard import MemoryDashboardView
 from aura.ui.widgets.model_selector import (
     ModelFetchResult,
@@ -63,6 +65,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("tasks", "Task Progress"),
     ("history", "Tool History"),
     ("memory", "Memory"),
+    ("knowledge", "Knowledge"),
     ("automation", "Automation"),
     ("settings", "Settings"),
 )
@@ -167,6 +170,11 @@ class MainWindow(QMainWindow):
         return self._memory_dashboard
 
     @property
+    def knowledge_dashboard(self) -> KnowledgeDashboardView:
+        """Return the KnowledgeDashboardView dashboard."""
+        return self._knowledge_dashboard
+
+    @property
     def automation_dashboard(self) -> AutomationDashboardView:
         """Return the AutomationDashboardView dashboard."""
         return self._automation_dashboard
@@ -225,6 +233,7 @@ class MainWindow(QMainWindow):
         self._task_progress_view = TaskProgressView()
         self._tool_history_view = ToolHistoryView()
         self._memory_dashboard = MemoryDashboardView()
+        self._knowledge_dashboard = KnowledgeDashboardView()
         self._automation_dashboard = AutomationDashboardView()
         self._settings_page = SettingsPage(initial_preferences=self._preferences)
 
@@ -240,6 +249,7 @@ class MainWindow(QMainWindow):
             "tasks": self._task_progress_view,
             "history": self._tool_history_view,
             "memory": self._memory_dashboard,
+            "knowledge": self._knowledge_dashboard,
             "automation": self._automation_dashboard,
             "settings": self._settings_page,
         }
@@ -285,6 +295,15 @@ class MainWindow(QMainWindow):
         self._tool_history_view.refresh_requested.connect(self._on_tool_history_filter)
         self._memory_dashboard.refresh_requested.connect(self.refresh_memory_dashboard)
         self._memory_dashboard.search_requested.connect(self.search_memory_dashboard)
+        self._knowledge_dashboard.refresh_requested.connect(self.refresh_knowledge_dashboard)
+        self._knowledge_dashboard.index_directory_requested.connect(
+            self._on_knowledge_index_directory
+        )
+        self._knowledge_dashboard.search_requested.connect(self._on_knowledge_search)
+        self._knowledge_dashboard.ask_requested.connect(self._on_knowledge_ask)
+        self._knowledge_dashboard.delete_document_requested.connect(
+            self._on_knowledge_delete_document
+        )
         self._automation_dashboard.refresh_requested.connect(self.refresh_automation_dashboard)
         self._automation_dashboard.run_task_requested.connect(self._launch_from_automation)
 
@@ -326,6 +345,8 @@ class MainWindow(QMainWindow):
                     self.refresh_tool_history()
                 elif key == "memory":
                     self.refresh_memory_dashboard()
+                elif key == "knowledge":
+                    self.refresh_knowledge_dashboard()
                 elif key == "automation":
                     self.refresh_automation_dashboard()
 
@@ -471,6 +492,7 @@ class MainWindow(QMainWindow):
 
     def _on_bootstrap_loaded(self, payload: object) -> None:
         assert isinstance(payload, tuple)
+        extra_knowledge = payload[9:] if len(payload) >= 11 else ()
         (
             session_id,
             conversations,
@@ -481,7 +503,7 @@ class MainWindow(QMainWindow):
             approved_dirs,
             limits,
             settings,
-        ) = payload
+        ) = payload[:9]
         self._active_session_id = session_id
         self._model_bar.set_models(models, selected=selected_model)
         first_id = conversations[0].conversation_id if conversations else None
@@ -494,6 +516,13 @@ class MainWindow(QMainWindow):
             limits=limits,
         )
         self._settings_page.set_runtime_settings(settings)
+        self._knowledge_dashboard.set_llm_synthesis_enabled(settings.knowledge_enable_llm_synthesis)
+        self._knowledge_dashboard.set_privacy_posture(
+            allow_cloud_sensitive_data=settings.agent_allow_cloud_sensitive_data
+        )
+        if len(extra_knowledge) >= 2:
+            self._knowledge_dashboard.set_stats(extra_knowledge[0])
+            self._knowledge_dashboard.set_documents(extra_knowledge[1])
         self._preferences_path = settings.data_dir / DESKTOP_PREFERENCES_FILENAME
         saved_prefs = load_desktop_preferences(self._preferences_path)
         if saved_prefs is not None:
@@ -910,6 +939,73 @@ class MainWindow(QMainWindow):
         )
         self._active_task_handle = handle
         return handle
+
+    def refresh_knowledge_dashboard(self) -> AsyncTaskHandle:
+        """Reload PKM index stats and indexed documents."""
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[Any, tuple[Any, ...]]:
+            ks = self._bridge.application.knowledge_service
+            stats = await ks.get_stats()
+            docs = await ks.list_documents(limit=100)
+            return stats, docs
+
+        def _apply(data: object) -> None:
+            assert isinstance(data, tuple)
+            self._knowledge_dashboard.set_stats(data[0])
+            self._knowledge_dashboard.set_documents(data[1])
+
+        return self._bridge.submit(_fetch, on_succeeded=_apply, on_failed=self._show_error)
+
+    def _on_knowledge_index_directory(self, directory: str, recursive: bool) -> None:
+        async def _idx(_emit: ProgressEmitter) -> Any:
+            return await self._bridge.application.knowledge_service.index_directory(
+                directory,
+                recursive=recursive,
+            )
+
+        def _done(_rep: object) -> None:
+            self.statusBar().showMessage(f"Indexed knowledge directory: {directory}", 4000)
+            self.refresh_knowledge_dashboard()
+
+        self._bridge.submit(_idx, on_succeeded=_done, on_failed=self._show_error)
+
+    def _on_knowledge_search(self, query: str, mode: str) -> None:
+        from aura.knowledge.retrieval import SearchMode
+
+        async def _search(_emit: ProgressEmitter) -> Any:
+            return await self._bridge.application.knowledge_service.search(
+                query,
+                mode=SearchMode(mode),
+            )
+
+        self._bridge.submit(
+            _search,
+            on_succeeded=self._knowledge_dashboard.set_search_hits,
+            on_failed=self._show_error,
+        )
+
+    def _on_knowledge_ask(self, question: str, use_llm_synthesis: bool) -> None:
+        async def _ask(_emit: ProgressEmitter) -> Any:
+            return await self._bridge.application.knowledge_service.ask(
+                question,
+                use_llm_synthesis=use_llm_synthesis,
+            )
+
+        self._bridge.submit(
+            _ask,
+            on_succeeded=self._knowledge_dashboard.set_grounded_answer,
+            on_failed=self._show_error,
+        )
+
+    def _on_knowledge_delete_document(self, document_id: str) -> None:
+        async def _del(_emit: ProgressEmitter) -> Any:
+            return await self._bridge.application.knowledge_service.delete_document(document_id)
+
+        def _done(_res: object) -> None:
+            self.statusBar().showMessage(f"Removed knowledge document: {document_id}", 4000)
+            self.refresh_knowledge_dashboard()
+
+        self._bridge.submit(_del, on_succeeded=_done, on_failed=self._show_error)
 
     def cancel_active_task(self) -> bool:
         """Cancel the currently running chat stream or agent task."""
