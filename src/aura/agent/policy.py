@@ -80,6 +80,10 @@ _BROWSER_NETWORK_TOOLS = frozenset(
 
 _BROWSER_FORM_TOOLS = frozenset({"browser_fill_form"})
 _BROWSER_FILE_TRANSFER_TOOLS = frozenset({"browser_download_file", "browser_upload_file"})
+_KNOWLEDGE_PATH_KEYS = frozenset({"directory", "file_path", "path", "root_path", "path_prefix"})
+_KNOWLEDGE_INDEX_MUTATION_TOOLS = frozenset(
+    {"knowledge_index_directory", "knowledge_refresh_index"}
+)
 
 SENSITIVE_LOCAL_DATA_TOOLS: frozenset[str] = frozenset(
     {
@@ -92,6 +96,10 @@ SENSITIVE_LOCAL_DATA_TOOLS: frozenset[str] = frozenset(
         "get_network_status",
         "list_running_processes",
         "list_windows",
+        "knowledge_search",
+        "knowledge_ask",
+        "knowledge_summarize_document",
+        "knowledge_compare_documents",
     }
 )
 
@@ -455,6 +463,31 @@ class PolicyEngine:
                         tool_name=name,
                         risk_level=risk,
                     )
+
+        if metadata.category is ToolCategory.KNOWLEDGE:
+            kb_paths = _extract_string_candidates(args, _KNOWLEDGE_PATH_KEYS)
+            if kb_paths or name in _KNOWLEDGE_INDEX_MUTATION_TOOLS:
+                if not self._config.approved_directories:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Knowledge tool '{name}' denied because no approved "
+                            "directories are configured."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                for raw_path in kb_paths:
+                    if not self.is_path_approved(raw_path):
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=(
+                                f"Path '{raw_path}' for knowledge tool '{name}' "
+                                "is outside approved directories."
+                            ),
+                            tool_name=name,
+                            risk_level=risk,
+                        )
 
         system_risk = risk_level_rank(ToolRiskLevel.SYSTEM_ACTION)
         if metadata.category is ToolCategory.SYSTEM and (

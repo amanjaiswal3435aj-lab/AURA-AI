@@ -25,3 +25,11 @@ All notable project changes are documented here.
 - Enforced HTTPS-by-default, default-deny domain allowlist, SSRF protection, route-level redirect validation, sensitive credential/payment selector blocking, and `<UNTRUSTED_WEB_DATA>` fencing so webpage content can never modify AURA policies.
 - Registered 12 controlled `ToolCategory.WEB` tools (`browser_list_tabs`, `browser_open_tab`, `browser_switch_tab`, `browser_close_tab`, `browser_navigate`, `browser_search`, `browser_extract_text`, `browser_summarize_page`, `browser_fill_form`, `browser_download_file`, `browser_upload_file`, `browser_research`), expanding the built-in tool suite to 42 tools across 16 application services.
 - Added Phase 8 unit and integration test suites (`test_browser_security.py`, `test_browser_tools.py`, `test_browser_integration.py`) and `docs/browser-automation.md`.
+
+## [0.2.0-phase9a] - 2026-12-08
+
+### Added (Phase 9A -- Personal Knowledge Management)
+- Added `aura.knowledge` package (`contracts`, `untrusted`, `discovery`, `extractors`, `chunker`, `embeddings`, `store`, `retrieval`, `rag`, `service`) and Alembic migration `0003_knowledge_index` (SQLite WAL + FTS5 BM25 + chunk vector storage).
+- Implemented page/sheet/section/symbol/line-aware extraction for PDF (`pypdf`), DOCX (`python-docx`), XLSX (`openpyxl`), CSV, JSON, Markdown, TXT, Python/source code, and images (metadata + optional local Ollama vision adapter), plus secret-file blocking.
+- Registered 9 controlled `ToolCategory.KNOWLEDGE` tools (`knowledge_status`, `knowledge_list_documents`, `knowledge_search`, `knowledge_ask`, `knowledge_summarize_document`, `knowledge_compare_documents`, `knowledge_index_directory`, `knowledge_refresh_index`, `knowledge_delete_document`), expanding AURA to 51 tools across 17 wired application services.
+- Added Phase 9A unit, security, RAG, and integration test suites and `docs/knowledge-management.md`.

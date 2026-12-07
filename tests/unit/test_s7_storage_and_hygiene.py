@@ -121,31 +121,42 @@ async def test_sqlite_wal_fk_atomic_rollback_and_alembic_upgrade_downgrade_cycle
     finally:
         await db.stop()
 
-    # 4. Verify Alembic downgrade -1 (0002 -> 0001) -> base -> upgrade head cycle cleanly.
+    # 4. Verify Alembic downgrade -1 (0003 -> 0002) -> 0001 -> base -> head cycle cleanly.
     alembic_cfg = AlembicConfig()
     alembic_cfg.set_main_option("script_location", str(ALEMBIC_DIR))
     db_url = f"sqlite:///{db_path.as_posix()}"
     alembic_cfg.set_main_option("sqlalchemy.url", db_url)
 
+    all_tables = {
+        "conversations",
+        "messages",
+        "audit_records",
+        "knowledge_documents",
+        "knowledge_chunks",
+    }
     engine = create_engine(db_url, future=True)
     try:
         with engine.begin() as conn:
             alembic_cfg.attributes["connection"] = conn
-            assert {"conversations", "messages", "audit_records"}.issubset(
-                set(inspect(conn).get_table_names())
-            )
+            assert all_tables.issubset(set(inspect(conn).get_table_names()))
             command.downgrade(alembic_cfg, "-1")
             tables_after_step = set(inspect(conn).get_table_names())
-            assert "audit_records" not in tables_after_step
-            assert {"conversations", "messages"}.issubset(tables_after_step)
+            assert "knowledge_documents" not in tables_after_step
+            assert "knowledge_chunks" not in tables_after_step
+            assert {"conversations", "messages", "audit_records"}.issubset(tables_after_step)
+
+            command.downgrade(alembic_cfg, "0001_initial_conversations")
+            tables_after_0001 = set(inspect(conn).get_table_names())
+            assert "audit_records" not in tables_after_0001
+            assert {"conversations", "messages"}.issubset(tables_after_0001)
 
             command.downgrade(alembic_cfg, "base")
             tables_after_base = set(inspect(conn).get_table_names())
-            assert not ({"conversations", "messages", "audit_records"} & tables_after_base)
+            assert not (all_tables & tables_after_base)
 
             command.upgrade(alembic_cfg, "head")
             tables_reupgraded = set(inspect(conn).get_table_names())
-            assert {"conversations", "messages", "audit_records"}.issubset(tables_reupgraded)
+            assert all_tables.issubset(tables_reupgraded)
     finally:
         engine.dispose()
 

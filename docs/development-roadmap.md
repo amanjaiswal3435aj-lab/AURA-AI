@@ -203,3 +203,7 @@ Phases 1--7 remediation and hardening are complete and tracked in `docs/STABILIZ
 ## Phase 8 Status (2026-12-07)
 
 Phase 8 (Browser and Internet Automation) is implemented and verified with 12 controlled Playwright-backed web tools, isolated ephemeral browser contexts, default-deny domain and SSRF boundaries, untrusted-input fencing, citation collection, and deterministic result verification. See `docs/browser-automation.md`.
+
+## Phase 9A Status (2026-12-08)
+
+Phase 9A (Personal Knowledge Management backend, Alembic SQLite+FTS5 storage, hybrid BM25+semantic search, grounded RAG Q&A/summarization/comparison with verified file and location citations, and 9 policy-governed knowledge tools) is implemented and verified. See `docs/knowledge-management.md`. Phase 9B will add the dedicated Desktop GUI Knowledge view.

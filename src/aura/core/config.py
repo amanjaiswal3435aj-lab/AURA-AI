@@ -20,6 +20,7 @@ from aura.ai.resilience import RetryPolicy
 from aura.browser.contracts import BrowserConfig
 from aura.conversation.context import ContextWindowConfig
 from aura.conversation.engine import ConversationEngineConfig
+from aura.knowledge.contracts import KnowledgeConfig
 from aura.storage.database import DatabaseConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -87,6 +88,20 @@ class Settings(BaseSettings):
     )
     browser_allow_form_submission: bool = False
     browser_allow_file_transfer: bool = False
+
+    knowledge_max_file_bytes: int = Field(
+        default=20 * 1024 * 1024,
+        ge=1024,
+        le=200 * 1024 * 1024,
+    )
+    knowledge_max_files_per_index: int = Field(default=500, ge=1, le=10000)
+    knowledge_chunk_max_chars: int = Field(default=1200, ge=200, le=8000)
+    knowledge_chunk_overlap_chars: int = Field(default=180, ge=0, le=1000)
+    knowledge_embedding_dimensions: int = Field(default=256, ge=32, le=4096)
+    knowledge_embedding_model: str | None = Field(default=None, max_length=200)
+    knowledge_vision_model: str | None = Field(default=None, max_length=200)
+    knowledge_enable_image_vision: bool = False
+    knowledge_enable_llm_synthesis: bool = True
 
     @field_validator("data_dir")
     @classmethod
@@ -176,6 +191,7 @@ class Settings(BaseSettings):
         self.to_database_config()
         self.to_conversation_engine_config()
         self.to_browser_config()
+        self.to_knowledge_config()
         self.to_policy_config()
         self.to_execution_limits()
         self.to_agent_engine_config()
@@ -210,6 +226,21 @@ class Settings(BaseSettings):
             context_window=context_window,
             auto_summarize=self.conversation_auto_summarize,
             clarify_on_ambiguity=self.conversation_clarify_on_ambiguity,
+        )
+
+    def to_knowledge_config(self) -> KnowledgeConfig:
+        """Build validated Phase 9 Personal Knowledge Management configuration."""
+        return KnowledgeConfig(
+            max_file_bytes=self.knowledge_max_file_bytes,
+            max_files_per_index=self.knowledge_max_files_per_index,
+            chunk_max_chars=self.knowledge_chunk_max_chars,
+            chunk_overlap_chars=self.knowledge_chunk_overlap_chars,
+            embedding_dimensions=self.knowledge_embedding_dimensions,
+            embedding_model=self.knowledge_embedding_model,
+            vision_model=self.knowledge_vision_model,
+            ollama_base_url=self.ollama_base_url,
+            enable_image_vision=self.knowledge_enable_image_vision,
+            enable_llm_synthesis=self.knowledge_enable_llm_synthesis,
         )
 
     def to_browser_config(self) -> BrowserConfig:

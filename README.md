@@ -63,3 +63,7 @@ uv run aura-gui
 ### Phase 8 -- Browser and Internet Automation
 
 Phase 8 adds isolated Playwright browser lifecycle management (`BrowserSessionManager`), strict HTTPS/domain-allowlist/SSRF validation (`url_security.py`), untrusted webpage data fencing (`untrusted.py`), grounded extractive summarization with verifiable citations and result verification (`research.py`), and 12 controlled `ToolCategory.WEB` tools (bringing total built-in tools to 42 across 16 wired services). See `docs/browser-automation.md` for configuration (`AURA_BROWSER_*`) and optional Playwright Chromium installation.
+
+### Phase 9A -- Personal Knowledge Management
+
+Phase 9A adds local-first Personal Knowledge Management (`aura.knowledge`) backed by SQLite WAL + FTS5 (`0003_knowledge_index`), format-aware extraction (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.json`, `.md`, `.txt`, `.py`/source code, and images), hybrid BM25 + semantic RRF retrieval, `<UNTRUSTED_DOCUMENT_DATA>` fencing, cloud privacy protection, and 9 controlled `ToolCategory.KNOWLEDGE` tools (bringing total built-in tools to 51 across 17 wired services). See `docs/knowledge-management.md` for configuration.

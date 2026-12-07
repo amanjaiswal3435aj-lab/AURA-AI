@@ -28,12 +28,14 @@ from aura.core.service_registry import ServiceRegistry
 from aura.core.session_manager import SessionManager
 from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
+from aura.knowledge.service import KnowledgeService
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
 from aura.tools.browser_automation import create_browser_tools
 from aura.tools.desktop_ops import create_desktop_ops_tools
 from aura.tools.file_management import create_file_management_tools
 from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
+from aura.tools.knowledge_management import create_knowledge_tools
 from aura.tools.registry import ToolRegistry
 from aura.tools.system_info import create_system_info_tools
 from aura.tools.windows_apps import create_windows_app_tools
@@ -180,6 +182,20 @@ class Application:
         self._lifecycle.register(self._browser_manager)
         self._registered_component_ids.add(id(self._browser_manager))
 
+        # Personal Knowledge Management service backed by local SQLite + FTS5.
+        self._knowledge_service = KnowledgeService(
+            self._database_manager,
+            settings.to_knowledge_config(),
+            approved_directories=settings.agent_approved_directories,
+            ai_manager=self._ai_manager,
+            allow_cloud_sensitive_data=settings.agent_allow_cloud_sensitive_data,
+        )
+        self._services.register_instance(KnowledgeService, self._knowledge_service)
+        self._component_service_keys.add(KnowledgeService)
+
+        self._lifecycle.register(self._knowledge_service)
+        self._registered_component_ids.add(id(self._knowledge_service))
+
         # Controlled Agent Architecture: ToolRegistry, PolicyEngine, ToolExecutor, AgentEngine.
         policy_config = settings.to_policy_config()
         self._tool_registry = ToolRegistry()
@@ -200,6 +216,8 @@ class Application:
             self._browser_manager,
             approved_directories=settings.agent_approved_directories,
         ):
+            self._tool_registry.register(tool)
+        for tool in create_knowledge_tools(self._knowledge_service):
             self._tool_registry.register(tool)
         self._services.register_instance(ToolRegistry, self._tool_registry)
 
@@ -285,6 +303,11 @@ class Application:
     def browser_manager(self) -> BrowserSessionManager:
         """Return the application's isolated Browser Session Manager."""
         return self._browser_manager
+
+    @property
+    def knowledge_service(self) -> KnowledgeService:
+        """Return the application's local Personal Knowledge Management service."""
+        return self._knowledge_service
 
     @property
     def tool_registry(self) -> ToolRegistry:

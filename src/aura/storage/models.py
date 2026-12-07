@@ -7,6 +7,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -121,3 +122,71 @@ class AuditRecordRow(Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class KnowledgeDocumentRow(Base):
+    """Persisted metadata for one indexed personal knowledge document."""
+
+    __tablename__ = "knowledge_documents"
+    __table_args__ = (
+        UniqueConstraint("file_path", name="uq_knowledge_documents_file_path"),
+        Index("ix_knowledge_documents_root_path", "root_path"),
+        Index("ix_knowledge_documents_format_kind", "format_kind"),
+        Index("ix_knowledge_documents_indexed_at", "indexed_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    root_path: Mapped[str] = mapped_column(Text, nullable=False)
+    relative_path: Mapped[str] = mapped_column(Text, nullable=False)
+    filename: Mapped[str] = mapped_column(String(260), nullable=False)
+    extension: Mapped[str] = mapped_column(String(32), nullable=False)
+    format_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    modified_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(128), nullable=False)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    author: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sheet_names_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    line_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    extraction_method: Mapped[str] = mapped_column(String(64), nullable=False)
+    warnings_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    indexed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+    chunks: Mapped[list[KnowledgeChunkRow]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class KnowledgeChunkRow(Base):
+    """One indexed, location-aware text chunk and its dense embedding vector."""
+
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_id", "chunk_index", name="uq_knowledge_chunks_doc_idx"),
+        Index("ix_knowledge_chunks_document_id", "document_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    document_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    location_label: Mapped[str] = mapped_column(String(300), nullable=False)
+    locator_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    token_estimate: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    content_sha256: Mapped[str] = mapped_column(String(128), nullable=False)
+    embedding_model: Mapped[str] = mapped_column(String(200), nullable=False)
+    embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    embedding_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+    document: Mapped[KnowledgeDocumentRow] = relationship(back_populates="chunks")
