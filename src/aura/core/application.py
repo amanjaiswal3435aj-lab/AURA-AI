@@ -46,6 +46,7 @@ from aura.voice.providers import (
     LocalTtsAdapter,
     SoundDeviceCaptureAdapter,
 )
+from aura.workflows.engine import WorkflowEngine
 
 T = TypeVar("T")
 
@@ -261,6 +262,20 @@ class Application:
         )
         self._services.register_instance(ToolExecutor, self._tool_executor)
 
+        # Phase 12B Controlled Workflow Engine (20th service) with DAG & checkpoints.
+        self._workflow_engine = WorkflowEngine(
+            db=self._database_manager,
+            tool_registry=self._tool_registry,
+            policy_engine=self._policy_engine,
+            tool_executor=self._tool_executor,
+            config=settings.to_workflow_config(),
+            approved_directories=settings.agent_approved_directories,
+        )
+        self._services.register_instance(WorkflowEngine, self._workflow_engine)
+        self._component_service_keys.add(WorkflowEngine)
+        self._lifecycle.register(self._workflow_engine)
+        self._registered_component_ids.add(id(self._workflow_engine))
+
         self._agent_engine = AgentEngine(
             executor=self._tool_executor,
             ai_manager=self._ai_manager,
@@ -341,6 +356,11 @@ class Application:
     def memory_service(self) -> MemoryService:
         """Return the application's Phase 10 controlled memory service."""
         return self._memory_service
+
+    @property
+    def workflow_engine(self) -> WorkflowEngine:
+        """Return the application's Phase 12 agentic workflow engine."""
+        return self._workflow_engine
 
     @property
     def voice_service(self) -> VoiceService:

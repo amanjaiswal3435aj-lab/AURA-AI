@@ -20,6 +20,7 @@ from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
 from aura.ui.widgets.voice_controls import VoiceBackend, VoiceControlsWidget
+from aura.ui.widgets.workflow_view import WorkflowView
 
 __all__ = [
     "ApprovalDialog",
@@ -35,6 +36,7 @@ __all__ = [
     "NotificationManager",
     "SettingsPage",
     "TaskProgressView",
+    "WorkflowView",
     "ToolHistoryView",
     "VoiceBackend",
     "VoiceControlsWidget",

@@ -115,6 +115,11 @@ class Settings(BaseSettings):
     memory_default_retrieval_limit: int = Field(default=8, ge=1, le=100)
     memory_max_export_items: int = Field(default=5000, ge=1, le=50000)
     memory_enable_auto_expiration: bool = True
+    workflow_max_steps_per_workflow: int = Field(default=30, ge=1, le=100)
+    workflow_max_retries_per_step: int = Field(default=3, ge=0, le=5)
+    workflow_require_plan_approval_for_writes: bool = True
+    workflow_large_change_step_threshold: int = Field(default=2, ge=1, le=50)
+    workflow_max_checkpoints_per_run: int = Field(default=100, ge=5, le=1000)
 
     @field_validator("data_dir")
     @classmethod
@@ -321,6 +326,18 @@ class Settings(BaseSettings):
         return AgentEngineConfig(
             use_llm_planner=self.agent_use_llm_planner,
             use_llm_synthesis=self.agent_use_llm_synthesis,
+        )
+
+    def to_workflow_config(self) -> Any:
+        """Build bounded WorkflowConfig for Phase 12 agentic workflows."""
+        from aura.workflows import WorkflowConfig
+
+        return WorkflowConfig(
+            max_steps_per_workflow=self.workflow_max_steps_per_workflow,
+            max_retries_per_step=self.workflow_max_retries_per_step,
+            require_plan_approval_for_writes=(self.workflow_require_plan_approval_for_writes),
+            large_change_step_threshold=self.workflow_large_change_step_threshold,
+            max_checkpoints_per_run=self.workflow_max_checkpoints_per_run,
         )
 
 

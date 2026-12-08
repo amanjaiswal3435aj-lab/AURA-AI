@@ -35,6 +35,7 @@ from aura.ui.widgets import (
     fetch_available_models,
     read_safe_attachment_text,
 )
+from aura.ui.widgets.workflow_view import WorkflowView
 
 __all__ = [
     "DARK_PALETTE",
@@ -58,6 +59,7 @@ __all__ = [
     "SettingsPage",
     "SystemTrayController",
     "TaskProgressView",
+    "WorkflowView",
     "ThemeManager",
     "ThemeMode",
     "ThemePalette",

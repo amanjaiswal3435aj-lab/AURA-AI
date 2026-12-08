@@ -1312,3 +1312,134 @@ class MainWindow(QMainWindow):
         self._approval_bridge.close()
         self._tray.hide()
         super().closeEvent(event)
+
+    def _connect_workflow_signals(self) -> None:
+        """Connect WorkflowView signals to workflow planning, execution, and resume handlers."""
+        if not hasattr(self, "_workflow_view"):
+            return
+        self._workflow_view.plan_requested.connect(self._on_workflow_plan_requested)
+        self._workflow_view.approve_and_run_requested.connect(
+            self._on_workflow_approve_and_run_requested
+        )
+        self._workflow_view.cancel_run_requested.connect(self._on_workflow_cancel_run_requested)
+        self._workflow_view.resume_run_requested.connect(self._on_workflow_resume_run_requested)
+        self._workflow_view.refresh_runs_requested.connect(self._on_workflow_refresh_runs_requested)
+
+    def _on_workflow_plan_requested(self, prompt: str, template_name: str) -> None:
+        """Plan a workflow from prompt/template and display its permission preview."""
+        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
+        if engine is None:
+            self._workflow_view._summary_label.setText(
+                "WorkflowEngine is not available on this application instance."
+            )
+            return
+        cleaned = prompt.strip()
+        if template_name == "python_project_scaffold":
+            project_name = cleaned or "expense_tracker"
+            request_text = (
+                f"Create a Python {project_name} project, configure it, implement the initial "
+                "application, test it, and prepare documentation."
+            )
+        elif template_name == "workspace_audit":
+            request_text = f"Audit workspace and inspect files: {cleaned or 'project files'}"
+        else:
+            if not cleaned:
+                self._workflow_view._summary_label.setText(
+                    "Enter a workflow prompt or select a template."
+                )
+                return
+            request_text = cleaned
+
+        roots = getattr(
+            getattr(getattr(self, "_application", None), "_settings", None),
+            "agent_approved_directories",
+            (),
+        )
+        root_dir = Path(roots[0]).as_posix() if roots else None
+        definition = engine.plan_from_request(request_text, root_dir=root_dir)
+        preview = engine.preview_workflow(definition)
+        self._workflow_view.set_plan_preview(definition, preview)
+
+    def _on_workflow_approve_and_run_requested(self, definition) -> None:
+        """Queue approved workflow execution through the active async bridge if available."""
+        bridge = getattr(self, "_bridge", None) or getattr(self, "_backend_bridge", None)
+        if bridge is not None and hasattr(bridge, "submit_coroutine"):
+            bridge.submit_coroutine(self._execute_workflow_from_ui(definition))
+
+    def _on_workflow_cancel_run_requested(self, run_id: str) -> None:
+        """Cancel an active workflow run if tracked by the window."""
+        cancel_events = getattr(self, "_workflow_cancel_events", None)
+        if isinstance(cancel_events, dict) and run_id in cancel_events:
+            cancel_events[run_id].set()
+            self._workflow_view._cancel_button.setEnabled(False)
+            self._workflow_view._run_status_label.setText("Status: cancelling...")
+
+    def _on_workflow_resume_run_requested(self, run_id: str) -> None:
+        """Queue resuming a workflow run from its latest checkpoint."""
+        bridge = getattr(self, "_bridge", None) or getattr(self, "_backend_bridge", None)
+        if bridge is not None and hasattr(bridge, "submit_coroutine"):
+            bridge.submit_coroutine(self._resume_workflow_from_ui(run_id))
+
+    def _on_workflow_refresh_runs_requested(self) -> None:
+        """Refresh persisted workflow runs list when engine is already started."""
+        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
+        if engine is None or not getattr(engine, "is_started", False):
+            return
+        bridge = getattr(self, "_bridge", None) or getattr(self, "_backend_bridge", None)
+        if bridge is not None and hasattr(bridge, "submit_coroutine"):
+            bridge.submit_coroutine(self._refresh_workflow_runs_from_ui())
+
+    async def _execute_workflow_from_ui(self, definition) -> None:
+        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
+        if engine is None:
+            return
+        import asyncio
+
+        run_cancel = asyncio.Event()
+        if not hasattr(self, "_workflow_cancel_events"):
+            self._workflow_cancel_events = {}
+        tracked_id = f"pending-{id(definition)}"
+        self._workflow_cancel_events[tracked_id] = run_cancel
+        self._workflow_view._active_run_id = tracked_id
+        self._workflow_view._cancel_button.setEnabled(True)
+
+        async def _on_progress(ev) -> None:
+            if ev.run_id not in self._workflow_cancel_events:
+                self._workflow_cancel_events[ev.run_id] = run_cancel
+            self._workflow_view.update_progress(ev)
+
+        try:
+            result = await engine.execute_workflow(
+                definition,
+                plan_approved=True,
+                progress_callback=_on_progress,
+                cancel_event=run_cancel,
+            )
+            self._workflow_view.set_result(result)
+            ckpt = await engine.get_latest_checkpoint(result.run_id)
+            self._workflow_view.set_checkpoint(ckpt)
+            runs = await engine.list_runs(limit=15)
+            self._workflow_view.set_runs(runs)
+        finally:
+            self._workflow_cancel_events.pop(tracked_id, None)
+
+    async def _resume_workflow_from_ui(self, run_id: str) -> None:
+        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
+        if engine is None:
+            return
+        result = await engine.resume_workflow(
+            run_id,
+            progress_callback=self._workflow_view.update_progress,
+        )
+        self._workflow_view.set_result(result)
+        ckpt = await engine.get_latest_checkpoint(result.run_id)
+        self._workflow_view.set_checkpoint(ckpt)
+        runs = await engine.list_runs(limit=15)
+        self._workflow_view.set_runs(runs)
+
+    async def _refresh_workflow_runs_from_ui(self) -> None:
+        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
+        if engine is None:
+            return
+        runs = await engine.list_runs(limit=15)
+        self._workflow_view.set_runs(runs)
