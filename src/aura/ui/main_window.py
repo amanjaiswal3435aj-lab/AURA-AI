@@ -37,6 +37,7 @@ from aura.ui.tray import SystemTrayController, create_default_aura_icon
 from aura.ui.widgets.approval_dialog import ApprovalDialog
 from aura.ui.widgets.automation_dashboard import AutomationDashboardView
 from aura.ui.widgets.chat_workspace import ChatWorkspace
+from aura.ui.widgets.integrations_view import IntegrationsView
 from aura.ui.widgets.knowledge_dashboard import KnowledgeDashboardView
 from aura.ui.widgets.memory_dashboard import MemoryDashboardView
 from aura.ui.widgets.model_selector import (
@@ -67,6 +68,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("memory", "Memory"),
     ("knowledge", "Knowledge"),
     ("automation", "Automation"),
+    ("integrations", "Integrations"),
     ("settings", "Settings"),
 )
 
@@ -181,6 +183,11 @@ class MainWindow(QMainWindow):
         return self._memory_dashboard
 
     @property
+    def integrations_view(self) -> IntegrationsView:
+        """Return the Phase 13 external integrations dashboard widget."""
+        return self._integrations_view
+
+    @property
     def knowledge_dashboard(self) -> KnowledgeDashboardView:
         """Return the KnowledgeDashboardView dashboard."""
         return self._knowledge_dashboard
@@ -246,6 +253,7 @@ class MainWindow(QMainWindow):
         self._memory_dashboard = MemoryDashboardView()
         self._knowledge_dashboard = KnowledgeDashboardView()
         self._automation_dashboard = AutomationDashboardView()
+        self._integrations_view = IntegrationsView()
         self._settings_page = SettingsPage(initial_preferences=self._preferences)
 
         chat_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -262,6 +270,7 @@ class MainWindow(QMainWindow):
             "memory": self._memory_dashboard,
             "knowledge": self._knowledge_dashboard,
             "automation": self._automation_dashboard,
+            "integrations": self._integrations_view,
             "settings": self._settings_page,
         }
 
@@ -326,6 +335,9 @@ class MainWindow(QMainWindow):
         self._memory_dashboard.memory_delete_requested.connect(self.delete_memory_item)
         self._memory_dashboard.memory_export_requested.connect(self.export_memory_items)
         self._knowledge_dashboard.refresh_requested.connect(self.refresh_knowledge_dashboard)
+        self._integrations_view.refresh_requested.connect(self.refresh_integrations_view)
+        self._integrations_view.connect_requested.connect(self.connect_integration)
+        self._integrations_view.disconnect_requested.connect(self.disconnect_integration)
         self._knowledge_dashboard.index_directory_requested.connect(
             self._on_knowledge_index_directory
         )
@@ -379,6 +391,8 @@ class MainWindow(QMainWindow):
                     self.refresh_knowledge_dashboard()
                 elif key == "automation":
                     self.refresh_automation_dashboard()
+                elif key == "integrations":
+                    self.refresh_integrations_view()
 
     def _on_toggle_theme(self) -> None:
         new_mode = self._theme_manager.toggle(target=self)
@@ -1443,3 +1457,83 @@ class MainWindow(QMainWindow):
             return
         runs = await engine.list_runs(limit=15)
         self._workflow_view.set_runs(runs)
+
+    def refresh_integrations_view(self) -> AsyncTaskHandle:
+        """Reload Phase 13 external integration connections, policies, and audits."""
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            mgr = self._bridge.application.integration_manager
+            return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            connections, policies, audits = payload
+            self._integrations_view.set_snapshot(connections, policies, audits)
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def connect_integration(
+        self,
+        provider: str,
+        account_label: str,
+        access_token: str,
+        scope_preset: str,
+    ) -> AsyncTaskHandle:
+        """Connect an external integration using least-privilege preset scopes."""
+
+        async def _connect(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            from aura.integrations import IntegrationProviderId
+
+            mgr = self._bridge.application.integration_manager
+            pid = IntegrationProviderId(provider)
+            policy = mgr.get_policy(pid)
+            if scope_preset == "all_supported":
+                scopes = (
+                    policy.read_scopes
+                    + policy.draft_scopes
+                    + policy.create_scopes
+                    + policy.send_scopes
+                )
+            elif scope_preset == "read_and_draft":
+                scopes = policy.read_scopes + policy.draft_scopes
+            else:
+                scopes = policy.read_scopes
+            mgr.connect(pid, account_label, access_token, scopes)
+            return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            connections, policies, audits = payload
+            self._integrations_view.set_snapshot(connections, policies, audits)
+
+        return self._bridge.submit(
+            _connect,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def disconnect_integration(self, provider: str) -> AsyncTaskHandle:
+        """Revoke active OAuth token and disconnect the chosen integration."""
+
+        async def _disconnect(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            from aura.integrations import IntegrationProviderId
+
+            mgr = self._bridge.application.integration_manager
+            pid = IntegrationProviderId(provider)
+            mgr.disconnect_and_revoke(pid)
+            return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            connections, policies, audits = payload
+            self._integrations_view.set_snapshot(connections, policies, audits)
+
+        return self._bridge.submit(
+            _disconnect,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )

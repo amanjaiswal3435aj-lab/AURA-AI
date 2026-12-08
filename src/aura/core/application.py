@@ -28,6 +28,7 @@ from aura.core.service_registry import ServiceRegistry
 from aura.core.session_manager import SessionManager
 from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
+from aura.integrations.service import ExternalIntegrationManager
 from aura.knowledge.service import KnowledgeService
 from aura.memory.service import MemoryService
 from aura.storage.database import DatabaseManager
@@ -36,6 +37,7 @@ from aura.tools.browser_automation import create_browser_tools
 from aura.tools.desktop_ops import create_desktop_ops_tools
 from aura.tools.file_management import create_file_management_tools
 from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
+from aura.tools.integrations import create_integration_tools
 from aura.tools.knowledge_management import create_knowledge_tools
 from aura.tools.registry import ToolRegistry
 from aura.tools.system_info import create_system_info_tools
@@ -276,6 +278,20 @@ class Application:
         self._lifecycle.register(self._workflow_engine)
         self._registered_component_ids.add(id(self._workflow_engine))
 
+        # Phase 13B External Application Integrations (21st service).
+        self._integration_manager = ExternalIntegrationManager(
+            config=settings.to_integration_config(),
+        )
+        self._services.register_instance(
+            ExternalIntegrationManager,
+            self._integration_manager,
+        )
+        self._component_service_keys.add(ExternalIntegrationManager)
+        self._lifecycle.register(self._integration_manager)
+        self._registered_component_ids.add(id(self._integration_manager))
+        for tool in create_integration_tools(self._integration_manager):
+            self._tool_registry.register(tool)
+
         self._agent_engine = AgentEngine(
             executor=self._tool_executor,
             ai_manager=self._ai_manager,
@@ -361,6 +377,11 @@ class Application:
     def workflow_engine(self) -> WorkflowEngine:
         """Return the application's Phase 12 agentic workflow engine."""
         return self._workflow_engine
+
+    @property
+    def integration_manager(self) -> ExternalIntegrationManager:
+        """Return the application's Phase 13 external integration manager."""
+        return self._integration_manager
 
     @property
     def voice_service(self) -> VoiceService:

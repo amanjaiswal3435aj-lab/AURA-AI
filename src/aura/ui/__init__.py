@@ -35,6 +35,7 @@ from aura.ui.widgets import (
     fetch_available_models,
     read_safe_attachment_text,
 )
+from aura.ui.widgets.integrations_view import IntegrationsView
 from aura.ui.widgets.workflow_view import WorkflowView
 
 __all__ = [
@@ -60,6 +61,7 @@ __all__ = [
     "SystemTrayController",
     "TaskProgressView",
     "WorkflowView",
+    "IntegrationsView",
     "ThemeManager",
     "ThemeMode",
     "ThemePalette",

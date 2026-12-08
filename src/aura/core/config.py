@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     workflow_require_plan_approval_for_writes: bool = True
     workflow_large_change_step_threshold: int = Field(default=2, ge=1, le=50)
     workflow_max_checkpoints_per_run: int = Field(default=100, ge=5, le=1000)
+    integrations_http_timeout_seconds: float = Field(default=15.0, gt=0.5, le=120.0)
+    integrations_max_audit_entries: int = Field(default=500, ge=20, le=10000)
 
     @field_validator("data_dir")
     @classmethod
@@ -338,6 +340,16 @@ class Settings(BaseSettings):
             require_plan_approval_for_writes=(self.workflow_require_plan_approval_for_writes),
             large_change_step_threshold=self.workflow_large_change_step_threshold,
             max_checkpoints_per_run=self.workflow_max_checkpoints_per_run,
+        )
+
+    def to_integration_config(self) -> Any:
+        """Build bounded IntegrationConfig for Phase 13 external integrations."""
+        from aura.integrations import IntegrationConfig
+
+        return IntegrationConfig(
+            vault_dir=self.data_dir / "integrations",
+            http_timeout_seconds=self.integrations_http_timeout_seconds,
+            max_audit_entries=self.integrations_max_audit_entries,
         )
 
 
