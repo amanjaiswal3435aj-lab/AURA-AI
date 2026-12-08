@@ -102,6 +102,19 @@ class Settings(BaseSettings):
     knowledge_vision_model: str | None = Field(default=None, max_length=200)
     knowledge_enable_image_vision: bool = False
     knowledge_enable_llm_synthesis: bool = True
+    memory_working_ttl_hours: int = Field(default=24, ge=1, le=168)
+    memory_conversation_ttl_days: int | None = Field(default=90, ge=1, le=3650)
+    memory_episodic_ttl_days: int | None = Field(default=180, ge=1, le=3650)
+    memory_semantic_ttl_days: int | None = Field(default=None, ge=1, le=3650)
+    memory_preference_ttl_days: int | None = Field(default=None, ge=1, le=3650)
+    memory_procedural_ttl_days: int | None = Field(default=None, ge=1, le=3650)
+    memory_project_ttl_days: int | None = Field(default=365, ge=1, le=3650)
+    memory_pending_review_ttl_days: int = Field(default=30, ge=1, le=365)
+    memory_min_auto_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    memory_duplicate_similarity_threshold: float = Field(default=0.82, ge=0.5, le=1.0)
+    memory_default_retrieval_limit: int = Field(default=8, ge=1, le=100)
+    memory_max_export_items: int = Field(default=5000, ge=1, le=50000)
+    memory_enable_auto_expiration: bool = True
 
     @field_validator("data_dir")
     @classmethod
@@ -241,6 +254,27 @@ class Settings(BaseSettings):
             ollama_base_url=self.ollama_base_url,
             enable_image_vision=self.knowledge_enable_image_vision,
             enable_llm_synthesis=self.knowledge_enable_llm_synthesis,
+        )
+
+    def to_memory_config(self) -> Any:
+        from aura.memory.contracts import MemoryConfig, MemoryRetentionPolicy
+
+        return MemoryConfig(
+            retention=MemoryRetentionPolicy(
+                working_ttl_hours=self.memory_working_ttl_hours,
+                conversation_ttl_days=self.memory_conversation_ttl_days,
+                episodic_ttl_days=self.memory_episodic_ttl_days,
+                semantic_ttl_days=self.memory_semantic_ttl_days,
+                preference_ttl_days=self.memory_preference_ttl_days,
+                procedural_ttl_days=self.memory_procedural_ttl_days,
+                project_ttl_days=self.memory_project_ttl_days,
+                pending_review_ttl_days=self.memory_pending_review_ttl_days,
+                min_auto_confidence=self.memory_min_auto_confidence,
+                duplicate_similarity_threshold=self.memory_duplicate_similarity_threshold,
+            ),
+            default_retrieval_limit=self.memory_default_retrieval_limit,
+            max_export_items=self.memory_max_export_items,
+            enable_auto_expiration=self.memory_enable_auto_expiration,
         )
 
     def to_browser_config(self) -> BrowserConfig:

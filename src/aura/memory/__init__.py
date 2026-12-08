@@ -1,0 +1,61 @@
+"""Phase 10 Advanced Memory Architecture package for AURA AI."""
+
+from aura.memory.contracts import (
+    MemoryApprovalStatus,
+    MemoryCategory,
+    MemoryConfig,
+    MemoryDuplicateMatch,
+    MemoryError,
+    MemoryNotFoundError,
+    MemoryOrigin,
+    MemoryProvenance,
+    MemoryRecord,
+    MemoryRetentionPolicy,
+    MemorySearchHit,
+    MemoryStats,
+    MemorySummaryResult,
+    MemoryUpdateRequest,
+    MemoryValidationError,
+    MemoryWriteAuthority,
+    MemoryWriteRequest,
+    MemoryWriteResult,
+    UnauthorizedMemoryUpdateError,
+)
+from aura.memory.scoring import (
+    compute_memory_fingerprint,
+    compute_text_similarity,
+    normalize_memory_text,
+    score_memory_record,
+    summarize_memories,
+)
+from aura.memory.service import MemoryService
+from aura.memory.store import MemoryStore
+
+__all__ = [
+    "MemoryApprovalStatus",
+    "MemoryCategory",
+    "MemoryConfig",
+    "MemoryDuplicateMatch",
+    "MemoryError",
+    "MemoryNotFoundError",
+    "MemoryOrigin",
+    "MemoryProvenance",
+    "MemoryRecord",
+    "MemoryRetentionPolicy",
+    "MemorySearchHit",
+    "MemoryService",
+    "MemoryStats",
+    "MemoryStore",
+    "MemorySummaryResult",
+    "MemoryUpdateRequest",
+    "MemoryValidationError",
+    "MemoryWriteAuthority",
+    "MemoryWriteRequest",
+    "MemoryWriteResult",
+    "UnauthorizedMemoryUpdateError",
+    "compute_memory_fingerprint",
+    "compute_text_similarity",
+    "normalize_memory_text",
+    "score_memory_record",
+    "summarize_memories",
+]

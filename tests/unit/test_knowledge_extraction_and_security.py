@@ -5,7 +5,11 @@ import zlib
 from pathlib import Path
 
 import pytest
-from docx import Document as DocxDocument
+
+try:
+    from docx import Document as DocxDocument
+except ImportError:
+    DocxDocument = None  # type: ignore[assignment,misc]
 from openpyxl import Workbook
 from pypdf import PdfWriter
 
@@ -75,6 +79,7 @@ class _FakeVisionExtractor:
         )
 
 
+@pytest.mark.skipif(DocxDocument is None, reason="python-docx/lxml unavailable")
 @pytest.mark.asyncio
 async def test_multiformat_extraction_preserves_page_sheet_section_symbol_and_line_locators(
     tmp_path: Path,

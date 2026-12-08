@@ -29,6 +29,7 @@ from aura.core.session_manager import SessionManager
 from aura.core.state import StateManager
 from aura.core.task_manager import TaskManager
 from aura.knowledge.service import KnowledgeService
+from aura.memory.service import MemoryService
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
 from aura.tools.browser_automation import create_browser_tools
@@ -202,6 +203,16 @@ class Application:
         self._lifecycle.register(self._knowledge_service)
         self._registered_component_ids.add(id(self._knowledge_service))
 
+        # Phase 10B Controlled Memory Service backed by local SQLite + FTS5.
+        self._memory_service = MemoryService(
+            self._database_manager,
+            settings.to_memory_config(),
+        )
+        self._services.register_instance(MemoryService, self._memory_service)
+        self._component_service_keys.add(MemoryService)
+        self._lifecycle.register(self._memory_service)
+        self._registered_component_ids.add(id(self._memory_service))
+
         # Phase 11 Voice Assistant (push-to-talk default; wake-word and VAD off by default).
         self._voice_service = VoiceService(
             capture_provider=SoundDeviceCaptureAdapter(),
@@ -325,6 +336,11 @@ class Application:
     def knowledge_service(self) -> KnowledgeService:
         """Return the application's local Personal Knowledge Management service."""
         return self._knowledge_service
+
+    @property
+    def memory_service(self) -> MemoryService:
+        """Return the application's Phase 10 controlled memory service."""
+        return self._memory_service
 
     @property
     def voice_service(self) -> VoiceService:

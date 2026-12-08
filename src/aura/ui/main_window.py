@@ -319,6 +319,12 @@ class MainWindow(QMainWindow):
         self._tool_history_view.refresh_requested.connect(self._on_tool_history_filter)
         self._memory_dashboard.refresh_requested.connect(self.refresh_memory_dashboard)
         self._memory_dashboard.search_requested.connect(self.search_memory_dashboard)
+        self._memory_dashboard.memory_filter_requested.connect(self.filter_memory_items)
+        self._memory_dashboard.memory_add_requested.connect(self.create_memory_item)
+        self._memory_dashboard.memory_edit_requested.connect(self.update_memory_item)
+        self._memory_dashboard.memory_review_requested.connect(self.review_memory_item)
+        self._memory_dashboard.memory_delete_requested.connect(self.delete_memory_item)
+        self._memory_dashboard.memory_export_requested.connect(self.export_memory_items)
         self._knowledge_dashboard.refresh_requested.connect(self.refresh_knowledge_dashboard)
         self._knowledge_dashboard.index_directory_requested.connect(
             self._on_knowledge_index_directory
@@ -635,16 +641,180 @@ class MainWindow(QMainWindow):
         self.refresh_tool_history(tool_name=tool_name or None, status=resolved_status)
 
     def refresh_memory_dashboard(self) -> AsyncTaskHandle:
-        """Reload conversation memory statistics and checkpoints."""
+        """Reload conversation checkpoints and Phase 10 structured memory records."""
 
-        async def _fetch(_emit: ProgressEmitter) -> tuple[ConversationRecord, ...]:
-            return await self._bridge.application.conversation_engine.list_conversations()
+        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            app = self._bridge.application
+            convs = await app.conversation_engine.list_conversations()
+            records = await app.memory_service.list_memories(limit=300)
+            stats = await app.memory_service.get_stats()
+            return convs, records, stats
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            convs, records, stats = payload
+            self._memory_dashboard.set_conversations(convs)
+            self._memory_dashboard.set_memory_snapshot(records, stats)
 
         return self._bridge.submit(
             _fetch,
-            on_succeeded=self._memory_dashboard.set_conversations,
+            on_succeeded=_apply,
             on_failed=self._show_error,
         )
+
+    def filter_memory_items(
+        self,
+        category: str = "",
+        status: str = "",
+        query: str = "",
+    ) -> AsyncTaskHandle:
+        """Filter structured memories by category, approval status, and search text."""
+        from aura.memory.contracts import MemoryApprovalStatus, MemoryCategory
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object]:
+            svc = self._bridge.application.memory_service
+            cats = (MemoryCategory(category),) if category else None
+            statuses = (MemoryApprovalStatus(status),) if status else None
+            records = await svc.list_memories(
+                categories=cats,
+                statuses=statuses,
+                limit=300,
+            )
+            q = query.strip().lower()
+            if q:
+                records = tuple(
+                    r
+                    for r in records
+                    if q in r.title.lower()
+                    or q in r.content.lower()
+                    or any(q in t.lower() for t in r.tags)
+                )
+            stats = await svc.get_stats()
+            return records, stats
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 2
+            self._memory_dashboard.set_memory_snapshot(payload[0], payload[1])
+
+        return self._bridge.submit(_fetch, on_succeeded=_apply, on_failed=self._show_error)
+
+    def create_memory_item(self, payload: dict[str, object]) -> AsyncTaskHandle:
+        """Create a user-authorized Phase 10 memory item and refresh the dashboard."""
+        from aura.memory.contracts import (
+            MemoryCategory,
+            MemoryOrigin,
+            MemoryProvenance,
+            MemoryWriteAuthority,
+            MemoryWriteRequest,
+        )
+
+        async def _create(_emit: ProgressEmitter) -> object:
+            svc = self._bridge.application.memory_service
+            tags_raw = payload.get("tags") or ()
+            tags = tuple(str(t) for t in tags_raw) if isinstance(tags_raw, (list, tuple)) else ()
+            req = MemoryWriteRequest(
+                category=MemoryCategory(str(payload["category"])),
+                title=str(payload["title"]),
+                content=str(payload["content"]),
+                origin=MemoryOrigin.EXPLICIT_USER,
+                authority=MemoryWriteAuthority.USER_DIRECT,
+                importance=float(payload.get("importance", 0.7)),
+                tags=tags,
+                project_key=(str(payload["project_key"]) if payload.get("project_key") else None),
+                provenance=MemoryProvenance(source_type="memory_dashboard_ui"),
+            )
+            return await svc.write_memory(req)
+
+        def _after(_res: object) -> None:
+            self.statusBar().showMessage("Memory saved", 3000)
+            self.refresh_memory_dashboard()
+
+        return self._bridge.submit(_create, on_succeeded=_after, on_failed=self._show_error)
+
+    def update_memory_item(self, memory_id: str, payload: dict[str, object]) -> AsyncTaskHandle:
+        """Update a memory record via user-direct authority and refresh the dashboard."""
+        from aura.memory.contracts import (
+            MemoryCategory,
+            MemoryUpdateRequest,
+            MemoryWriteAuthority,
+        )
+
+        async def _update(_emit: ProgressEmitter) -> object:
+            svc = self._bridge.application.memory_service
+            tags_raw = payload.get("tags")
+            tags = tuple(str(t) for t in tags_raw) if isinstance(tags_raw, (list, tuple)) else None
+            req = MemoryUpdateRequest(
+                authority=MemoryWriteAuthority.USER_DIRECT,
+                category=(
+                    MemoryCategory(str(payload["category"])) if payload.get("category") else None
+                ),
+                title=str(payload["title"]) if payload.get("title") else None,
+                content=str(payload["content"]) if payload.get("content") else None,
+                importance=(
+                    float(payload["importance"]) if payload.get("importance") is not None else None
+                ),
+                tags=tags,
+                project_key=(str(payload["project_key"]) if payload.get("project_key") else None),
+            )
+            return await svc.update_memory(memory_id, req)
+
+        def _after(_res: object) -> None:
+            self.statusBar().showMessage("Memory updated", 3000)
+            self.refresh_memory_dashboard()
+
+        return self._bridge.submit(_update, on_succeeded=_after, on_failed=self._show_error)
+
+    def review_memory_item(self, memory_id: str, approve: bool) -> AsyncTaskHandle:
+        """Approve or reject a pending memory record and refresh the dashboard."""
+        from aura.memory.contracts import MemoryWriteAuthority
+
+        async def _review(_emit: ProgressEmitter) -> object:
+            svc = self._bridge.application.memory_service
+            return await svc.review_memory(
+                memory_id,
+                approve=approve,
+                authority=MemoryWriteAuthority.USER_APPROVED,
+                clear_uncertainty=approve,
+            )
+
+        def _after(_res: object) -> None:
+            msg = "Memory approved" if approve else "Memory rejected"
+            self.statusBar().showMessage(msg, 3000)
+            self.refresh_memory_dashboard()
+
+        return self._bridge.submit(_review, on_succeeded=_after, on_failed=self._show_error)
+
+    def delete_memory_item(self, memory_id: str) -> AsyncTaskHandle:
+        """Permanently delete a memory record via user authority and refresh."""
+        from aura.memory.contracts import MemoryWriteAuthority
+
+        async def _delete(_emit: ProgressEmitter) -> bool:
+            return await self._bridge.application.memory_service.delete_memory(
+                memory_id,
+                authority=MemoryWriteAuthority.USER_DIRECT,
+            )
+
+        def _after(_ok: object) -> None:
+            self.statusBar().showMessage("Memory deleted", 3000)
+            self.refresh_memory_dashboard()
+
+        return self._bridge.submit(_delete, on_succeeded=_after, on_failed=self._show_error)
+
+    def export_memory_items(self, export_format: str, destination_path: str) -> AsyncTaskHandle:
+        """Export approved memories to JSON or Markdown at destination_path."""
+
+        async def _export(_emit: ProgressEmitter) -> str:
+            text = await self._bridge.application.memory_service.export_memories(
+                export_format=export_format,
+                include_pending=False,
+            )
+            Path(destination_path).write_text(text, encoding="utf-8")
+            return destination_path
+
+        def _after(saved: object) -> None:
+            self.statusBar().showMessage(f"Exported memories to {saved}", 4000)
+
+        return self._bridge.submit(_export, on_succeeded=_after, on_failed=self._show_error)
 
     def search_memory_dashboard(self, query: str) -> AsyncTaskHandle:
         """Search persisted messages and display matches in MemoryDashboardView."""
