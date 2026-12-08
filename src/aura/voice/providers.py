@@ -2,6 +2,8 @@
 
 import asyncio
 import importlib.util
+import io
+import wave
 from collections.abc import Callable, Sequence
 
 from aura.voice.contracts import AudioInputDevice, TranscriptionResult
@@ -10,6 +12,23 @@ from aura.voice.contracts import AudioInputDevice, TranscriptionResult
 def is_package_available(package_name: str) -> bool:
     """Return whether an optional third-party package can be imported."""
     return importlib.util.find_spec(package_name) is not None
+
+
+def pcm16_to_wav_buffer(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> io.BytesIO:
+    """Wrap raw 16-bit signed PCM audio bytes into an in-memory WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    buf.seek(0)
+    return buf
 
 
 class SoundDeviceCaptureAdapter:
@@ -77,7 +96,11 @@ class SoundDeviceCaptureAdapter:
         import sounddevice as sd  # type: ignore[import-not-found]
 
         def _callback(indata: object, _frames: int, _time: object, _status: object) -> None:
-            raw = getattr(indata, "tobytes", lambda: b"")()
+            raw = (
+                bytes(indata)
+                if isinstance(indata, (bytes, bytearray, memoryview))
+                else (getattr(indata, "tobytes", lambda: b"")())
+            )
             if isinstance(raw, bytes):
                 self._handle_pcm_chunk(raw)
 
@@ -121,10 +144,14 @@ class FasterWhisperSttAdapter:
         model_size: str = "base",
         device: str = "cpu",
         compute_type: str = "int8",
+        sample_rate: int = 16000,
+        channels: int = 1,
     ) -> None:
         self._model_size = model_size
         self._device = device
         self._compute_type = compute_type
+        self._sample_rate = sample_rate
+        self._channels = channels
         self._model: object | None = None
 
     @property
@@ -173,9 +200,19 @@ class FasterWhisperSttAdapter:
                 is_final=True,
             )
 
+        wav_stream = (
+            io.BytesIO(audio_bytes)
+            if audio_bytes[:4] == b"RIFF"
+            else pcm16_to_wav_buffer(
+                audio_bytes,
+                sample_rate=self._sample_rate,
+                channels=self._channels,
+            )
+        )
+
         def _run_whisper() -> str:
             transcribe_fn = model.transcribe
-            segments, _info = transcribe_fn(audio_bytes, language=language)
+            segments, _info = transcribe_fn(wav_stream, language=language)
             return " ".join(
                 str(getattr(seg, "text", "")).strip()
                 for seg in segments
@@ -192,11 +229,43 @@ class FasterWhisperSttAdapter:
         )
 
 
-class LocalTtsAdapter:
-    """Local TTS adapter using pyttsx3 when installed, with barge-in cancellation."""
+def _co_init_if_available() -> object | None:
+    """Initialize Windows COM on worker threads when comtypes or pythoncom is present."""
+    if is_package_available("comtypes"):
+        import comtypes  # type: ignore[import-not-found]
 
-    def __init__(self, voices: Sequence[str] | None = None) -> None:
+        comtypes.CoInitialize()
+        return comtypes
+    if is_package_available("pythoncom"):
+        import pythoncom  # type: ignore[import-not-found]
+
+        pythoncom.CoInitialize()
+        return pythoncom
+    return None
+
+
+def _co_uninit(com_mod: object | None) -> None:
+    if com_mod is None:
+        return
+    uninit = getattr(com_mod, "CoUninitialize", None)
+    if callable(uninit):
+        try:
+            uninit()
+        except Exception:
+            pass
+
+
+class LocalTtsAdapter:
+    """Local TTS adapter using pyttsx3 when installed, with voice selection and barge-in."""
+
+    def __init__(
+        self,
+        voices: Sequence[str] | None = None,
+        *,
+        use_system_backend: bool = True,
+    ) -> None:
         self._voices = tuple(voices) if voices else ("default", "local-sapi")
+        self._use_system_backend = bool(use_system_backend)
         self._engine: object | None = None
         self._speaking = False
         self._active_task: asyncio.Task[None] | None = None
@@ -205,7 +274,7 @@ class LocalTtsAdapter:
     def list_voices(self) -> Sequence[str]:
         if self._voices and self._voices != ("default", "local-sapi"):
             return self._voices
-        if is_package_available("pyttsx3"):
+        if self._use_system_backend and is_package_available("pyttsx3"):
             import pyttsx3  # type: ignore[import-not-found]
 
             engine = pyttsx3.init()
@@ -246,16 +315,29 @@ class LocalTtsAdapter:
         self._speaking = True
         self._active_task = asyncio.current_task()
         try:
-            if is_package_available("pyttsx3"):
+            if self._use_system_backend and is_package_available("pyttsx3"):
                 import pyttsx3  # type: ignore[import-not-found]
 
                 def _run_pyttsx3() -> None:
-                    eng = pyttsx3.init()
-                    self._engine = eng
-                    eng.setProperty("rate", rate)
-                    eng.setProperty("volume", max(0.0, min(1.0, volume)))
-                    eng.say(cleaned)
-                    eng.runAndWait()
+                    com_mod = _co_init_if_available()
+                    try:
+                        eng = pyttsx3.init()
+                        self._engine = eng
+                        if voice and voice != "default":
+                            target = voice.strip().lower()
+                            for candidate in eng.getProperty("voices") or []:
+                                cname = str(getattr(candidate, "name", "") or "").lower()
+                                cid = str(getattr(candidate, "id", "") or "").lower()
+                                if target in (cname, cid) or target in cname:
+                                    eng.setProperty("voice", candidate.id)
+                                    break
+                        eng.setProperty("rate", rate)
+                        eng.setProperty("volume", max(0.0, min(1.0, volume)))
+                        eng.say(cleaned)
+                        eng.runAndWait()
+                    finally:
+                        self._engine = None
+                        _co_uninit(com_mod)
 
                 await asyncio.to_thread(_run_pyttsx3)
             else:
