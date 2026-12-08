@@ -23,6 +23,12 @@ from aura.voice.providers import (
     SoundDeviceCaptureAdapter,
     is_package_available,
 )
+from aura.voice.vad import (
+    VadDecision,
+    VoiceActivityDetector,
+    WakeWordDetector,
+    WakeWordMatch,
+)
 
 __all__ = [
     "AudioCaptureProvider",
@@ -37,9 +43,13 @@ __all__ = [
     "SpeechToTextProvider",
     "TextToSpeechProvider",
     "TranscriptionResult",
+    "VadDecision",
+    "VoiceActivityDetector",
     "VoiceActivityState",
     "VoiceConfig",
     "VoiceService",
     "VoiceSessionSnapshot",
+    "WakeWordDetector",
+    "WakeWordMatch",
     "is_package_available",
 ]

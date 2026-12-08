@@ -39,6 +39,12 @@ from aura.tools.knowledge_management import create_knowledge_tools
 from aura.tools.registry import ToolRegistry
 from aura.tools.system_info import create_system_info_tools
 from aura.tools.windows_apps import create_windows_app_tools
+from aura.voice.engine import VoiceService
+from aura.voice.providers import (
+    FasterWhisperSttAdapter,
+    LocalTtsAdapter,
+    SoundDeviceCaptureAdapter,
+)
 
 T = TypeVar("T")
 
@@ -196,6 +202,17 @@ class Application:
         self._lifecycle.register(self._knowledge_service)
         self._registered_component_ids.add(id(self._knowledge_service))
 
+        # Phase 11 Voice Assistant (push-to-talk default; wake-word and VAD off by default).
+        self._voice_service = VoiceService(
+            capture_provider=SoundDeviceCaptureAdapter(),
+            stt_provider=FasterWhisperSttAdapter(),
+            tts_provider=LocalTtsAdapter(),
+        )
+        self._services.register_instance(VoiceService, self._voice_service)
+        self._component_service_keys.add(VoiceService)
+        self._lifecycle.register(self._voice_service)
+        self._registered_component_ids.add(id(self._voice_service))
+
         # Controlled Agent Architecture: ToolRegistry, PolicyEngine, ToolExecutor, AgentEngine.
         policy_config = settings.to_policy_config()
         self._tool_registry = ToolRegistry()
@@ -308,6 +325,11 @@ class Application:
     def knowledge_service(self) -> KnowledgeService:
         """Return the application's local Personal Knowledge Management service."""
         return self._knowledge_service
+
+    @property
+    def voice_service(self) -> VoiceService:
+        """Return the application's Phase 11 Voice Assistant service."""
+        return self._voice_service
 
     @property
     def tool_registry(self) -> ToolRegistry:

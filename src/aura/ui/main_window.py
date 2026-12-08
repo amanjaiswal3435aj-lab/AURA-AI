@@ -296,18 +296,7 @@ class MainWindow(QMainWindow):
             self._on_voice_microphone_selected
         )
         self._chat_workspace.voice_controls.voice_selected.connect(self._on_voice_selected)
-        self._chat_workspace.voice_controls.wake_word_toggled.connect(
-            self._on_voice_wake_word_toggled
-        )
-        self._chat_workspace.voice_controls.push_to_talk_pressed.connect(self._on_voice_ptt_pressed)
-        self._chat_workspace.voice_controls.push_to_talk_released.connect(
-            self._on_voice_ptt_released
-        )
-        self._chat_workspace.voice_controls.interrupt_requested.connect(self._on_voice_interrupt)
-        self._chat_workspace.voice_controls.microphone_selected.connect(
-            self._on_voice_microphone_selected
-        )
-        self._chat_workspace.voice_controls.voice_selected.connect(self._on_voice_selected)
+        self._chat_workspace.voice_controls.vad_toggled.connect(self._on_voice_vad_toggled)
         self._chat_workspace.voice_controls.wake_word_toggled.connect(
             self._on_voice_wake_word_toggled
         )
@@ -556,6 +545,7 @@ class MainWindow(QMainWindow):
         else:
             self._chat_workspace.set_messages(())
             self._chat_workspace.set_conversation_title("New Conversation")
+        self._attach_voice_service_if_available()
         self.statusBar().showMessage("Ready")
 
     def refresh_models(self, *, refresh: bool = False) -> AsyncTaskHandle:
@@ -1035,6 +1025,33 @@ class MainWindow(QMainWindow):
         app = getattr(self._bridge, "application", None)
         return getattr(app, "voice_service", None)
 
+    def _attach_voice_service_if_available(self) -> None:
+        svc = self._get_voice_service()
+        if svc is None:
+            return
+        if not self._chat_workspace.voice_controls.is_available:
+            bridge = self._bridge
+            on_err = self._show_error
+
+            class _VoiceServiceBackendAdapter:
+                def start_listening(self) -> None:
+                    svc.push_to_talk_start()
+
+                def stop_listening(self) -> None:
+                    svc.interrupt()
+
+                def speak(self, text: str) -> None:
+                    if not bridge.is_running:
+                        return
+
+                    async def _speak(_emit: ProgressEmitter) -> None:
+                        await svc.speak_response(text)
+
+                    bridge.submit(_speak, on_failed=on_err)
+
+            self._chat_workspace.voice_controls.set_backend(_VoiceServiceBackendAdapter())
+        self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
+
     def _on_voice_ptt_pressed(self) -> None:
         svc = self._get_voice_service()
         if svc is not None:
@@ -1053,7 +1070,7 @@ class MainWindow(QMainWindow):
             self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
             txt = str(getattr(res, "text", "") or "").strip()
             if txt:
-                self._chat_workspace.deliver_transcript(txt)
+                self._chat_workspace.voice_controls.deliver_transcript(txt)
 
         self._bridge.submit(_transcribe, on_succeeded=_on_done, on_failed=self._show_error)
 
@@ -1076,55 +1093,10 @@ class MainWindow(QMainWindow):
             svc.set_voice(voice_name)
             self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
 
-    def _on_voice_wake_word_toggled(self, enabled: bool) -> None:
+    def _on_voice_vad_toggled(self, enabled: bool) -> None:
         svc = self._get_voice_service()
         if svc is not None:
-            svc.set_wake_word_enabled(enabled)
-            self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
-
-    def _get_voice_service(self) -> Any:
-        app = getattr(self._bridge, "application", None)
-        return getattr(app, "voice_service", None)
-
-    def _on_voice_ptt_pressed(self) -> None:
-        svc = self._get_voice_service()
-        if svc is not None:
-            svc.push_to_talk_start()
-            self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
-
-    def _on_voice_ptt_released(self) -> None:
-        svc = self._get_voice_service()
-        if svc is None or not self._bridge.is_running:
-            return
-
-        async def _transcribe(_emit: ProgressEmitter) -> Any:
-            return await svc.push_to_talk_stop_and_transcribe()
-
-        def _on_done(res: object) -> None:
-            self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
-            txt = str(getattr(res, "text", "") or "").strip()
-            if txt:
-                self._chat_workspace.deliver_transcript(txt)
-
-        self._bridge.submit(_transcribe, on_succeeded=_on_done, on_failed=self._show_error)
-
-    def _on_voice_interrupt(self) -> None:
-        svc = self._get_voice_service()
-        if svc is not None:
-            svc.interrupt()
-            self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
-        self.cancel_active_task()
-
-    def _on_voice_microphone_selected(self, device_id: str) -> None:
-        svc = self._get_voice_service()
-        if svc is not None:
-            svc.select_microphone(device_id)
-            self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
-
-    def _on_voice_selected(self, voice_name: str) -> None:
-        svc = self._get_voice_service()
-        if svc is not None:
-            svc.set_voice(voice_name)
+            svc.set_vad_enabled(enabled)
             self._chat_workspace.voice_controls.apply_session_snapshot(svc.snapshot())
 
     def _on_voice_wake_word_toggled(self, enabled: bool) -> None:

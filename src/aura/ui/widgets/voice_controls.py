@@ -1,4 +1,4 @@
-"""Voice input and text-to-speech controls with push-to-talk and interruption."""
+"""Voice input and text-to-speech controls with push-to-talk, VAD, and interruption."""
 
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
@@ -46,6 +46,7 @@ class VoiceControlsWidget(QWidget):
     interrupt_requested = Signal()
     microphone_selected = Signal(str)
     voice_selected = Signal(str)
+    vad_toggled = Signal(bool)
     wake_word_toggled = Signal(bool)
 
     def __init__(
@@ -97,6 +98,12 @@ class VoiceControlsWidget(QWidget):
         self._voice_combo.currentIndexChanged.connect(self._on_voice_combo_changed)
         layout.addWidget(self._voice_combo)
 
+        self._vad_checkbox = QCheckBox("VAD")
+        self._vad_checkbox.setEnabled(False)
+        self._vad_checkbox.setChecked(False)
+        self._vad_checkbox.toggled.connect(self._on_vad_toggled)
+        layout.addWidget(self._vad_checkbox)
+
         self._wake_word_checkbox = QCheckBox("Wake Word")
         self._wake_word_checkbox.setEnabled(False)
         self._wake_word_checkbox.setChecked(False)
@@ -130,6 +137,11 @@ class VoiceControlsWidget(QWidget):
         return self._tts_enabled
 
     @property
+    def vad_enabled(self) -> bool:
+        """Return whether optional VAD mode is enabled."""
+        return self._vad_checkbox.isChecked()
+
+    @property
     def wake_word_enabled(self) -> bool:
         """Return whether optional wake-word listening is enabled."""
         return self._wake_word_checkbox.isChecked()
@@ -156,6 +168,8 @@ class VoiceControlsWidget(QWidget):
                 self._interrupt_button.setEnabled(False)
                 self._mic_combo.setEnabled(False)
                 self._voice_combo.setEnabled(False)
+                self._vad_checkbox.setChecked(False)
+                self._vad_checkbox.setEnabled(False)
                 self._wake_word_checkbox.setChecked(False)
                 self._wake_word_checkbox.setEnabled(False)
                 self._mic_button.setText("Mic: Unavailable")
@@ -171,6 +185,7 @@ class VoiceControlsWidget(QWidget):
             self._interrupt_button.setEnabled(True)
             self._mic_combo.setEnabled(True)
             self._voice_combo.setEnabled(True)
+            self._vad_checkbox.setEnabled(True)
             self._wake_word_checkbox.setEnabled(True)
             self._mic_button.setChecked(False)
             self._tts_button.setChecked(False)
@@ -183,7 +198,7 @@ class VoiceControlsWidget(QWidget):
             self._syncing_controls = False
 
     def apply_session_snapshot(self, snapshot: VoiceSessionSnapshot) -> None:
-        """Update UI device lists, voice selection, wake-word badge, and recording state."""
+        """Update UI device lists, voice selection, VAD/wake-word badges, and recording state."""
         self._syncing_controls = True
         try:
             if snapshot.available_microphones:
@@ -203,13 +218,19 @@ class VoiceControlsWidget(QWidget):
                 if idx_v >= 0:
                     self._voice_combo.setCurrentIndex(idx_v)
 
+            self._vad_checkbox.setChecked(snapshot.vad_enabled)
             self._wake_word_checkbox.setChecked(snapshot.wake_word_enabled)
             self._recording = snapshot.state == VoiceActivityState.RECORDING
             self._mic_button.setChecked(self._recording or self._listening)
             self._mic_button.setText("Mic: Recording" if self._recording else "Mic: Off")
 
-            wake_tag = " | Wake-word ON" if snapshot.wake_word_enabled else " | PTT"
-            self._status_label.setText(f"State: {snapshot.state.value.upper()}{wake_tag}")
+            if snapshot.wake_word_enabled:
+                mode_tag = " | Wake-word ON"
+            elif snapshot.vad_enabled:
+                mode_tag = " | VAD"
+            else:
+                mode_tag = " | PTT"
+            self._status_label.setText(f"State: {snapshot.state.value.upper()}{mode_tag}")
         finally:
             self._syncing_controls = False
 
@@ -282,6 +303,11 @@ class VoiceControlsWidget(QWidget):
         voice_name = str(self._voice_combo.itemData(index) or "")
         if voice_name:
             self.voice_selected.emit(voice_name)
+
+    def _on_vad_toggled(self, checked: bool) -> None:
+        if self._syncing_controls:
+            return
+        self.vad_toggled.emit(bool(checked))
 
     def _on_wake_word_toggled(self, checked: bool) -> None:
         if self._syncing_controls:

@@ -1,4 +1,4 @@
-"""Core Phase 11 VoiceService with push-to-talk, STT, TTS, VAD, and barge-in."""
+"""Core Phase 11 VoiceService with push-to-talk, STT, TTS, VAD, wake-word, and barge-in."""
 
 import asyncio
 import importlib.util
@@ -13,6 +13,12 @@ from aura.voice.contracts import (
     VoiceActivityState,
     VoiceConfig,
     VoiceSessionSnapshot,
+)
+from aura.voice.vad import (
+    VadDecision,
+    VoiceActivityDetector,
+    WakeWordDetector,
+    WakeWordMatch,
 )
 
 
@@ -240,7 +246,7 @@ class DefaultTextToSpeechProvider:
 
 
 class VoiceService:
-    """Coordinates push-to-talk capture, optional VAD/wake-word, STT, TTS, and barge-in."""
+    """Coordinates push-to-talk capture, VAD, opt-in wake-word, STT, TTS, and barge-in."""
 
     def __init__(
         self,
@@ -249,6 +255,8 @@ class VoiceService:
         capture_provider: AudioCaptureProvider | None = None,
         stt_provider: SpeechToTextProvider | None = None,
         tts_provider: TextToSpeechProvider | None = None,
+        vad: VoiceActivityDetector | None = None,
+        wake_word_detector: WakeWordDetector | None = None,
     ) -> None:
         self._config = config or VoiceConfig()
         # Enforce safe default: push-to-talk first; wake-word/VAD off unless explicitly enabled.
@@ -276,11 +284,40 @@ class VoiceService:
             offline=self._config.prefer_offline_stt
         )
         self._tts = tts_provider or DefaultTextToSpeechProvider()
+        self._vad = vad or VoiceActivityDetector()
+        self._wake_word_detector = wake_word_detector or WakeWordDetector(
+            wake_word=self._config.wake_word,
+            enabled=self._config.wake_word_enabled,
+        )
         self._state = VoiceActivityState.IDLE
         self._last_transcript = ""
         self._last_error: str | None = None
         self._buffered_bytes = 0
         self._chunks: list[bytes] = []
+        self._started = False
+
+    @property
+    def name(self) -> str:
+        """Return lifecycle component name for Application registration."""
+        return "voice_service"
+
+    async def start(self) -> None:
+        """Initialize lifecycle state without opening any microphone stream automatically."""
+        self._started = True
+        self._vad.reset()
+        self._state = VoiceActivityState.IDLE
+
+    async def stop(self) -> None:
+        """Interrupt active capture or TTS playback and reset state cleanly on shutdown."""
+        self.interrupt()
+        self._vad.reset()
+        self._started = False
+        self._state = VoiceActivityState.IDLE
+
+    @property
+    def is_started(self) -> bool:
+        """Return whether the voice service lifecycle component is running."""
+        return self._started
 
     @property
     def config(self) -> VoiceConfig:
@@ -296,6 +333,16 @@ class VoiceService:
     def capture_provider(self) -> AudioCaptureProvider:
         """Return the underlying audio capture provider."""
         return self._capture
+
+    @property
+    def vad_detector(self) -> VoiceActivityDetector:
+        """Return the active PCM voice activity detector."""
+        return self._vad
+
+    @property
+    def wake_word_detector(self) -> WakeWordDetector:
+        """Return the opt-in wake-word detector."""
+        return self._wake_word_detector
 
     def select_microphone(self, device_id: str | None) -> VoiceConfig:
         """Select input microphone device."""
@@ -316,9 +363,43 @@ class VoiceService:
         )
         return self._config
 
+    def set_vad_enabled(self, enabled: bool) -> VoiceConfig:
+        """Explicitly enable or disable voice activity detection."""
+        flag = bool(enabled)
+        if self._config.wake_word_enabled:
+            next_mode = CaptureMode.WAKE_WORD
+        elif flag:
+            next_mode = CaptureMode.VAD
+        else:
+            next_mode = CaptureMode.PUSH_TO_TALK
+        self._vad.reset()
+        self._config = VoiceConfig(
+            capture_mode=next_mode,
+            selected_microphone_id=self._config.selected_microphone_id,
+            stt_model=self._config.stt_model,
+            prefer_offline_stt=self._config.prefer_offline_stt,
+            tts_voice=self._config.tts_voice,
+            tts_rate=self._config.tts_rate,
+            tts_volume=self._config.tts_volume,
+            auto_speak_responses=self._config.auto_speak_responses,
+            vad_enabled=flag,
+            wake_word_enabled=self._config.wake_word_enabled,
+            wake_word=self._config.wake_word,
+            sample_rate=self._config.sample_rate,
+            channels=self._config.channels,
+        )
+        return self._config
+
     def set_wake_word_enabled(self, enabled: bool) -> VoiceConfig:
         """Explicitly enable or disable wake-word detection."""
-        next_mode = CaptureMode.WAKE_WORD if enabled else CaptureMode.PUSH_TO_TALK
+        flag = bool(enabled)
+        self._wake_word_detector.set_enabled(flag)
+        if flag:
+            next_mode = CaptureMode.WAKE_WORD
+        elif self._config.vad_enabled:
+            next_mode = CaptureMode.VAD
+        else:
+            next_mode = CaptureMode.PUSH_TO_TALK
         self._config = VoiceConfig(
             capture_mode=next_mode,
             selected_microphone_id=self._config.selected_microphone_id,
@@ -329,7 +410,7 @@ class VoiceService:
             tts_volume=self._config.tts_volume,
             auto_speak_responses=self._config.auto_speak_responses,
             vad_enabled=self._config.vad_enabled,
-            wake_word_enabled=enabled,
+            wake_word_enabled=flag,
             wake_word=self._config.wake_word,
             sample_rate=self._config.sample_rate,
             channels=self._config.channels,
@@ -355,12 +436,31 @@ class VoiceService:
         )
         return self._config
 
+    def process_vad_chunk(self, pcm_bytes: bytes) -> VadDecision:
+        """Run one PCM16 chunk through VAD and buffer audio during detected speech."""
+        decision = self._vad.process_chunk(pcm_bytes)
+        if decision.speech_started:
+            self._chunks.clear()
+            self._buffered_bytes = 0
+            self._state = VoiceActivityState.RECORDING
+        if decision.is_speech or self._vad.in_speech:
+            self._chunks.append(pcm_bytes)
+            self._buffered_bytes += len(pcm_bytes)
+        if decision.speech_ended and self._state == VoiceActivityState.RECORDING:
+            self._state = VoiceActivityState.IDLE
+        return decision
+
+    def evaluate_wake_word_transcript(self, transcript: str) -> WakeWordMatch:
+        """Check whether an utterance activates the opt-in wake word."""
+        return self._wake_word_detector.check_transcript(transcript)
+
     def push_to_talk_start(self) -> None:
         """Begin push-to-talk microphone capture and interrupt any active speech."""
         self.interrupt()
         self._chunks.clear()
         self._buffered_bytes = 0
         self._last_error = None
+        self._vad.reset()
 
         def _on_chunk(chunk: bytes) -> None:
             self._chunks.append(chunk)
@@ -443,5 +543,8 @@ class VoiceService:
             last_transcript=self._last_transcript,
             last_error=self._last_error,
             buffered_audio_bytes=self._buffered_bytes,
-            extra_flags={"push_to_talk_default": True},
+            extra_flags={
+                "push_to_talk_default": True,
+                "lifecycle_started": self._started,
+            },
         )
