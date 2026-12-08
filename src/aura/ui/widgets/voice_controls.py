@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -36,7 +38,7 @@ class VoiceBackend(Protocol):
 
 
 class VoiceControlsWidget(QWidget):
-    """Compact push-to-talk and voice playback bar with visible state and barge-in."""
+    """Compact two-row push-to-talk and voice playback bar with visible state and barge-in."""
 
     transcript_received = Signal(str)
     listening_toggled = Signal(bool)
@@ -61,58 +63,83 @@ class VoiceControlsWidget(QWidget):
         self._tts_enabled = False
         self._syncing_controls = False
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-        self._mic_button = QPushButton("Mic: Unavailable")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(6)
+
+        self._mic_button = QPushButton("Mic: Off")
         self._mic_button.setCheckable(True)
         self._mic_button.clicked.connect(self._on_mic_clicked)
-        layout.addWidget(self._mic_button)
+        action_row.addWidget(self._mic_button)
 
         self._ptt_button = QPushButton("Push to Talk")
         self._ptt_button.setEnabled(False)
         self._ptt_button.pressed.connect(self._on_ptt_pressed)
         self._ptt_button.released.connect(self._on_ptt_released)
-        layout.addWidget(self._ptt_button)
+        action_row.addWidget(self._ptt_button)
 
         self._interrupt_button = QPushButton("Stop Voice")
         self._interrupt_button.setEnabled(False)
         self._interrupt_button.clicked.connect(self._on_interrupt_clicked)
-        layout.addWidget(self._interrupt_button)
+        action_row.addWidget(self._interrupt_button)
 
-        self._tts_button = QPushButton("TTS: Unavailable")
+        self._tts_button = QPushButton("TTS: Off")
         self._tts_button.setCheckable(True)
         self._tts_button.clicked.connect(self._on_tts_clicked)
-        layout.addWidget(self._tts_button)
+        action_row.addWidget(self._tts_button)
+
+        self._status_label = QLabel("Voice disabled (Phase 11)")
+        self._status_label.setProperty("role", "muted")
+        self._status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._status_label.setMinimumWidth(60)
+        action_row.addWidget(self._status_label, 1)
+        outer.addLayout(action_row)
+
+        device_row = QHBoxLayout()
+        device_row.setContentsMargins(0, 0, 0, 0)
+        device_row.setSpacing(6)
 
         self._mic_combo = QComboBox()
         self._mic_combo.setEnabled(False)
+        self._mic_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._mic_combo.setMinimumContentsLength(10)
+        self._mic_combo.setMaximumWidth(170)
         self._mic_combo.addItem("Default Mic", "default")
         self._mic_combo.currentIndexChanged.connect(self._on_mic_combo_changed)
-        layout.addWidget(self._mic_combo)
+        device_row.addWidget(self._mic_combo)
 
         self._voice_combo = QComboBox()
         self._voice_combo.setEnabled(False)
+        self._voice_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._voice_combo.setMinimumContentsLength(10)
+        self._voice_combo.setMaximumWidth(170)
         self._voice_combo.addItem("default", "default")
         self._voice_combo.currentIndexChanged.connect(self._on_voice_combo_changed)
-        layout.addWidget(self._voice_combo)
+        device_row.addWidget(self._voice_combo)
 
         self._vad_checkbox = QCheckBox("VAD")
         self._vad_checkbox.setEnabled(False)
         self._vad_checkbox.setChecked(False)
         self._vad_checkbox.toggled.connect(self._on_vad_toggled)
-        layout.addWidget(self._vad_checkbox)
+        device_row.addWidget(self._vad_checkbox)
 
         self._wake_word_checkbox = QCheckBox("Wake Word")
         self._wake_word_checkbox.setEnabled(False)
         self._wake_word_checkbox.setChecked(False)
         self._wake_word_checkbox.toggled.connect(self._on_wake_word_toggled)
-        layout.addWidget(self._wake_word_checkbox)
-
-        self._status_label = QLabel("Voice disabled (Phase 11)")
-        self._status_label.setProperty("role", "muted")
-        layout.addWidget(self._status_label)
+        device_row.addWidget(self._wake_word_checkbox)
+        device_row.addStretch(1)
+        outer.addLayout(device_row)
 
         self.set_backend(backend)
 
@@ -209,6 +236,7 @@ class VoiceControlsWidget(QWidget):
                     idx = self._mic_combo.findData(snapshot.selected_microphone_id)
                     if idx >= 0:
                         self._mic_combo.setCurrentIndex(idx)
+                self._mic_combo.setToolTip(self._mic_combo.currentText())
 
             if snapshot.available_voices:
                 self._voice_combo.clear()
@@ -217,6 +245,7 @@ class VoiceControlsWidget(QWidget):
                 idx_v = self._voice_combo.findData(snapshot.tts_voice)
                 if idx_v >= 0:
                     self._voice_combo.setCurrentIndex(idx_v)
+                self._voice_combo.setToolTip(self._voice_combo.currentText())
 
             self._vad_checkbox.setChecked(snapshot.vad_enabled)
             self._wake_word_checkbox.setChecked(snapshot.wake_word_enabled)
@@ -230,7 +259,9 @@ class VoiceControlsWidget(QWidget):
                 mode_tag = " | VAD"
             else:
                 mode_tag = " | PTT"
-            self._status_label.setText(f"State: {snapshot.state.value.upper()}{mode_tag}")
+            status_msg = f"State: {snapshot.state.value.upper()}{mode_tag}"
+            self._status_label.setText(status_msg)
+            self._status_label.setToolTip(status_msg)
         finally:
             self._syncing_controls = False
 
@@ -252,6 +283,7 @@ class VoiceControlsWidget(QWidget):
                 idx = self._mic_combo.findData(selected_mic_id)
                 if idx >= 0:
                     self._mic_combo.setCurrentIndex(idx)
+            self._mic_combo.setToolTip(self._mic_combo.currentText())
 
             self._voice_combo.clear()
             for v in voices:
@@ -259,6 +291,7 @@ class VoiceControlsWidget(QWidget):
             idx_v = self._voice_combo.findData(selected_voice)
             if idx_v >= 0:
                 self._voice_combo.setCurrentIndex(idx_v)
+            self._voice_combo.setToolTip(self._voice_combo.currentText())
         finally:
             self._syncing_controls = False
 
@@ -293,6 +326,7 @@ class VoiceControlsWidget(QWidget):
     def _on_mic_combo_changed(self, index: int) -> None:
         if self._syncing_controls or index < 0:
             return
+        self._mic_combo.setToolTip(self._mic_combo.currentText())
         dev_id = str(self._mic_combo.itemData(index) or "")
         if dev_id:
             self.microphone_selected.emit(dev_id)
@@ -300,6 +334,7 @@ class VoiceControlsWidget(QWidget):
     def _on_voice_combo_changed(self, index: int) -> None:
         if self._syncing_controls or index < 0:
             return
+        self._voice_combo.setToolTip(self._voice_combo.currentText())
         voice_name = str(self._voice_combo.itemData(index) or "")
         if voice_name:
             self.voice_selected.emit(voice_name)

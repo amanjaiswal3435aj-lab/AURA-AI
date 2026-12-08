@@ -138,14 +138,14 @@ class ChatWorkspace(QWidget):
         self._input.submit_shortcut.connect(self._on_send_clicked)
         layout.addWidget(self._input)
 
+        self._voice_controls = VoiceControlsWidget()
+        self._voice_controls.transcript_received.connect(self._append_voice_transcript)
+        layout.addWidget(self._voice_controls)
+
         controls = QHBoxLayout()
         self._attach_button = QPushButton("Attach File")
         self._attach_button.clicked.connect(self._browse_attachment)
         controls.addWidget(self._attach_button)
-
-        self._voice_controls = VoiceControlsWidget()
-        self._voice_controls.transcript_received.connect(self._append_voice_transcript)
-        controls.addWidget(self._voice_controls)
         controls.addStretch(1)
 
         self._stop_button = QPushButton("Stop")

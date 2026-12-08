@@ -109,7 +109,18 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("AURA AI — Autonomous Utility and Reasoning Assistant")
         self.setWindowIcon(create_default_aura_icon())
-        self.resize(1220, 780)
+        screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(1160, max(760, avail.width() - 60))
+            target_h = min(760, max(540, avail.height() - 60))
+            self.resize(target_w, target_h)
+            self.move(
+                avail.x() + max(0, (avail.width() - target_w) // 2),
+                avail.y() + max(0, (avail.height() - target_h) // 2),
+            )
+        else:
+            self.resize(1160, 760)
 
         self._tray = SystemTrayController(parent=self)
         self._build_ui()
