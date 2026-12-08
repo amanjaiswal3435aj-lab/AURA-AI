@@ -60,6 +60,7 @@ from aura.ui.widgets.settings_page import (
 from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
+from aura.ui.widgets.vision_view import VisionView
 
 _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("chat", "Chat"),
@@ -69,6 +70,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("knowledge", "Knowledge"),
     ("automation", "Automation"),
     ("integrations", "Integrations"),
+    ("vision", "Vision"),
     ("settings", "Settings"),
 )
 
@@ -188,6 +190,11 @@ class MainWindow(QMainWindow):
         return self._integrations_view
 
     @property
+    def vision_view(self) -> VisionView:
+        """Return the Phase 14 multimodal intelligence dashboard widget."""
+        return self._vision_view
+
+    @property
     def knowledge_dashboard(self) -> KnowledgeDashboardView:
         """Return the KnowledgeDashboardView dashboard."""
         return self._knowledge_dashboard
@@ -254,6 +261,7 @@ class MainWindow(QMainWindow):
         self._knowledge_dashboard = KnowledgeDashboardView()
         self._automation_dashboard = AutomationDashboardView()
         self._integrations_view = IntegrationsView()
+        self._vision_view = VisionView()
         self._settings_page = SettingsPage(initial_preferences=self._preferences)
 
         chat_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -271,6 +279,7 @@ class MainWindow(QMainWindow):
             "knowledge": self._knowledge_dashboard,
             "automation": self._automation_dashboard,
             "integrations": self._integrations_view,
+            "vision": self._vision_view,
             "settings": self._settings_page,
         }
 
@@ -338,6 +347,9 @@ class MainWindow(QMainWindow):
         self._integrations_view.refresh_requested.connect(self.refresh_integrations_view)
         self._integrations_view.connect_requested.connect(self.connect_integration)
         self._integrations_view.disconnect_requested.connect(self.disconnect_integration)
+        self._vision_view.refresh_requested.connect(self.refresh_vision_view)
+        self._vision_view.analyze_requested.connect(self.analyze_multimodal_from_ui)
+        self._vision_view.approve_fix_requested.connect(self.approve_multimodal_fix)
         self._knowledge_dashboard.index_directory_requested.connect(
             self._on_knowledge_index_directory
         )
@@ -393,6 +405,8 @@ class MainWindow(QMainWindow):
                     self.refresh_automation_dashboard()
                 elif key == "integrations":
                     self.refresh_integrations_view()
+                elif key == "vision":
+                    self.refresh_vision_view()
 
     def _on_toggle_theme(self) -> None:
         new_mode = self._theme_manager.toggle(target=self)
@@ -1534,6 +1548,129 @@ class MainWindow(QMainWindow):
 
         return self._bridge.submit(
             _disconnect,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def refresh_vision_view(self) -> AsyncTaskHandle:
+        """Reload Phase 14 multimodal providers, pending fixes, and redacted audits."""
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            eng = self._bridge.application.multimodal_engine
+            return eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            providers, fixes, audits = payload
+            self._vision_view.set_snapshot(providers, fixes, audits)
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def analyze_multimodal_from_ui(
+        self,
+        task_kind: str,
+        file_path: str,
+        page_number: int,
+        prompt: str,
+        screenshot_authorized: bool,
+    ) -> AsyncTaskHandle:
+        """Run a privacy-aware multimodal task from VisionView via AsyncBackendBridge."""
+
+        async def _run(_emit: ProgressEmitter) -> tuple[object, object, object, object]:
+            from aura.multimodal import (
+                ImageSourceKind,
+                VisualTaskKind,
+                analyze_pdf_page_file,
+                load_approved_image_file,
+            )
+
+            app = self._bridge.application
+            eng = app.multimodal_engine
+            roots = app._settings.agent_approved_directories
+            kind = VisualTaskKind(task_kind)
+
+            if kind is VisualTaskKind.PDF_PAGE_ANALYSIS:
+                res = await analyze_pdf_page_file(
+                    eng,
+                    file_path,
+                    page_number,
+                    prompt=prompt,
+                    approved_directories=roots,
+                )
+            elif kind in (
+                VisualTaskKind.SCREENSHOT_UNDERSTANDING,
+                VisualTaskKind.UI_UNDERSTANDING,
+            ):
+                raw_bytes = None
+                if file_path:
+                    _, raw_bytes = load_approved_image_file(
+                        file_path,
+                        approved_directories=roots,
+                        config=eng.config,
+                        source_kind=ImageSourceKind.SCREENSHOT,
+                    )
+                res = await eng.analyze_screenshot(
+                    prompt=prompt,
+                    authorized=screenshot_authorized,
+                    screenshot_bytes=raw_bytes,
+                    task_kind=kind,
+                )
+            elif kind is VisualTaskKind.VOICE_IMAGE_WORKFLOW:
+                _, raw_bytes = load_approved_image_file(
+                    file_path,
+                    approved_directories=roots,
+                    config=eng.config,
+                    source_kind=ImageSourceKind.SCREENSHOT,
+                )
+                res = await eng.run_voice_image_workflow(
+                    voice_transcript=prompt,
+                    image_bytes=raw_bytes,
+                    source_kind=ImageSourceKind.SCREENSHOT,
+                    authorized=screenshot_authorized,
+                )
+            else:
+                res = await eng.analyze_image_file(
+                    file_path,
+                    prompt=prompt,
+                    task_kind=kind,
+                )
+            return res, eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 4
+            res, providers, fixes, audits = payload
+            self._vision_view.set_analysis_result(res)
+            self._vision_view.set_snapshot(providers, fixes, audits)
+
+        return self._bridge.submit(
+            _run,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def approve_multimodal_fix(self, action_id: str) -> AsyncTaskHandle:
+        """Approve a selected proposed multimodal fix action explicitly from the UI."""
+
+        async def _approve(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            eng = self._bridge.application.multimodal_engine
+
+            async def _confirm(fix: object) -> dict[str, object]:
+                return {"approved": True, "action_id": getattr(fix, "action_id", action_id)}
+
+            await eng.execute_proposed_fix(action_id, approved=True, executor=_confirm)
+            return eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            providers, fixes, audits = payload
+            self._vision_view.set_snapshot(providers, fixes, audits)
+
+        return self._bridge.submit(
+            _approve,
             on_succeeded=_apply,
             on_failed=self._show_error,
         )

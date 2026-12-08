@@ -616,7 +616,7 @@ async def test_application_wires_all_services_and_drains_cleanly(tmp_path: Path)
     app = Application(settings, logging.getLogger("test.aura.defect_app"))
     await app.start()
     try:
-        assert len(app.tool_registry.list_metadata()) == 61
+        assert len(app.tool_registry.list_metadata()) == 66
         assert app.tool_executor.is_shutting_down is False
     finally:
         await app.shutdown()

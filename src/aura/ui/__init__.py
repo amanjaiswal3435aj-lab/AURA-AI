@@ -36,6 +36,7 @@ from aura.ui.widgets import (
     read_safe_attachment_text,
 )
 from aura.ui.widgets.integrations_view import IntegrationsView
+from aura.ui.widgets.vision_view import VisionView
 from aura.ui.widgets.workflow_view import WorkflowView
 
 __all__ = [
@@ -62,6 +63,7 @@ __all__ = [
     "TaskProgressView",
     "WorkflowView",
     "IntegrationsView",
+    "VisionView",
     "ThemeManager",
     "ThemeMode",
     "ThemePalette",

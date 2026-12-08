@@ -122,6 +122,12 @@ class Settings(BaseSettings):
     workflow_max_checkpoints_per_run: int = Field(default=100, ge=5, le=1000)
     integrations_http_timeout_seconds: float = Field(default=15.0, gt=0.5, le=120.0)
     integrations_max_audit_entries: int = Field(default=500, ge=20, le=10000)
+    multimodal_max_image_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
+    multimodal_allow_cloud_vision: bool = False
+    multimodal_allow_cloud_for_screenshots: bool = False
+    multimodal_require_screenshot_authorization: bool = True
+    multimodal_require_approval_for_fix_actions: bool = True
+    multimodal_max_audit_entries: int = Field(default=500, ge=20, le=10000)
 
     @field_validator("data_dir")
     @classmethod
@@ -350,6 +356,19 @@ class Settings(BaseSettings):
             vault_dir=self.data_dir / "integrations",
             http_timeout_seconds=self.integrations_http_timeout_seconds,
             max_audit_entries=self.integrations_max_audit_entries,
+        )
+
+    def to_multimodal_config(self) -> Any:
+        """Build bounded MultimodalConfig for Phase 14 multimodal intelligence."""
+        from aura.multimodal import MultimodalConfig
+
+        return MultimodalConfig(
+            max_image_bytes=self.multimodal_max_image_bytes,
+            allow_cloud_vision=self.multimodal_allow_cloud_vision,
+            allow_cloud_for_screenshots=self.multimodal_allow_cloud_for_screenshots,
+            require_screenshot_authorization=self.multimodal_require_screenshot_authorization,
+            require_approval_for_fix_actions=self.multimodal_require_approval_for_fix_actions,
+            max_audit_entries=self.multimodal_max_audit_entries,
         )
 
 

@@ -20,6 +20,7 @@ from aura.ui.widgets.settings_page import DesktopPreferences, SettingsPage
 from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
+from aura.ui.widgets.vision_view import VisionView
 from aura.ui.widgets.voice_controls import VoiceBackend, VoiceControlsWidget
 from aura.ui.widgets.workflow_view import WorkflowView
 
@@ -39,6 +40,7 @@ __all__ = [
     "TaskProgressView",
     "WorkflowView",
     "IntegrationsView",
+    "VisionView",
     "ToolHistoryView",
     "VoiceBackend",
     "VoiceControlsWidget",

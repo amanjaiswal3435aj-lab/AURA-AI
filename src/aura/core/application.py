@@ -31,6 +31,7 @@ from aura.core.task_manager import TaskManager
 from aura.integrations.service import ExternalIntegrationManager
 from aura.knowledge.service import KnowledgeService
 from aura.memory.service import MemoryService
+from aura.multimodal.engine import MultimodalEngine
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
 from aura.tools.browser_automation import create_browser_tools
@@ -39,6 +40,7 @@ from aura.tools.file_management import create_file_management_tools
 from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
 from aura.tools.integrations import create_integration_tools
 from aura.tools.knowledge_management import create_knowledge_tools
+from aura.tools.multimodal import create_multimodal_tools
 from aura.tools.registry import ToolRegistry
 from aura.tools.system_info import create_system_info_tools
 from aura.tools.windows_apps import create_windows_app_tools
@@ -292,6 +294,21 @@ class Application:
         for tool in create_integration_tools(self._integration_manager):
             self._tool_registry.register(tool)
 
+        # Phase 14B Multimodal Intelligence (22nd service).
+        self._multimodal_engine = MultimodalEngine(
+            config=settings.to_multimodal_config(),
+            approved_directories=settings.agent_approved_directories,
+        )
+        self._services.register_instance(MultimodalEngine, self._multimodal_engine)
+        self._component_service_keys.add(MultimodalEngine)
+        self._lifecycle.register(self._multimodal_engine)
+        self._registered_component_ids.add(id(self._multimodal_engine))
+        for tool in create_multimodal_tools(
+            self._multimodal_engine,
+            approved_directories=settings.agent_approved_directories,
+        ):
+            self._tool_registry.register(tool)
+
         self._agent_engine = AgentEngine(
             executor=self._tool_executor,
             ai_manager=self._ai_manager,
@@ -382,6 +399,11 @@ class Application:
     def integration_manager(self) -> ExternalIntegrationManager:
         """Return the application's Phase 13 external integration manager."""
         return self._integration_manager
+
+    @property
+    def multimodal_engine(self) -> MultimodalEngine:
+        """Return the application's Phase 14 multimodal intelligence engine."""
+        return self._multimodal_engine
 
     @property
     def voice_service(self) -> VoiceService:

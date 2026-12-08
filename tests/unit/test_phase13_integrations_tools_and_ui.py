@@ -60,7 +60,7 @@ async def test_phase13c_application_registers_61_tools_and_enforces_policies(
     await app.start()
     try:
         names = {m.name for m in app.tool_registry.list_metadata()}
-        assert len(names) == 61
+        assert len(names) == 66
         for expected in (
             "integration_search_email",
             "integration_draft_email",
