@@ -14,6 +14,7 @@ from aura.core.lifecycle import LifecycleState
 from aura.core.session import SessionClosed, SessionCreated
 from aura.core.session_manager import SessionManager, SessionManagerStatus
 from aura.core.state import StateChanged, StateManager, StateManagerStatus
+from aura.core.task_manager import TaskStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,8 +198,8 @@ async def test_application_bootstrap_retries_failed_startup_cleanup(
         "configuration.start",
         "database.start",
         "database.stop",
-        "configuration.stop",
         "database.stop",
+        "configuration.stop",
     ]
 
     assert "AURA startup failed" in caplog.text
@@ -238,7 +239,12 @@ async def test_application_bootstrap_reports_shutdown_failure(
     assert exit_code == 1
     assert application.state is LifecycleState.FAILED
 
-    assert application._lifecycle.pending_cleanup_component_names == ("database",)
+    pending_names = application._lifecycle.pending_cleanup_component_names
+
+    # A failed component must remain pending together with its dependencies.
+    assert len(pending_names) > 1
+    assert "event_bus" in pending_names
+    assert pending_names[-1] == "database"
 
     assert events == [
         "database.start",
@@ -831,3 +837,155 @@ async def test_session_manager_closes_sessions_before_event_bus_shutdown(
 
     assert application.state_manager.status is StateManagerStatus.STOPPED
     assert application.event_bus.state is EventBusState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_application_factory_components_follow_dependency_lifecycle_order(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+    )
+
+    logger = logging.getLogger("aura.test.factory_dependency_order")
+    application = Application(settings, logger)
+
+    events: list[str] = []
+
+    class DependencyComponent:
+        name = "factory_dependency"
+
+        def __init__(self) -> None:
+            events.append("dependency.construct")
+
+        async def start(self) -> None:
+            events.append("dependency.start")
+
+        async def stop(self) -> None:
+            events.append("dependency.stop")
+
+    class DependentComponent:
+        name = "factory_dependent"
+
+        def __init__(self, dependency: DependencyComponent) -> None:
+            self.dependency = dependency
+            events.append("dependent.construct")
+
+        async def start(self) -> None:
+            events.append("dependent.start")
+
+        async def stop(self) -> None:
+            events.append("dependent.stop")
+
+    # Register the dependent before its dependency to test graph ordering.
+    application.register_component_factory(
+        DependentComponent,
+        DependentComponent,
+        dependencies=(DependencyComponent,),
+    )
+    application.register_component_factory(
+        DependencyComponent,
+        DependencyComponent,
+    )
+
+    await application.start()
+
+    dependency = application.resolve_service(DependencyComponent)
+    dependent = application.resolve_service(DependentComponent)
+
+    assert dependent.dependency is dependency
+
+    assert events == [
+        "dependency.construct",
+        "dependent.construct",
+        "dependency.start",
+        "dependent.start",
+    ]
+
+    await application.shutdown()
+
+    assert events == [
+        "dependency.construct",
+        "dependent.construct",
+        "dependency.start",
+        "dependent.start",
+        "dependent.stop",
+        "dependency.stop",
+    ]
+
+    assert application.state is LifecycleState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_application_shutdown_preserves_dependencies_when_task_drain_times_out(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from aura.core.event_bus import EventBusState
+    from aura.core.exceptions import LifecycleShutdownError
+    from aura.core.task_manager import TaskManager, TaskManagerStatus
+
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path,
+        task_manager_shutdown_timeout_seconds=0.05,
+    )
+
+    logger = logging.getLogger("aura.test.shutdown_under_load")
+    application = Application(settings, logger)
+
+    task_manager = application.resolve_service(TaskManager)
+
+    operation_started = asyncio.Event()
+    release_operation = asyncio.Event()
+
+    async def blocked_operation() -> str:
+        operation_started.set()
+        await release_operation.wait()
+        return "completed"
+
+    await application.start()
+
+    try:
+        task = await task_manager.submit_task(
+            "shutdown-integration",
+            blocked_operation,
+        )
+
+        await asyncio.wait_for(operation_started.wait(), timeout=2)
+
+        with pytest.raises(LifecycleShutdownError):
+            await application.shutdown()
+
+        # TaskManager must remain in STOPPING after its bounded timeout.
+        assert task_manager.status is TaskManagerStatus.STOPPING
+
+        # Dependencies must remain available while TaskManager is draining.
+        assert application.event_bus.state is EventBusState.RUNNING
+        assert application.state_manager.status is StateManagerStatus.RUNNING
+
+        # Release the task and retry the incomplete application shutdown.
+        release_operation.set()
+
+        completed = await asyncio.wait_for(
+            task_manager.wait_for_task(task.task_id),
+            timeout=2,
+        )
+
+        assert completed.status is TaskStatus.COMPLETED
+
+        await asyncio.wait_for(application.shutdown(), timeout=5)
+
+        assert task_manager.status is TaskManagerStatus.STOPPED
+        assert application.event_bus.state is EventBusState.STOPPED
+        assert application.state_manager.status is StateManagerStatus.STOPPED
+
+    finally:
+        release_operation.set()
+
+        if application.state is not LifecycleState.STOPPED:
+            await application.shutdown()

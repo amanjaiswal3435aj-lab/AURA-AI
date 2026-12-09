@@ -133,11 +133,13 @@ class LifecycleManager:
                     await component.start()
 
                 except asyncio.CancelledError as cancellation:
-                    failures, cleanup_cancellation = await self._stop_components(
-                        attempted_components
-                    )
+                    (
+                        failures,
+                        cleanup_cancellation,
+                        pending_components,
+                    ) = await self._stop_components(attempted_components)
 
-                    self._record_pending_cleanup(failures)
+                    self._record_pending_cleanup(pending_components)
                     self._active_components.clear()
                     self._state = LifecycleState.FAILED
 
@@ -149,11 +151,13 @@ class LifecycleManager:
                     raise
 
                 except Exception as error:
-                    failures, cleanup_cancellation = await self._stop_components(
-                        attempted_components
-                    )
+                    (
+                        failures,
+                        cleanup_cancellation,
+                        pending_components,
+                    ) = await self._stop_components(attempted_components)
 
-                    self._record_pending_cleanup(failures)
+                    self._record_pending_cleanup(pending_components)
                     self._active_components.clear()
                     self._state = LifecycleState.FAILED
 
@@ -210,10 +214,12 @@ class LifecycleManager:
                 else self._pending_cleanup_components
             )
 
-            failures, cleanup_cancellation = await self._stop_components(components_to_stop)
+            failures, cleanup_cancellation, pending_components = await self._stop_components(
+                components_to_stop
+            )
 
             self._active_components.clear()
-            self._record_pending_cleanup(failures)
+            self._record_pending_cleanup(pending_components)
 
             if cleanup_cancellation is not None:
                 self._state = LifecycleState.FAILED
@@ -240,41 +246,45 @@ class LifecycleManager:
     ) -> tuple[
         list[tuple[LifecycleComponent, BaseException]],
         asyncio.CancelledError | None,
+        list[LifecycleComponent],
     ]:
-        """Attempt all component stops in reverse order.
+        """Stop dependents before dependencies and preserve dependencies on failure.
 
-        Return cleanup failures in registration order so failed cleanup
-        can be retried in the correct reverse order later.
-
-        Cancellation is recorded, but remaining cleanup operations are
-        still attempted before cancellation is propagated.
+        Stop in reverse registration order. When a component fails to stop or
+        cleanup is cancelled, do not stop any earlier-registered component:
+        those components may still be required by the component being retained.
+        The returned pending list remains in registration order so a later
+        shutdown attempt retries the failed component before its dependencies.
         """
         failures: list[tuple[LifecycleComponent, BaseException]] = []
         cancellation: asyncio.CancelledError | None = None
+        pending_components: list[LifecycleComponent] = []
 
-        for component in reversed(components):
+        for index in range(len(components) - 1, -1, -1):
+            component = components[index]
+
             try:
                 await component.stop()
 
             except asyncio.CancelledError as error:
                 failures.append((component, error))
-
-                if cancellation is None:
-                    cancellation = error
+                cancellation = error
+                pending_components = list(components[: index + 1])
+                break
 
             except Exception as error:
                 failures.append((component, error))
+                pending_components = list(components[: index + 1])
+                break
 
-        failures.reverse()
-
-        return failures, cancellation
+        return failures, cancellation, pending_components
 
     def _record_pending_cleanup(
         self,
-        failures: list[tuple[LifecycleComponent, BaseException]],
+        components: list[LifecycleComponent],
     ) -> None:
-        """Remember components whose cleanup did not complete."""
-        self._pending_cleanup_components = [component for component, _ in failures]
+        """Remember the failed component and every dependency retained for safety."""
+        self._pending_cleanup_components = list(components)
 
     def _add_cleanup_notes(
         self,

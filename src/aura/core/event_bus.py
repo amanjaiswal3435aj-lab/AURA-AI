@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -58,7 +59,16 @@ class EventBus:
 
     name = "event_bus"
 
-    def __init__(self) -> None:
+    def __init__(self, *, shutdown_timeout_seconds: float = 5.0) -> None:
+        if (
+            isinstance(shutdown_timeout_seconds, bool)
+            or not isinstance(shutdown_timeout_seconds, (int, float))
+            or not math.isfinite(shutdown_timeout_seconds)
+            or shutdown_timeout_seconds <= 0
+        ):
+            raise ValueError("shutdown_timeout_seconds must be a finite positive number.")
+
+        self._shutdown_timeout_seconds = float(shutdown_timeout_seconds)
         self._state = EventBusState.CREATED
         self._subscriptions: list[_HandlerRegistration] = []
 
@@ -93,10 +103,11 @@ class EventBus:
             self._state = EventBusState.RUNNING
 
     async def stop(self) -> None:
-        """Stop accepting events and wait for active publications to finish.
+        """Stop accepting events and wait a bounded time for publications.
 
-        Repeated shutdown calls are safe. If shutdown is cancelled while
-        waiting, a later call can finish the shutdown.
+        A timeout leaves the bus in STOPPING and preserves subscriptions.
+        Active publications are not cancelled. A later call can complete
+        shutdown after the publications have drained.
         """
         current_task = asyncio.current_task()
 
@@ -121,11 +132,27 @@ class EventBus:
             elif self._state is not EventBusState.STOPPING:
                 raise EventBusStateError(f"Cannot stop event bus in '{self._state.value}' state.")
 
-        await self._drained.wait()
+        try:
+            await asyncio.wait_for(
+                self._drained.wait(),
+                timeout=self._shutdown_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise EventBusStateError(
+                "Event bus shutdown timed out after "
+                f"{self._shutdown_timeout_seconds:g} seconds with "
+                f"{self._active_publications} active publication(s). "
+                "The bus remains in STOPPING; retry shutdown after they drain."
+            ) from exc
 
         async with self._lock:
             if self._state is EventBusState.STOPPED:
                 return
+
+            if self._active_publications != 0:
+                raise EventBusStateError(
+                    "Event bus drain signal was set while publications remained active."
+                )
 
             self._subscriptions.clear()
             self._state = EventBusState.STOPPED

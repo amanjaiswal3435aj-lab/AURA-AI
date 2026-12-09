@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import math
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -84,10 +85,21 @@ class TaskManager:
         *,
         max_concurrent_tasks: int = 2,
         max_pending_tasks: int = 50,
+        shutdown_timeout_seconds: float = 10.0,
     ) -> None:
         """Initialize the manager with bounded execution capacity."""
         self._validate_limit(max_concurrent_tasks, "max_concurrent_tasks")
         self._validate_limit(max_pending_tasks, "max_pending_tasks")
+        if (
+            isinstance(shutdown_timeout_seconds, bool)
+            or not isinstance(shutdown_timeout_seconds, (int, float))
+            or not math.isfinite(shutdown_timeout_seconds)
+            or shutdown_timeout_seconds <= 0
+        ):
+            raise InvalidTaskDefinitionError(
+                "shutdown_timeout_seconds must be a finite positive number."
+            )
+        self._shutdown_timeout_seconds = float(shutdown_timeout_seconds)
 
         self._event_bus = event_bus
         self._session_manager = session_manager
@@ -103,6 +115,8 @@ class TaskManager:
 
         self._lock = asyncio.Lock()
         self._shutdown_lock = asyncio.Lock()
+        self._shutdown_task: asyncio.Task[None] | None = None
+        self._shutdown_policy: TaskShutdownPolicy | None = None
 
         self._drained = asyncio.Event()
         self._drained.set()
@@ -186,17 +200,7 @@ class TaskManager:
         *,
         policy: TaskShutdownPolicy = TaskShutdownPolicy.DRAIN,
     ) -> None:
-        """Stop accepting work and finish shutdown using the selected policy.
-
-        DRAIN waits for every accepted task to reach a terminal state.
-        CANCEL_PENDING cancels tasks that are still waiting for an execution
-        slot while allowing running operations to finish naturally.
-        CANCEL_ALL cancels both pending and running tasks.
-
-        Shutdown is serialized and retryable if its caller is cancelled. The
-        manager reaches STOPPED only after worker tasks and lifecycle-event
-        notifications have drained.
-        """
+        """Request bounded, retryable shutdown using a persistent operation."""
         if not isinstance(policy, TaskShutdownPolicy):
             raise InvalidTaskDefinitionError("Shutdown policy must be a TaskShutdownPolicy value.")
 
@@ -211,54 +215,92 @@ class TaskManager:
             )
 
         async with self._shutdown_lock:
-            async with self._lock:
-                if self._status is TaskManagerStatus.STOPPED:
-                    return
+            if self._status is TaskManagerStatus.STOPPED:
+                return
 
+            if self._shutdown_task is None:
                 if self._status is TaskManagerStatus.CREATED:
                     self._status = TaskManagerStatus.STOPPED
                     return
 
-                if self._status is TaskManagerStatus.RUNNING:
-                    self._status = TaskManagerStatus.STOPPING
-
-                elif self._status is not TaskManagerStatus.STOPPING:
+                if self._status is not TaskManagerStatus.RUNNING:
                     raise TaskManagerStateError(
-                        f"Cannot stop Task Manager in '{self._status.value}' state."
+                        f"Cannot initiate shutdown in '{self._status.value}' state."
                     )
 
-            # Wait until every accepted submission has finished publishing its
-            # TaskSubmitted event and handed its worker to the manager.
-            subscription = self._session_closed_subscription
-            if subscription is not None:
-                self._event_bus.unsubscribe(subscription.subscription_id)
-                self._session_closed_subscription = None
+                self._status = TaskManagerStatus.STOPPING
+                self._shutdown_policy = policy
+                self._shutdown_task = asyncio.create_task(
+                    self._run_shutdown(policy),
+                    name="aura-task-manager-shutdown",
+                )
+
+            elif policy is not self._shutdown_policy:
+                raise TaskManagerStateError(
+                    "A shutdown operation is already active with a different policy."
+                )
+
+            elif self._shutdown_task.done():
+                shutdown_failed = (
+                    self._shutdown_task.cancelled() or self._shutdown_task.exception() is not None
+                )
+
+                if shutdown_failed:
+                    self._shutdown_task = asyncio.create_task(
+                        self._run_shutdown(policy),
+                        name="aura-task-manager-shutdown-recovery",
+                    )
+
+            shutdown_task = self._shutdown_task
+
+        done, _ = await asyncio.wait(
+            {shutdown_task},
+            timeout=self._shutdown_timeout_seconds,
+        )
+
+        if not done:
+            raise TaskManagerStateError(
+                "Task Manager shutdown exceeded its configured timeout "
+                f"of {self._shutdown_timeout_seconds:.3f} seconds. "
+                "Shutdown continues in the background; call stop() again "
+                "with the same policy to await completion."
+            )
+
+        # Propagate any genuine shutdown failure.
+        await asyncio.shield(shutdown_task)
+
+    async def _run_shutdown(self, policy: TaskShutdownPolicy) -> None:
+        """Perform shutdown once; this task survives caller timeouts."""
+        subscription = self._session_closed_subscription
+        if subscription is not None:
+            self._event_bus.unsubscribe(subscription.subscription_id)
+            self._session_closed_subscription = None
+
+        # Wait for accepted submissions to finish publishing and registering
+        # their workers before applying the selected shutdown policy.
+        await self._drained.wait()
+
+        if policy is TaskShutdownPolicy.CANCEL_PENDING:
+            await self._cancel_pending_tasks_for_shutdown()
+        elif policy is TaskShutdownPolicy.CANCEL_ALL:
+            await self._cancel_all_tasks_for_shutdown()
+
+        while True:
             await self._drained.wait()
 
-            if policy is TaskShutdownPolicy.CANCEL_PENDING:
-                await self._cancel_pending_tasks_for_shutdown()
+            async with self._lock:
+                workers = tuple(self._workers)
 
-            elif policy is TaskShutdownPolicy.CANCEL_ALL:
-                await self._cancel_all_tasks_for_shutdown()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
 
-            # Cancellation events and worker terminal events also participate
-            # in notification tracking, so repeat until both sets are drained.
-            while True:
-                await self._drained.wait()
-
-                async with self._lock:
-                    workers = tuple(self._workers)
-
-                if workers:
-                    await asyncio.shield(asyncio.gather(*workers, return_exceptions=True))
-
-                async with self._lock:
-                    if self._active_notifications == 0 and all(
-                        worker.done() for worker in self._workers
-                    ):
-                        self._workers.clear()
-                        self._status = TaskManagerStatus.STOPPED
-                        return
+            async with self._lock:
+                if self._active_notifications == 0 and all(
+                    worker.done() for worker in self._workers
+                ):
+                    self._workers.clear()
+                    self._status = TaskManagerStatus.STOPPED
+                    return
 
     async def _cancel_pending_tasks_for_shutdown(self) -> None:
         """Atomically cancel tasks still pending when shutdown policy is applied."""

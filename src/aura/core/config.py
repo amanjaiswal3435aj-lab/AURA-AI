@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_connect_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
     ollama_read_timeout_seconds: float = Field(default=120.0, gt=0.0, le=600.0)
+    event_bus_shutdown_timeout_seconds: float = Field(default=5.0, gt=0.0, le=300.0)
+    task_manager_shutdown_timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
     ai_default_model: str | None = Field(default=None, max_length=200)
     ai_retry_max_attempts: int = Field(default=1, ge=1, le=5)
 
@@ -138,12 +140,36 @@ class Settings(BaseSettings):
     @field_validator("database_filename")
     @classmethod
     def validate_database_filename(cls, value: str) -> str:
-        """Require a plain filename confined inside data_dir without path traversal."""
+        """Require a safe plain Windows filename inside data_dir."""
         cleaned = value.strip()
+
         if not cleaned or cleaned in {".", ".."}:
             raise ValueError("database_filename must be a valid filename.")
-        if "/" in cleaned or "\\" in cleaned or Path(cleaned).name != cleaned:
+
+        if any(ord(character) < 32 for character in cleaned):
+            raise ValueError("database_filename contains control characters.")
+
+        if any(character in '<>:"/\\|?*' for character in cleaned):
+            raise ValueError("database_filename contains invalid Windows characters.")
+
+        if cleaned.endswith("."):
+            raise ValueError("database_filename must not end with a period.")
+
+        if Path(cleaned).name != cleaned:
             raise ValueError("database_filename must not contain directory separators.")
+
+        device_name = cleaned.split(".", maxsplit=1)[0].rstrip(" .").upper()
+
+        reserved_names = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+
+        reserved_names.update(f"COM{digit}" for digit in "123456789")
+        reserved_names.update(f"LPT{digit}" for digit in "123456789")
+        reserved_names.update(f"COM{digit}" for digit in "¹²³")
+        reserved_names.update(f"LPT{digit}" for digit in "¹²³")
+
+        if device_name in reserved_names:
+            raise ValueError("database_filename uses a reserved Windows device name.")
+
         return cleaned
 
     @field_validator("ai_default_model")

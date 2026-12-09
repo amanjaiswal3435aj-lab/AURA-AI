@@ -247,7 +247,7 @@ async def test_failed_startup_rollback_can_be_retried() -> None:
         await manager.start()
 
     assert len(captured.value.cleanup_errors) == 1
-    assert manager.pending_cleanup_component_names == ("database",)
+    assert manager.pending_cleanup_component_names == ("configuration", "database")
     assert manager.state is LifecycleState.FAILED
 
     database.stop_error = None
@@ -261,13 +261,13 @@ async def test_failed_startup_rollback_can_be_retried() -> None:
         "configuration.start",
         "database.start",
         "database.stop",
-        "configuration.stop",
         "database.stop",
+        "configuration.stop",
     ]
 
 
 @pytest.mark.asyncio
-async def test_shutdown_attempts_all_components_when_one_fails() -> None:
+async def test_shutdown_preserves_dependencies_when_component_stop_fails() -> None:
     manager = LifecycleManager()
     events: list[str] = []
 
@@ -288,15 +288,12 @@ async def test_shutdown_attempts_all_components_when_one_fails() -> None:
 
     assert len(captured.value.cleanup_errors) == 1
     assert captured.value.cleanup_errors[0][0] == "database"
+    assert events[-2:] == ["event_bus.stop", "database.stop"]
 
-    assert events[-3:] == [
-        "event_bus.stop",
-        "database.stop",
-        "configuration.stop",
-    ]
-
+    # Configuration is a dependency of the database and must remain available.
+    assert "configuration.stop" not in events
     assert manager.state is LifecycleState.FAILED
-    assert manager.pending_cleanup_component_names == ("database",)
+    assert manager.pending_cleanup_component_names == ("configuration", "database")
 
 
 @pytest.mark.asyncio
@@ -317,6 +314,9 @@ async def test_shutdown_failure_can_be_retried() -> None:
 
     with pytest.raises(LifecycleShutdownError):
         await manager.shutdown()
+
+    assert "configuration.stop" not in events
+    assert manager.pending_cleanup_component_names == ("configuration", "database")
 
     database.stop_error = None
 
@@ -361,7 +361,7 @@ async def test_startup_cancellation_rolls_back_attempted_components() -> None:
 
 
 @pytest.mark.asyncio
-async def test_shutdown_cancellation_does_not_skip_other_components() -> None:
+async def test_shutdown_cancellation_preserves_dependencies() -> None:
     manager = LifecycleManager()
     events: list[str] = []
 
@@ -379,11 +379,42 @@ async def test_shutdown_cancellation_does_not_skip_other_components() -> None:
     with pytest.raises(asyncio.CancelledError):
         await manager.shutdown()
 
-    assert events[-3:] == [
-        "event_bus.stop",
-        "database.stop",
-        "configuration.stop",
-    ]
+    assert events[-2:] == ["event_bus.stop", "database.stop"]
+    assert "configuration.stop" not in events
+    assert manager.pending_cleanup_component_names == ("configuration", "database")
 
     assert manager.state is LifecycleState.FAILED
-    assert manager.pending_cleanup_component_names == ("database",)
+
+
+@pytest.mark.asyncio
+async def test_startup_rollback_preserves_dependencies_when_cleanup_fails() -> None:
+    manager = LifecycleManager()
+    events: list[str] = []
+    database = FakeComponent(
+        "database",
+        events,
+        start_error=RuntimeError("Database startup failed"),
+        stop_error=RuntimeError("Database rollback failed"),
+    )
+
+    manager.register(FakeComponent("configuration", events))
+    manager.register(database)
+
+    with pytest.raises(LifecycleStartupError) as captured:
+        await manager.start()
+
+    assert captured.value.component_name == "database"
+    assert len(captured.value.cleanup_errors) == 1
+    assert events == [
+        "configuration.start",
+        "database.start",
+        "database.stop",
+    ]
+    assert manager.pending_cleanup_component_names == ("configuration", "database")
+
+    database.stop_error = None
+    await manager.shutdown()
+
+    assert events[-2:] == ["database.stop", "configuration.stop"]
+    assert manager.state is LifecycleState.STOPPED
+    assert manager.pending_cleanup_component_names == ()

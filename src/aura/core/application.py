@@ -100,7 +100,9 @@ class Application:
         self._services.register_instance(logging.Logger, logger)
 
         # The Event Bus is the first core lifecycle component.
-        self._event_bus = EventBus()
+        self._event_bus = EventBus(
+            shutdown_timeout_seconds=self._settings.event_bus_shutdown_timeout_seconds,
+        )
         self._services.register_instance(EventBus, self._event_bus)
         self._component_service_keys.add(EventBus)
 
@@ -323,7 +325,11 @@ class Application:
 
         # Task Manager starts last among core components and stops first,
         # preserving database, provider, conversation, and agent services during draining.
-        self._task_manager = TaskManager(self._event_bus, self._session_manager)
+        self._task_manager = TaskManager(
+            self._event_bus,
+            self._session_manager,
+            shutdown_timeout_seconds=(self._settings.task_manager_shutdown_timeout_seconds),
+        )
         self._services.register_instance(TaskManager, self._task_manager)
         self._component_service_keys.add(TaskManager)
 
