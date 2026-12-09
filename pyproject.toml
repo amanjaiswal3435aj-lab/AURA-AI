@@ -20,6 +20,7 @@ dependencies = [
     "pyside6==6.12.1",
     "python-docx==1.2.0",
     "sqlalchemy==2.1.9",
+    "tzdata==2026.6",
 ]
 
 [tool.setuptools]

@@ -135,12 +135,20 @@ async def test_sqlite_wal_fk_atomic_rollback_and_alembic_upgrade_downgrade_cycle
         "knowledge_chunks",
         "memory_items",
         "workflow_runs",
+        "proactive_tasks",
+        "proactive_runs",
+        "proactive_rules",
+        "proactive_notifications",
     }
     engine = create_engine(db_url, future=True)
     try:
         with engine.begin() as conn:
             alembic_cfg.attributes["connection"] = conn
             assert all_tables.issubset(set(inspect(conn).get_table_names()))
+            command.downgrade(alembic_cfg, "-1")
+            tables_after_0006 = set(inspect(conn).get_table_names())
+            assert "proactive_tasks" not in tables_after_0006
+            assert "proactive_notifications" not in tables_after_0006
             command.downgrade(alembic_cfg, "-1")
             tables_after_0005 = set(inspect(conn).get_table_names())
             assert "workflow_runs" not in tables_after_0005

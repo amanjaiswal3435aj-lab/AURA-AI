@@ -55,7 +55,7 @@ async def test_phase14c_application_registers_66_tools_and_executes_multimodal_t
     await app.start()
     try:
         names = {m.name for m in app.tool_registry.list_metadata()}
-        assert len(names) == 66
+        assert len(names) == 72
         for expected in (
             "multimodal_analyze_image",
             "multimodal_analyze_screenshot",

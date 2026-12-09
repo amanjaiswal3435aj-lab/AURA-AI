@@ -5,7 +5,7 @@ import logging
 import sys
 import traceback
 from collections.abc import Callable, Sequence
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from aura.agent.audit import AuditRepository
 from aura.agent.engine import AgentEngine
@@ -32,6 +32,7 @@ from aura.integrations.service import ExternalIntegrationManager
 from aura.knowledge.service import KnowledgeService
 from aura.memory.service import MemoryService
 from aura.multimodal.engine import MultimodalEngine
+from aura.proactive.service import ProactiveService
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
 from aura.tools.browser_automation import create_browser_tools
@@ -41,6 +42,7 @@ from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
 from aura.tools.integrations import create_integration_tools
 from aura.tools.knowledge_management import create_knowledge_tools
 from aura.tools.multimodal import create_multimodal_tools
+from aura.tools.proactive import create_proactive_tools
 from aura.tools.registry import ToolRegistry
 from aura.tools.system_info import create_system_info_tools
 from aura.tools.windows_apps import create_windows_app_tools
@@ -50,6 +52,7 @@ from aura.voice.providers import (
     LocalTtsAdapter,
     SoundDeviceCaptureAdapter,
 )
+from aura.workflows.contracts import WorkflowDefinition
 from aura.workflows.engine import WorkflowEngine
 
 T = TypeVar("T")
@@ -311,6 +314,21 @@ class Application:
         ):
             self._tool_registry.register(tool)
 
+        # Phase 15B Proactive Personal Assistant (23rd service).
+        self._proactive_service = ProactiveService(
+            db=self._database_manager,
+            config=settings.to_proactive_config(),
+            event_bus=self._event_bus,
+            approved_directories=settings.agent_approved_directories,
+            workflow_trigger=self._trigger_scheduled_workflow,
+        )
+        self._services.register_instance(ProactiveService, self._proactive_service)
+        self._component_service_keys.add(ProactiveService)
+        self._lifecycle.register(self._proactive_service)
+        self._registered_component_ids.add(id(self._proactive_service))
+        for tool in create_proactive_tools(self._proactive_service):
+            self._tool_registry.register(tool)
+
         self._agent_engine = AgentEngine(
             executor=self._tool_executor,
             ai_manager=self._ai_manager,
@@ -410,6 +428,45 @@ class Application:
     def multimodal_engine(self) -> MultimodalEngine:
         """Return the application's Phase 14 multimodal intelligence engine."""
         return self._multimodal_engine
+
+    @property
+    def proactive_service(self) -> ProactiveService:
+        """Return the application's Phase 15 proactive assistant service."""
+        return self._proactive_service
+
+    async def _trigger_scheduled_workflow(
+        self,
+        workflow_id: str,
+        parameters: dict[str, Any],
+        approved: bool,
+    ) -> dict[str, Any]:
+        """Bridge scheduled proactive tasks to WorkflowEngine."""
+        if "definition" in parameters:
+            definition = WorkflowDefinition.model_validate(parameters["definition"])
+        elif "request_text" in parameters:
+            definition = self._workflow_engine.plan_from_request(
+                str(parameters["request_text"]),
+                root_dir=str(parameters.get("root_dir", ".")),
+            )
+        else:
+            raise ValueError(
+                f"Scheduled workflow '{workflow_id}' requires "
+                "parameters['definition'] or parameters['request_text']."
+            )
+        result = await self._workflow_engine.execute_workflow(
+            definition,
+            plan_approved=approved,
+            parameters=parameters,
+        )
+        return {
+            "run_id": result.run_id,
+            "workflow_id": result.workflow_id,
+            "workflow_name": result.workflow_name,
+            "status": result.status.value,
+            "completed_steps": list(result.completed_steps),
+            "incomplete_steps": list(result.incomplete_steps),
+            "summary_text": result.summary_text,
+        }
 
     @property
     def voice_service(self) -> VoiceService:

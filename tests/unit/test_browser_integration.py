@@ -72,7 +72,7 @@ async def test_application_wires_browser_service_12_web_tools_and_default_deny_a
 
     try:
         names = {meta.name for meta in app.tool_registry.list_metadata()}
-        assert len(names) == 66
+        assert len(names) == 72
         expected_browser_tools = {
             "browser_list_tabs",
             "browser_open_tab",

@@ -130,6 +130,20 @@ class Settings(BaseSettings):
     multimodal_require_screenshot_authorization: bool = True
     multimodal_require_approval_for_fix_actions: bool = True
     multimodal_max_audit_entries: int = Field(default=500, ge=20, le=10000)
+    proactive_enabled: bool = True
+    proactive_start_background_loop: bool = False
+    proactive_poll_interval_seconds: float = Field(default=1.0, ge=0.05, le=3600.0)
+    proactive_max_concurrent_runs: int = Field(default=3, ge=1, le=20)
+    proactive_default_timezone: str = Field(
+        default="UTC", min_length=1, max_length=64
+    )
+    proactive_max_notifications_retained: int = Field(
+        default=500, ge=10, le=10000
+    )
+    proactive_require_explicit_user_configuration: bool = True
+    proactive_require_approval_for_write_scopes: bool = True
+    proactive_quiet_hours_start: str | None = None
+    proactive_quiet_hours_end: str | None = None
 
     @field_validator("data_dir")
     @classmethod
@@ -395,6 +409,27 @@ class Settings(BaseSettings):
             require_screenshot_authorization=self.multimodal_require_screenshot_authorization,
             require_approval_for_fix_actions=self.multimodal_require_approval_for_fix_actions,
             max_audit_entries=self.multimodal_max_audit_entries,
+        )
+
+    def to_proactive_config(self) -> Any:
+        """Build bounded ProactiveConfig for Phase 15 proactive assistant."""
+        from aura.proactive import ProactiveConfig
+
+        return ProactiveConfig(
+            enabled=self.proactive_enabled,
+            start_background_loop=self.proactive_start_background_loop,
+            poll_interval_seconds=self.proactive_poll_interval_seconds,
+            max_concurrent_runs=self.proactive_max_concurrent_runs,
+            default_timezone=self.proactive_default_timezone,
+            max_notifications_retained=self.proactive_max_notifications_retained,
+            require_explicit_user_configuration=(
+                self.proactive_require_explicit_user_configuration
+            ),
+            require_approval_for_write_scopes=(
+                self.proactive_require_approval_for_write_scopes
+            ),
+            quiet_hours_start=self.proactive_quiet_hours_start,
+            quiet_hours_end=self.proactive_quiet_hours_end,
         )
 
 
