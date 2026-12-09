@@ -16,6 +16,7 @@ from aura.ui.widgets.notifications import (
     NotificationItem,
     NotificationManager,
 )
+from aura.ui.widgets.proactive_view import ProactiveDashboardView
 from aura.ui.widgets.settings_page import DesktopPreferences, SettingsPage
 from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.task_progress_view import TaskProgressView
@@ -36,6 +37,7 @@ __all__ = [
     "NotificationBanner",
     "NotificationItem",
     "NotificationManager",
+    "ProactiveDashboardView",
     "SettingsPage",
     "TaskProgressView",
     "WorkflowView",

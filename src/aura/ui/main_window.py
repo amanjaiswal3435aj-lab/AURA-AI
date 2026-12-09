@@ -50,6 +50,7 @@ from aura.ui.widgets.notifications import (
     NotificationItem,
     NotificationManager,
 )
+from aura.ui.widgets.proactive_view import ProactiveDashboardView
 from aura.ui.widgets.settings_page import (
     DESKTOP_PREFERENCES_FILENAME,
     DesktopPreferences,
@@ -71,6 +72,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("automation", "Automation"),
     ("integrations", "Integrations"),
     ("vision", "Vision"),
+    ("proactive", "Proactive"),
     ("settings", "Settings"),
 )
 
@@ -195,6 +197,11 @@ class MainWindow(QMainWindow):
         return self._vision_view
 
     @property
+    def proactive_view(self) -> ProactiveDashboardView:
+        """Return the Phase 15 proactive assistant dashboard widget."""
+        return self._proactive_view
+
+    @property
     def knowledge_dashboard(self) -> KnowledgeDashboardView:
         """Return the KnowledgeDashboardView dashboard."""
         return self._knowledge_dashboard
@@ -262,6 +269,7 @@ class MainWindow(QMainWindow):
         self._automation_dashboard = AutomationDashboardView()
         self._integrations_view = IntegrationsView()
         self._vision_view = VisionView()
+        self._proactive_view = ProactiveDashboardView()
         self._settings_page = SettingsPage(initial_preferences=self._preferences)
 
         chat_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -280,6 +288,7 @@ class MainWindow(QMainWindow):
             "automation": self._automation_dashboard,
             "integrations": self._integrations_view,
             "vision": self._vision_view,
+            "proactive": self._proactive_view,
             "settings": self._settings_page,
         }
 
@@ -350,6 +359,23 @@ class MainWindow(QMainWindow):
         self._vision_view.refresh_requested.connect(self.refresh_vision_view)
         self._vision_view.analyze_requested.connect(self.analyze_multimodal_from_ui)
         self._vision_view.approve_fix_requested.connect(self.approve_multimodal_fix)
+        self._proactive_view.refresh_requested.connect(self.refresh_proactive_view)
+        self._proactive_view.scheduler_pause_requested.connect(
+            self.pause_proactive_scheduler
+        )
+        self._proactive_view.scheduler_resume_requested.connect(
+            self.resume_proactive_scheduler
+        )
+        self._proactive_view.tick_requested.connect(self.tick_proactive_scheduler)
+        self._proactive_view.schedule_task_requested.connect(
+            self.schedule_proactive_task_from_ui
+        )
+        self._proactive_view.task_action_requested.connect(
+            self.manage_proactive_task_from_ui
+        )
+        self._proactive_view.notification_action_requested.connect(
+            self.update_proactive_notification_from_ui
+        )
         self._knowledge_dashboard.index_directory_requested.connect(
             self._on_knowledge_index_directory
         )
@@ -407,6 +433,8 @@ class MainWindow(QMainWindow):
                     self.refresh_integrations_view()
                 elif key == "vision":
                     self.refresh_vision_view()
+                elif key == "proactive":
+                    self.refresh_proactive_view()
 
     def _on_toggle_theme(self) -> None:
         new_mode = self._theme_manager.toggle(target=self)
@@ -574,6 +602,9 @@ class MainWindow(QMainWindow):
             limits=limits,
         )
         self._settings_page.set_runtime_settings(settings)
+        self._proactive_view.set_default_timezone(
+            settings.proactive_default_timezone
+        )
         self._knowledge_dashboard.set_llm_synthesis_enabled(settings.knowledge_enable_llm_synthesis)
         self._knowledge_dashboard.set_privacy_posture(
             allow_cloud_sensitive_data=settings.agent_allow_cloud_sensitive_data
@@ -1671,6 +1702,234 @@ class MainWindow(QMainWindow):
 
         return self._bridge.submit(
             _approve,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def refresh_proactive_view(self) -> AsyncTaskHandle:
+        """Reload Phase 15 scheduler snapshot, scheduled tasks, and notifications."""
+
+        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            svc = self._bridge.application.proactive_service
+            snap = await svc.get_status_snapshot()
+            tasks = await svc.list_tasks(limit=200)
+            notifs = await svc.notifications.list_notifications(limit=100)
+            return snap, tasks, notifs
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            snap, tasks, notifs = payload
+            self._proactive_view.set_snapshot(snap, tasks, notifs)
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def pause_proactive_scheduler(self) -> AsyncTaskHandle:
+        """Pause the global proactive scheduler and refresh the dashboard."""
+
+        async def _pause(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            svc = self._bridge.application.proactive_service
+            svc.pause_scheduler()
+            return (
+                await svc.get_status_snapshot(),
+                await svc.list_tasks(limit=200),
+                await svc.notifications.list_notifications(limit=100),
+            )
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            self._proactive_view.set_snapshot(payload[0], payload[1], payload[2])
+            self.statusBar().showMessage("Proactive scheduler paused", 3000)
+
+        return self._bridge.submit(_pause, on_succeeded=_apply, on_failed=self._show_error)
+
+    def resume_proactive_scheduler(self) -> AsyncTaskHandle:
+        """Resume the global proactive scheduler and refresh the dashboard."""
+
+        async def _resume(_emit: ProgressEmitter) -> tuple[object, object, object]:
+            svc = self._bridge.application.proactive_service
+            svc.resume_scheduler()
+            return (
+                await svc.get_status_snapshot(),
+                await svc.list_tasks(limit=200),
+                await svc.notifications.list_notifications(limit=100),
+            )
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 3
+            self._proactive_view.set_snapshot(payload[0], payload[1], payload[2])
+            self.statusBar().showMessage("Proactive scheduler resumed", 3000)
+
+        return self._bridge.submit(
+            _resume,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def tick_proactive_scheduler(self) -> AsyncTaskHandle:
+        """Run one immediate due-task tick and refresh the proactive dashboard."""
+
+        async def _tick(_emit: ProgressEmitter) -> tuple[int, object, object, object]:
+            svc = self._bridge.application.proactive_service
+            runs = await svc.tick()
+            return (
+                len(runs),
+                await svc.get_status_snapshot(),
+                await svc.list_tasks(limit=200),
+                await svc.notifications.list_notifications(limit=100),
+            )
+
+        def _apply(payload: object) -> None:
+            assert isinstance(payload, tuple) and len(payload) == 4
+            run_count, snap, tasks, notifs = payload
+            self._proactive_view.set_snapshot(snap, tasks, notifs)
+            self.statusBar().showMessage(f"Executed {run_count} due proactive task(s)", 3000)
+
+        return self._bridge.submit(_tick, on_succeeded=_apply, on_failed=self._show_error)
+
+    def schedule_proactive_task_from_ui(self, payload: dict[str, Any]) -> AsyncTaskHandle:
+        """Create a user-configured scheduled task from ProactiveDashboardView."""
+
+        async def _schedule(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
+            from datetime import UTC, datetime, timedelta
+
+            from aura.proactive import ProactiveTaskKind, ScheduleKind, ScheduleSpec
+
+            svc = self._bridge.application.proactive_service
+            now = datetime.now(UTC)
+            title = str(payload.get("title") or "").strip()
+            task_kind = ProactiveTaskKind(str(payload["task_kind"]))
+            sched_kind = ScheduleKind(str(payload["schedule_kind"]))
+            raw_val = str(payload.get("schedule_value") or "").strip()
+            tz_name = str(payload.get("timezone") or "UTC").strip() or "UTC"
+
+            if sched_kind is ScheduleKind.ONCE:
+                mins = float(raw_val or "15")
+                spec = ScheduleSpec(
+                    kind=ScheduleKind.ONCE,
+                    timezone=tz_name,
+                    run_at=now + timedelta(minutes=max(0.0, mins)),
+                )
+            elif sched_kind is ScheduleKind.INTERVAL:
+                mins = float(raw_val or "30")
+                spec = ScheduleSpec(
+                    kind=ScheduleKind.INTERVAL,
+                    timezone=tz_name,
+                    interval_seconds=max(10, int(mins * 60)),
+                )
+            else:
+                spec = ScheduleSpec(
+                    kind=ScheduleKind.DAILY,
+                    timezone=tz_name,
+                    time_of_day=raw_val or "09:00",
+                )
+
+            rec = await svc.schedule_task(
+                title=title,
+                task_kind=task_kind,
+                schedule=spec,
+                payload={"message": title},
+                user_configured=True,
+                now=now,
+            )
+            return (
+                rec.title,
+                await svc.get_status_snapshot(),
+                await svc.list_tasks(limit=200),
+                await svc.notifications.list_notifications(limit=100),
+            )
+
+        def _apply(result: object) -> None:
+            assert isinstance(result, tuple) and len(result) == 4
+            title, snap, tasks, notifs = result
+            self._proactive_view.set_snapshot(snap, tasks, notifs)
+            self.statusBar().showMessage(f"Scheduled proactive task: {title}", 3000)
+
+        return self._bridge.submit(
+            _schedule,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def manage_proactive_task_from_ui(
+        self, task_id: str, operation: str
+    ) -> AsyncTaskHandle:
+        """Pause, resume, approve, or cancel a scheduled task from the UI."""
+
+        async def _manage(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
+            svc = self._bridge.application.proactive_service
+            if operation == "pause_task":
+                rec = await svc.pause_task(task_id)
+            elif operation == "resume_task":
+                rec = await svc.resume_task(task_id)
+            elif operation == "approve_task":
+                rec = await svc.approve_task(task_id)
+            elif operation == "cancel_task":
+                rec = await svc.cancel_task(task_id)
+            else:
+                raise ValueError(f"Unsupported proactive task operation: '{operation}'.")
+            return (
+                rec.status.value,
+                await svc.get_status_snapshot(),
+                await svc.list_tasks(limit=200),
+                await svc.notifications.list_notifications(limit=100),
+            )
+
+        def _apply(result: object) -> None:
+            assert isinstance(result, tuple) and len(result) == 4
+            new_status, snap, tasks, notifs = result
+            self._proactive_view.set_snapshot(snap, tasks, notifs)
+            self.statusBar().showMessage(f"Task updated: {new_status}", 3000)
+
+        return self._bridge.submit(
+            _manage,
+            on_succeeded=_apply,
+            on_failed=self._show_error,
+        )
+
+    def update_proactive_notification_from_ui(
+        self,
+        notification_id: str,
+        operation: str,
+        snooze_minutes: int = 15,
+    ) -> AsyncTaskHandle:
+        """Read, acknowledge, dismiss, or snooze a proactive notification."""
+
+        async def _update(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
+            from aura.proactive import NotificationStatus
+
+            svc = self._bridge.application.proactive_service
+            if operation == "snooze":
+                rec = await svc.notifications.snooze(
+                    notification_id, minutes=snooze_minutes
+                )
+            else:
+                status_map = {
+                    "read": NotificationStatus.READ,
+                    "acknowledge": NotificationStatus.ACKNOWLEDGED,
+                    "dismiss": NotificationStatus.DISMISSED,
+                }
+                rec = await svc.notifications.mark_status(
+                    notification_id, status_map[operation]
+                )
+            return (
+                rec.status.value,
+                await svc.get_status_snapshot(),
+                await svc.list_tasks(limit=200),
+                await svc.notifications.list_notifications(limit=100),
+            )
+
+        def _apply(result: object) -> None:
+            assert isinstance(result, tuple) and len(result) == 4
+            new_status, snap, tasks, notifs = result
+            self._proactive_view.set_snapshot(snap, tasks, notifs)
+            self.statusBar().showMessage(f"Notification marked {new_status}", 3000)
+
+        return self._bridge.submit(
+            _update,
             on_succeeded=_apply,
             on_failed=self._show_error,
         )
