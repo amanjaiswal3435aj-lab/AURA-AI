@@ -58,7 +58,7 @@ aura-gui = "aura.ui.runner:main"
 
 [project.optional-dependencies]
 voice = [
-    "faster-whisper>=1.2.1",
-    "pyttsx3>=2.99",
-    "sounddevice>=0.5.6",
+    "faster-whisper==1.2.1",
+    "pyttsx3==2.99",
+    "sounddevice==0.5.6",
 ]
