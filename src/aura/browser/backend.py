@@ -28,6 +28,8 @@ from aura.browser.untrusted import (
 )
 from aura.browser.url_security import (
     extract_domain,
+    host_matches_domain,
+    is_forbidden_ip_or_local_host,
     is_sensitive_form_field,
     is_url_allowed,
     validate_and_normalize_url,
@@ -178,13 +180,19 @@ class PlaywrightBrowserBackend:
                 await route.abort("blockedbyclient")
                 return
         else:
-            if url.lower().startswith(("file:", "javascript:", "ftp:")):
+            if url.lower().startswith(("file:", "javascript:", "ftp:", "vbscript:", "ws:", "wss:")):
                 await route.abort("blockedbyclient")
                 return
             host = extract_domain(url)
-            if host in {"localhost", "127.0.0.1", "::1", "169.254.169.254"}:
-                await route.abort("blockedbyclient")
-                return
+            if host:
+                forbidden, _reason = is_forbidden_ip_or_local_host(host)
+                if forbidden:
+                    await route.abort("blockedbyclient")
+                    return
+                for blocked in self._config.blocked_domains:
+                    if host_matches_domain(host, blocked):
+                        await route.abort("blockedbyclient")
+                        return
         await route.continue_()
 
     async def stop(self) -> None:
@@ -475,11 +483,35 @@ class PlaywrightBrowserBackend:
             tab_id = opened.tab_id
         _resolved_id, page = self._resolve_page(tab_id)
 
-        response = await page.context.request.get(safe_url)
+        response = await page.context.request.get(safe_url, max_redirects=0)
+        if 300 <= int(response.status) < 400:
+            raise BrowserSecurityError(
+                f"Download redirect (HTTP {response.status}) is blocked for '{safe_url}'."
+            )
+        final_url = str(getattr(response, "url", safe_url) or safe_url)
+        validate_and_normalize_url(
+            final_url,
+            allowed_domains=self._config.allowed_domains,
+            blocked_domains=self._config.blocked_domains,
+            allow_http=self._config.allow_http,
+        )
         if not response.ok:
             raise BrowserLifecycleError(
                 f"Download failed with HTTP status {response.status} for '{safe_url}'."
             )
+        headers = getattr(response, "headers", None)
+        if isinstance(headers, Mapping):
+            raw_len = headers.get("content-length") or headers.get("Content-Length")
+            if raw_len is not None:
+                try:
+                    declared_len = int(str(raw_len).strip())
+                except ValueError:
+                    declared_len = -1
+                if declared_len > max_bytes:
+                    raise BrowserSecurityError(
+                        f"Declared download size ({declared_len} bytes) exceeds "
+                        f"max_download_bytes ({max_bytes})."
+                    )
         payload = await response.body()
         if len(payload) > max_bytes:
             raise BrowserSecurityError(

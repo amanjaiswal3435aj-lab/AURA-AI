@@ -144,3 +144,124 @@ def test_policy_engine_blocks_sensitive_form_fields_even_when_form_submission_en
 
     gated = engine.evaluate(meta, {"fields": {"#search_box": "python asyncio"}})
     assert gated.decision is PolicyDecisionKind.REQUIRE_APPROVAL
+
+
+@pytest.mark.asyncio
+async def test_sec006_subresource_route_guard_blocks_ssrf_schemes_and_blocked_domains() -> None:
+    from aura.browser.backend import PlaywrightBrowserBackend
+    from aura.browser.contracts import BrowserConfig
+
+    backend = PlaywrightBrowserBackend(
+        BrowserConfig(
+            allowed_domains=frozenset({"example.com"}),
+            blocked_domains=frozenset({"tracker.example.net"}),
+        )
+    )
+
+    class _Req:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def is_navigation_request(self) -> bool:
+            return False
+
+    class _Route:
+        def __init__(self, url: str) -> None:
+            self.request = _Req(url)
+            self.aborted = False
+            self.continued = False
+
+        async def abort(self, _reason: str = "") -> None:
+            self.aborted = True
+
+        async def continue_(self) -> None:
+            self.continued = True
+
+    for blocked_url in (
+        "ws://example.com/socket",
+        "wss://example.com/socket",
+        "vbscript:msgbox(1)",
+        "https://10.0.0.5/secret.js",
+        "https://192.168.1.1/admin.png",
+        "https://172.16.0.10/api",
+        "https://0.0.0.0/status",
+        "https://[::ffff:127.0.0.1]/local",
+        "https://service.internal/data.json",
+        "https://sub.tracker.example.net/pixel.gif",
+    ):
+        route = _Route(blocked_url)
+        await backend._route_guard(route)
+        assert route.aborted is True, f"Expected subresource abort for {blocked_url}"
+
+    ok_route = _Route("https://cdn.example.com/app.js")
+    await backend._route_guard(ok_route)
+    assert ok_route.continued is True
+
+
+@pytest.mark.asyncio
+async def test_sec006_download_blocks_redirects_and_oversized_content_length(
+    tmp_path,
+) -> None:
+    from aura.browser.backend import PlaywrightBrowserBackend
+    from aura.browser.contracts import BrowserConfig, BrowserSecurityError
+
+    class _Resp:
+        def __init__(self, status: int, url: str, headers: dict[str, str]) -> None:
+            self.status = status
+            self.ok = 200 <= status < 300
+            self.url = url
+            self.headers = headers
+            self.body_called = False
+
+        async def body(self) -> bytes:
+            self.body_called = True
+            return b"x" * 10
+
+    class _ReqCtx:
+        def __init__(self, resp: _Resp) -> None:
+            self.resp = resp
+            self.last_kwargs: dict[str, object] = {}
+
+        async def get(self, _url: str, **kwargs: object) -> _Resp:
+            self.last_kwargs = kwargs
+            return self.resp
+
+    class _Page:
+        def __init__(self, resp: _Resp) -> None:
+            self.context = type("_Ctx", (), {"request": _ReqCtx(resp)})()
+
+    backend = PlaywrightBrowserBackend(BrowserConfig(allowed_domains=frozenset({"example.com"})))
+    backend._running = True
+    backend._context = object()
+
+    redir_resp = _Resp(302, "https://example.com/file.bin", {})
+    backend._pages = {"tab-1": _Page(redir_resp)}
+    backend._active_tab_id = "tab-1"
+    with pytest.raises(BrowserSecurityError, match="redirect"):
+        await backend.download_file("https://example.com/file.bin", tmp_path / "a.bin")
+    assert backend._pages["tab-1"].context.request.last_kwargs.get("max_redirects") == 0
+
+    big_resp = _Resp(200, "https://example.com/big.bin", {"Content-Length": "99999999"})
+    backend._pages = {"tab-1": _Page(big_resp)}
+    with pytest.raises(BrowserSecurityError, match="Declared download size"):
+        await backend.download_file(
+            "https://example.com/big.bin", tmp_path / "b.bin", max_bytes=1024
+        )
+    assert big_resp.body_called is False
+
+
+def test_sec006_dns_rebinding_check_rejects_private_resolution(monkeypatch) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda _host, _port: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0))],
+    )
+    ok, reason = is_url_allowed(
+        "https://example.com/page",
+        allowed_domains=("example.com",),
+        resolve_dns=True,
+    )
+    assert ok is False
+    assert "forbidden" in reason.lower()

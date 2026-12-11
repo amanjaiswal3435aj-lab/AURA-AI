@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+import socket
 from collections.abc import Iterable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -50,17 +51,42 @@ def _is_forbidden_ip_or_local_host(hostname: str) -> tuple[bool, str]:
     except ValueError:
         return False, ""
 
+    check_ip = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
     if (
-        ip_obj.is_loopback
-        or ip_obj.is_private
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
+        check_ip.is_loopback
+        or check_ip.is_private
+        or check_ip.is_link_local
+        or check_ip.is_multicast
+        or check_ip.is_reserved
+        or check_ip.is_unspecified
     ):
         return True, f"IP address '{bare_ip}' is a forbidden non-public/internal destination."
 
     return False, ""
+
+
+is_forbidden_ip_or_local_host = _is_forbidden_ip_or_local_host
+
+
+def check_resolved_host_ips(hostname: str) -> tuple[bool, str]:
+    """Resolve hostname via DNS and reject any non-public/internal IP answers."""
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError as exc:
+        return False, f"DNS resolution failed for host '{hostname}': {exc}"
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0])
+        forbidden, reason = _is_forbidden_ip_or_local_host(ip_str)
+        if forbidden:
+            return False, f"Host '{hostname}' resolved to forbidden address: {reason}"
+    return True, ""
 
 
 def host_matches_domain(hostname: str, domain_pattern: str) -> bool:
@@ -84,6 +110,7 @@ def is_url_allowed(
     allowed_domains: Iterable[str] = (),
     blocked_domains: Iterable[str] = (),
     allow_http: bool = False,
+    resolve_dns: bool = False,
 ) -> tuple[bool, str]:
     """Evaluate deterministically whether a URL is permitted by browser security policy."""
     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -139,6 +166,11 @@ def is_url_allowed(
             False,
             f"Domain '{hostname}' is not in the configured browser_allowed_domains allowlist.",
         )
+
+    if resolve_dns:
+        dns_ok, dns_reason = check_resolved_host_ips(hostname)
+        if not dns_ok:
+            return False, dns_reason
 
     return True, "URL permitted by browser policy."
 
