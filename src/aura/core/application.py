@@ -34,6 +34,7 @@ from aura.memory.service import MemoryService
 from aura.memory.tools import create_memory_tools
 from aura.multimodal.engine import MultimodalEngine
 from aura.proactive.service import ProactiveService
+from aura.skills import SkillRegistry, register_builtin_skills
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
 from aura.tools.browser_automation import create_browser_tools
@@ -262,6 +263,10 @@ class Application:
             self._tool_registry.register(tool)
         self._services.register_instance(ToolRegistry, self._tool_registry)
 
+        self._skill_registry = SkillRegistry(self._tool_registry)
+        register_builtin_skills(self._skill_registry, self._tool_registry)
+        self._services.register_instance(SkillRegistry, self._skill_registry)
+
         self._policy_engine = PolicyEngine(policy_config)
         self._services.register_instance(PolicyEngine, self._policy_engine)
 
@@ -486,6 +491,11 @@ class Application:
     def tool_registry(self) -> ToolRegistry:
         """Return the application's Tool Registry."""
         return self._tool_registry
+
+    @property
+    def skill_registry(self) -> SkillRegistry:
+        """Return the application's Phase 16 Skill Registry."""
+        return self._skill_registry
 
     @property
     def policy_engine(self) -> PolicyEngine:
