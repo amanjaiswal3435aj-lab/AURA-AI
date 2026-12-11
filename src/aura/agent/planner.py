@@ -259,21 +259,89 @@ _PROCESS_KEYWORDS: tuple[str, ...] = (
     "active processes",
 )
 
+_WINDOW_KEYWORDS: tuple[str, ...] = (
+    "list windows",
+    "open windows",
+    "active windows",
+    "show windows",
+)
+
+_INSTALLED_APPS_KEYWORDS: tuple[str, ...] = (
+    "installed apps",
+    "installed applications",
+    "discover apps",
+)
+
+_BROWSER_TABS_KEYWORDS: tuple[str, ...] = (
+    "list browser tabs",
+    "open browser tabs",
+    "show browser tabs",
+)
+
+_KNOWLEDGE_STATUS_KEYWORDS: tuple[str, ...] = (
+    "knowledge status",
+    "knowledge base status",
+    "index status",
+)
+
+_KNOWLEDGE_LIST_KEYWORDS: tuple[str, ...] = (
+    "list indexed documents",
+    "list knowledge documents",
+    "indexed documents",
+)
+
+_KNOWLEDGE_ASK_KEYWORDS: tuple[str, ...] = (
+    "ask knowledge",
+    "ask my knowledge",
+    "from my knowledge base",
+)
+
+_KNOWLEDGE_SEARCH_KEYWORDS: tuple[str, ...] = (
+    "search knowledge",
+    "search my knowledge",
+    "knowledge base",
+)
+
+_PROACTIVE_TASKS_KEYWORDS: tuple[str, ...] = (
+    "list reminders",
+    "my reminders",
+    "upcoming reminders",
+    "scheduled tasks",
+    "scheduler status",
+    "proactive tasks",
+)
+
+_PROACTIVE_NOTIFICATIONS_KEYWORDS: tuple[str, ...] = (
+    "list notifications",
+    "my notifications",
+    "unread notifications",
+    "proactive notifications",
+)
+
+_DETERMINISTIC_TOOL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("get_battery_status", _BATTERY_KEYWORDS),
+    ("get_system_info", _SYSTEM_INFO_KEYWORDS),
+    ("get_resource_usage", _RESOURCE_KEYWORDS),
+    ("get_disk_usage", _DISK_KEYWORDS),
+    ("get_network_status", _NETWORK_KEYWORDS),
+    ("list_running_processes", _PROCESS_KEYWORDS),
+    ("list_windows", _WINDOW_KEYWORDS),
+    ("discover_installed_apps", _INSTALLED_APPS_KEYWORDS),
+    ("browser_list_tabs", _BROWSER_TABS_KEYWORDS),
+    ("knowledge_status", _KNOWLEDGE_STATUS_KEYWORDS),
+    ("knowledge_list_documents", _KNOWLEDGE_LIST_KEYWORDS),
+    ("knowledge_ask", _KNOWLEDGE_ASK_KEYWORDS),
+    ("knowledge_search", _KNOWLEDGE_SEARCH_KEYWORDS),
+    ("proactive_list_tasks", _PROACTIVE_TASKS_KEYWORDS),
+    ("proactive_list_notifications", _PROACTIVE_NOTIFICATIONS_KEYWORDS),
+)
+
 
 def _infer_system_tool_name(lowered: str, tool_names: set[str]) -> str | None:
-    """Infer a read-only system status tool from natural-language hardware/status queries."""
-    if "get_battery_status" in tool_names and any(kw in lowered for kw in _BATTERY_KEYWORDS):
-        return "get_battery_status"
-    if "get_system_info" in tool_names and any(kw in lowered for kw in _SYSTEM_INFO_KEYWORDS):
-        return "get_system_info"
-    if "get_resource_usage" in tool_names and any(kw in lowered for kw in _RESOURCE_KEYWORDS):
-        return "get_resource_usage"
-    if "get_disk_usage" in tool_names and any(kw in lowered for kw in _DISK_KEYWORDS):
-        return "get_disk_usage"
-    if "get_network_status" in tool_names and any(kw in lowered for kw in _NETWORK_KEYWORDS):
-        return "get_network_status"
-    if "list_running_processes" in tool_names and any(kw in lowered for kw in _PROCESS_KEYWORDS):
-        return "list_running_processes"
+    """Infer a high-frequency read-only tool from natural-language user queries."""
+    for tool_name, keywords in _DETERMINISTIC_TOOL_RULES:
+        if tool_name in tool_names and any(kw in lowered for kw in keywords):
+            return tool_name
     return None
 
 
@@ -432,8 +500,10 @@ class PlanningEngine:
                 "properties",
                 {},
             )
-            if "query" in schema_props and goal.search_query:
-                args["query"] = goal.search_query
+            if "query" in schema_props:
+                args["query"] = goal.search_query or goal.raw_request
+            if "question" in schema_props:
+                args["question"] = goal.raw_request
             steps.append(
                 PlanStep(
                     step_id="step-1",
