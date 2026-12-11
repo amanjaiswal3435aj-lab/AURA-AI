@@ -110,12 +110,32 @@ class OllamaEmbeddingProvider:
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 20.0,
         fallback: HashedEmbeddingProvider | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        from aura.ai.providers.ollama.config import OllamaProviderConfig
+
         self._model = model
-        self._base_url = base_url.rstrip("/")
+        self._base_url = OllamaProviderConfig(base_url=base_url).base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._fallback = fallback
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
         self._dimensions = fallback.dimensions if fallback is not None else 768
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                trust_env=False,
+                follow_redirects=False,
+                transport=self._transport,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     @property
     def provider_id(self) -> str:
@@ -133,13 +153,13 @@ class OllamaEmbeddingProvider:
         if not texts:
             return []
         try:
-            async with httpx.AsyncClient(timeout=self._timeout, trust_env=False) as client:
-                response = await client.post(
-                    f"{self._base_url}/api/embed",
-                    json={"model": self._model, "input": list(texts)},
-                )
-                response.raise_for_status()
-                payload = response.json()
+            client = self._get_client()
+            response = await client.post(
+                f"{self._base_url}/api/embed",
+                json={"model": self._model, "input": list(texts)},
+            )
+            response.raise_for_status()
+            payload = response.json()
             raw_embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
             if not isinstance(raw_embeddings, list) or len(raw_embeddings) != len(texts):
                 raise ValueError("Ollama /api/embed returned malformed embeddings payload.")

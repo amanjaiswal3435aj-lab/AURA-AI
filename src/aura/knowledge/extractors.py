@@ -39,7 +39,7 @@ class ImageTextExtractor(Protocol):
 
 
 class OllamaVisionImageExtractor:
-    """Loopback-only Ollama vision adapter for local image understanding."""
+    """Loopback-only Ollama vision adapter with pooled HTTP client for local images."""
 
     def __init__(
         self,
@@ -47,10 +47,30 @@ class OllamaVisionImageExtractor:
         model: str,
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        from aura.ai.providers.ollama.config import OllamaProviderConfig
+
         self._model = model
-        self._base_url = base_url.rstrip("/")
+        self._base_url = OllamaProviderConfig(base_url=base_url).base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                trust_env=False,
+                follow_redirects=False,
+                transport=self._transport,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     async def extract_image_text(
         self,
@@ -75,10 +95,10 @@ class OllamaVisionImageExtractor:
                 }
             ],
         }
-        async with httpx.AsyncClient(timeout=self._timeout, trust_env=False) as client:
-            response = await client.post(f"{self._base_url}/api/chat", json=payload)
-            response.raise_for_status()
-            data = response.json()
+        client = self._get_client()
+        response = await client.post(f"{self._base_url}/api/chat", json=payload)
+        response.raise_for_status()
+        data = response.json()
         message = data.get("message") if isinstance(data, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():

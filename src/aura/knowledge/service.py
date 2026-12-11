@@ -117,10 +117,14 @@ class KnowledgeService:
             self._started = True
 
     async def stop(self) -> None:
-        """Stop accepting new mutations cleanly during application shutdown."""
+        """Stop accepting new mutations and close pooled HTTP clients cleanly."""
         async with self._lock:
             self._stopped = True
             self._started = False
+        for component in (self._embedder, self._image_extractor):
+            aclose = getattr(component, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     def _ensure_ready(self) -> None:
         if self._stopped:

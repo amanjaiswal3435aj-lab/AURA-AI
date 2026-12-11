@@ -242,3 +242,59 @@ def test_untrusted_document_sanitization_and_injection_fencing() -> None:
     assert fenced.startswith("<UNTRUSTED_DOCUMENT_DATA ")
     assert "&lt;/UNTRUSTED_DOCUMENT_DATA&gt;" in fenced
     assert fenced.endswith("</UNTRUSTED_DOCUMENT_DATA>")
+
+
+@pytest.mark.asyncio
+async def test_sec007_perf002_knowledge_ollama_clients_validate_loopback_and_pool(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from pydantic import ValidationError
+
+    from aura.knowledge.embeddings import OllamaEmbeddingProvider
+    from aura.knowledge.extractors import OllamaVisionImageExtractor
+
+    with pytest.raises(ValidationError):
+        OllamaEmbeddingProvider(model="nomic-embed-text", base_url="http://192.168.1.50:11434")
+    with pytest.raises(ValidationError):
+        OllamaVisionImageExtractor(model="llava", base_url="https://evil.example:11434")
+
+    def _embed_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"embeddings": [[1.0, 0.0]]})
+
+    embedder = OllamaEmbeddingProvider(
+        model="nomic-embed-text",
+        transport=httpx.MockTransport(_embed_handler),
+    )
+    try:
+        await embedder.embed_texts(["alpha"])
+        c1 = embedder._client
+        assert c1 is not None
+        assert c1._trust_env is False
+        assert c1.follow_redirects is False
+        await embedder.embed_texts(["beta"])
+        assert embedder._client is c1
+    finally:
+        await embedder.aclose()
+    assert embedder._client is None
+
+    img = tmp_path / "sample.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    def _vision_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": {"content": "diagram text"}})
+
+    extractor = OllamaVisionImageExtractor(
+        model="llava",
+        transport=httpx.MockTransport(_vision_handler),
+    )
+    try:
+        res = await extractor.extract_image_text(img, width=10, height=10)
+        assert res == ("diagram text", "ollama_vision:llava")
+        c2 = extractor._client
+        assert c2 is not None
+        assert c2._trust_env is False
+        assert c2.follow_redirects is False
+    finally:
+        await extractor.aclose()
+    assert extractor._client is None
