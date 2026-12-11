@@ -1,5 +1,6 @@
 """Phase 16 modular skills and bounded specialized agents package."""
 
+from aura.skills.builtin import build_builtin_skills, register_builtin_skills
 from aura.skills.contracts import (
     RegisteredSkillEntry,
     Skill,
@@ -30,4 +31,6 @@ __all__ = [
     "SkillPermissionDeniedError",
     "SkillRegistry",
     "SpecializedAgentSpec",
+    "build_builtin_skills",
+    "register_builtin_skills",
 ]
