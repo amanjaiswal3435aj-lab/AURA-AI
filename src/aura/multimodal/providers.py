@@ -254,3 +254,19 @@ class OpenAICompatibleVisionProvider:
             request,
             metadata={"backend": "openai_compatible_cloud", "model": self._spec.model_name},
         )
+
+
+async def close_multimodal_providers(router: object) -> None:
+    """Close pooled HTTP clients across multimodal providers if present."""
+    for attr in ("_providers", "_provider_map", "providers"):
+        collection = getattr(router, attr, None)
+        if isinstance(collection, dict):
+            items = collection.values()
+        elif isinstance(collection, (list, tuple, set)):
+            items = collection
+        else:
+            continue
+        for item in items:
+            aclose = getattr(item, "aclose", None)
+            if callable(aclose):
+                await aclose()

@@ -81,6 +81,9 @@ class MultimodalEngine:
         self._started = True
 
     async def stop(self) -> None:
+        from aura.multimodal.providers import close_multimodal_providers
+
+        await close_multimodal_providers(getattr(self, "_router", None))
         """Stop the multimodal service cleanly."""
         self._started = False
 
