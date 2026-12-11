@@ -37,6 +37,11 @@ class VoiceBackend(Protocol):
         ...
 
 
+def _format_single_line_label(raw: str) -> str:
+    cleaned = " ".join(part.strip() for part in str(raw or "").splitlines() if part.strip())
+    return " ".join(cleaned.split())
+
+
 class VoiceControlsWidget(QWidget):
     """Compact two-row push-to-talk and voice playback bar with visible state and barge-in."""
 
@@ -107,11 +112,12 @@ class VoiceControlsWidget(QWidget):
 
         self._mic_combo = QComboBox()
         self._mic_combo.setEnabled(False)
-        self._mic_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._mic_combo.setMinimumContentsLength(10)
-        self._mic_combo.setMaximumWidth(170)
+        self._mic_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._mic_combo.setMinimumWidth(260)
+        self._mic_combo.setMaximumWidth(420)
+        if self._mic_combo.view() is not None:
+            self._mic_combo.view().setMinimumWidth(420)
+            self._mic_combo.view().setWordWrap(False)
         self._mic_combo.addItem("Default Mic", "default")
         self._mic_combo.currentIndexChanged.connect(self._on_mic_combo_changed)
         device_row.addWidget(self._mic_combo)
@@ -230,8 +236,14 @@ class VoiceControlsWidget(QWidget):
         try:
             if snapshot.available_microphones:
                 self._mic_combo.clear()
+                max_len = len("Default Mic")
                 for mic in snapshot.available_microphones:
-                    self._mic_combo.addItem(mic.name, mic.device_id)
+                    label = _format_single_line_label(mic.name)
+                    max_len = max(max_len, len(label))
+                    self._mic_combo.addItem(label, mic.device_id)
+                if self._mic_combo.view() is not None:
+                    popup_w = max(420, min(720, max_len * 8 + 48))
+                    self._mic_combo.view().setMinimumWidth(popup_w)
                 if snapshot.selected_microphone_id:
                     idx = self._mic_combo.findData(snapshot.selected_microphone_id)
                     if idx >= 0:
@@ -277,8 +289,14 @@ class VoiceControlsWidget(QWidget):
         self._syncing_controls = True
         try:
             self._mic_combo.clear()
+            max_len = len("Default Mic")
             for dev in devices:
-                self._mic_combo.addItem(dev.name, dev.device_id)
+                label = _format_single_line_label(dev.name)
+                max_len = max(max_len, len(label))
+                self._mic_combo.addItem(label, dev.device_id)
+            if self._mic_combo.view() is not None:
+                popup_w = max(420, min(720, max_len * 8 + 48))
+                self._mic_combo.view().setMinimumWidth(popup_w)
             if selected_mic_id:
                 idx = self._mic_combo.findData(selected_mic_id)
                 if idx >= 0:

@@ -18,6 +18,7 @@ def run_desktop_app(
     settings: Settings | None = None,
     logger: logging.Logger | None = None,
     enable_tray: bool = True,
+    require_login: bool = True,
     auto_close_ms: int | None = None,
     shutdown_timeout_seconds: float = 15.0,
 ) -> int:
@@ -32,26 +33,41 @@ def run_desktop_app(
     application = Application(resolved_settings, resolved_logger)
     bridge = AsyncBackendBridge(application)
     window: MainWindow | None = None
+    login_window: object | None = None
     exit_code = 0
 
     try:
         bridge.start()
         window = MainWindow(bridge, enable_tray=enable_tray)
-        tray_active = enable_tray and window.tray_controller.is_available
+        tray_active = bool(
+            enable_tray
+            and getattr(window, "_tray", None) is not None
+            and window.tray_controller.is_available
+        )
         qt_app.setQuitOnLastWindowClosed(not tray_active)
         window.quit_requested.connect(qt_app.quit)
 
-        window.initialize_state()
-        window.show()
+        if require_login and hasattr(window, "open_with_login"):
+            login_window = window.open_with_login()
+        else:
+            window.initialize_state()
+            window.show()
 
         if auto_close_ms is not None:
-            QTimer.singleShot(max(1, auto_close_ms), window.force_quit)
+            target = login_window if login_window is not None else window
+            close_cb = getattr(target, "close", window.force_quit)
+            QTimer.singleShot(max(1, auto_close_ms), close_cb)
 
         exit_code = int(qt_app.exec())
     except Exception:
         resolved_logger.exception("AURA desktop GUI failed")
         exit_code = 1
     finally:
+        if login_window is not None and hasattr(login_window, "close"):
+            try:
+                login_window.close()
+            except Exception as exc:
+                resolved_logger.debug("Ignoring login window close error during shutdown: %s", exc)
         if window is not None:
             window.force_quit()
         stopped_cleanly = bridge.stop(timeout_seconds=shutdown_timeout_seconds)

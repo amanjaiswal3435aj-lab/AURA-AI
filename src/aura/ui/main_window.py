@@ -86,6 +86,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
 
 
 class MainWindow(QMainWindow):
+    login_authenticated = Signal(str)
     """Non-blocking desktop GUI window wired to AURA via AsyncBackendBridge."""
 
     agent_progress_received = Signal(object)
@@ -114,6 +115,7 @@ class MainWindow(QMainWindow):
         self._preferences_path: Path | None = None
         self._enable_tray = enable_tray
         self._force_closing = False
+
         self._active_conversation_id: UUID | None = None
         self._active_session_id: UUID | None = None
         self._active_task_handle: AsyncTaskHandle | None = None
@@ -552,7 +554,8 @@ class MainWindow(QMainWindow):
     def force_quit(self) -> None:
         """Bypass minimize-to-tray and perform a clean full shutdown."""
         self._force_closing = True
-        self._tray.hide()
+        if getattr(self, "_tray", None) is not None:
+            self._tray.hide()
         self.quit_requested.emit()
         self.close()
 
@@ -563,6 +566,35 @@ class MainWindow(QMainWindow):
     def _launch_from_automation(self, task_prompt: str) -> None:
         self.select_page("tasks")
         self.send_agent_task(task_prompt)
+
+    def open_with_login(self, on_authenticated: object | None = None) -> object:
+        """Show LoginWindow first and reveal MainWindow upon sign-in."""
+        from aura.ui.aurora_login import LoginWindow
+
+        login = LoginWindow()
+
+        def _complete_login() -> None:
+            username = login.canvas.email_edit.text().strip()
+            password = login.canvas.password_edit.text()
+            if not username or not password:
+                login.canvas._submit()
+                return
+            self.initialize_state()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.login_authenticated.emit(username)
+            if callable(on_authenticated):
+                on_authenticated(username)
+            login.close()
+
+        login.canvas.sign_in_button.clicked.disconnect()
+        login.canvas.sign_in_button.clicked.connect(_complete_login)
+        login.canvas.password_edit.returnPressed.disconnect()
+        login.canvas.password_edit.returnPressed.connect(_complete_login)
+        self._active_login_window = login
+        login.show()
+        return login
 
     def initialize_state(self) -> AsyncTaskHandle:
         """Load initial session, models, conversations, audit logs, and tool snapshot."""
@@ -1318,12 +1350,33 @@ class MainWindow(QMainWindow):
             bridge = self._bridge
             on_err = self._show_error
 
+            voice_controls = self._chat_workspace.voice_controls
+
             class _VoiceServiceBackendAdapter:
                 def start_listening(self) -> None:
                     svc.push_to_talk_start()
+                    voice_controls.apply_session_snapshot(svc.snapshot())
 
                 def stop_listening(self) -> None:
-                    svc.interrupt()
+                    if not bridge.is_running:
+                        svc.interrupt()
+                        voice_controls.apply_session_snapshot(svc.snapshot())
+                        return
+
+                    async def _stop_and_transcribe(_emit: ProgressEmitter) -> object:
+                        return await svc.push_to_talk_stop_and_transcribe()
+
+                    def _on_transcribed(res: object) -> None:
+                        voice_controls.apply_session_snapshot(svc.snapshot())
+                        txt = str(getattr(res, "text", "") or "").strip()
+                        if txt:
+                            voice_controls.deliver_transcript(txt)
+
+                    bridge.submit(
+                        _stop_and_transcribe,
+                        on_succeeded=_on_transcribed,
+                        on_failed=on_err,
+                    )
 
                 def speak(self, text: str) -> None:
                     if not bridge.is_running:
@@ -1397,25 +1450,13 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Minimize to system tray when enabled, or shut down cleanly on force close."""
-        if (
-            not self._force_closing
-            and self._enable_tray
-            and self._preferences.minimize_to_tray
-            and self._tray.is_available
-        ):
-            event.ignore()
-            self.hide()
-            self._notification_manager.notify(
-                "AURA AI Minimized",
-                "Still running in the system tray.",
-            )
-            return
+        """Shut down cleanly whenever the main window is closed."""
 
         self.cancel_active_task()
         self._workflow_controller.cancel_active()
         self._approval_bridge.close()
-        self._tray.hide()
+        if getattr(self, "_tray", None) is not None:
+            self._tray.hide()
         super().closeEvent(event)
 
     def _connect_workflow_signals(self) -> None:

@@ -31,7 +31,7 @@ class DesktopPreferences:
     theme_mode: ThemeMode = ThemeMode.DARK
     default_workspace_mode: str = "chat"
     notifications_enabled: bool = True
-    minimize_to_tray: bool = True
+    minimize_to_tray: bool = False
 
 
 DESKTOP_PREFERENCES_FILENAME = "desktop_preferences.json"
