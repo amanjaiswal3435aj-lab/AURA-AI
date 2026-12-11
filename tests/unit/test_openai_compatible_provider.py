@@ -517,3 +517,20 @@ async def test_cloud_provider_registers_and_runs_through_manager() -> None:
         assert response.content == "cloud ok"
     finally:
         await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_sec007_client_disables_trust_env_and_redirects() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.example/v1/chat"})
+
+    provider = OpenAICompatibleProvider(_make_config(), transport=httpx.MockTransport(handler))
+    try:
+        await provider.initialize()
+        assert provider._client is not None
+        assert provider._client._trust_env is False
+        assert provider._client.follow_redirects is False
+        with pytest.raises(ProviderResponseError, match="HTTP 302"):
+            await provider.generate(_make_request())
+    finally:
+        await provider.close()

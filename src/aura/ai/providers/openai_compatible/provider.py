@@ -119,6 +119,7 @@ class OpenAICompatibleProvider:
             headers=headers,
             timeout=timeout,
             limits=limits,
+            trust_env=False,
             follow_redirects=False,
             transport=self._transport,
         )
