@@ -21,6 +21,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -30,6 +32,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from aura.core.auth import LocalAuthService
 
 
 class EyeToggleButton(QPushButton):
@@ -240,6 +244,106 @@ class AuraEmblemWidget(QWidget):
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.fillPath(prism, grad)
+
+
+class CreateAccountDialog(QDialog):
+    """Modal dialog for registering a local AURA AI account."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("AURA AI — Create Local Account")
+        self.setModal(True)
+        self.setMinimumWidth(380)
+        self.setStyleSheet(
+            "QDialog { background-color: #0D1424; color: #F8FAFC; }"
+            "QLabel { color: #CBD5E1; font-family: 'Segoe UI'; font-size: 13px; }"
+            "QLineEdit {"
+            " background-color: #121B2E; color: #F8FAFC;"
+            " border: 1px solid #24324D; border-radius: 8px;"
+            " padding: 8px 12px; font-family: 'Segoe UI'; font-size: 13.5px;"
+            "}"
+            "QLineEdit:focus { border: 1.5px solid #38BDF8; }"
+            "QPushButton {"
+            " min-height: 36px; border-radius: 8px; padding: 0 14px;"
+            " font-family: 'Segoe UI'; font-size: 13px; font-weight: 600;"
+            "}"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("Create local account")
+        title.setStyleSheet("color: #F8FAFC; font-size: 18px; font-weight: 700;")
+        subtitle = QLabel("Credentials are hashed locally with scrypt (min. 8 chars).")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color: #94A3B8; font-size: 12px;")
+
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.identifier_edit = QLineEdit(self)
+        self.identifier_edit.setPlaceholderText("Username or email")
+
+        self.password_edit = QLineEdit(self)
+        self.password_edit.setPlaceholderText("At least 8 characters")
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+
+        self.confirm_edit = QLineEdit(self)
+        self.confirm_edit.setPlaceholderText("Repeat password")
+        self.confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
+
+        form.addRow("Account", self.identifier_edit)
+        form.addRow("Password", self.password_edit)
+        form.addRow("Confirm", self.confirm_edit)
+        layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+
+        cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet("background: #131D33; color: #CBD5E1; border: 1px solid #263554;")
+        cancel_btn.clicked.connect(self.reject)
+
+        create_btn = QPushButton("Create Account", self)
+        create_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        create_btn.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            " stop:0 #38BDF8, stop:1 #818CF8);"
+            " color: #05101F; border: none;"
+        )
+        create_btn.clicked.connect(self._accept_if_valid)
+
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(create_btn)
+        layout.addLayout(btn_row)
+
+    def _accept_if_valid(self) -> None:
+        identifier = self.identifier_edit.text().strip()
+        password = self.password_edit.text()
+        confirm = self.confirm_edit.text()
+
+        if not identifier:
+            QMessageBox.warning(self, "Missing account", "Enter a username or email.")
+            self.identifier_edit.setFocus()
+            return
+        if len(password) < 8:
+            QMessageBox.warning(self, "Weak password", "Password must be at least 8 characters.")
+            self.password_edit.setFocus()
+            return
+        if password != confirm:
+            QMessageBox.warning(self, "Mismatch", "Passwords do not match.")
+            self.confirm_edit.clear()
+            self.confirm_edit.setFocus()
+            return
+        self.accept()
+
+    def values(self) -> tuple[str, str]:
+        return self.identifier_edit.text().strip(), self.password_edit.text()
 
 
 class LoginCanvas(QWidget):
@@ -593,13 +697,18 @@ class LoginCanvas(QWidget):
         else:
             self.settings.remove("remembered_email")
 
+        window = self.window()
+        auth_service = getattr(window, "auth_service", None)
+        if isinstance(auth_service, LocalAuthService):
+            result = auth_service.authenticate(email, password)
+            if not result.ok:
+                QMessageBox.warning(self, "Sign-in failed", result.message)
+                self.password_edit.clear()
+                self.password_edit.setFocus()
+                return
+            email = result.username
+
         self.login_requested.emit(email, password, self.remember_checkbox.isChecked())
-        QMessageBox.information(
-            self,
-            "AURA AI",
-            "The login interface is ready. Connect login_requested to AURA's "
-            "authentication service to verify credentials.",
-        )
 
     def _google_sign_in(self) -> None:
         QMessageBox.information(
@@ -617,10 +726,29 @@ class LoginCanvas(QWidget):
         )
 
     def _create_account(self) -> None:
+        window = self.window()
+        auth_service = getattr(window, "auth_service", None)
+        if not isinstance(auth_service, LocalAuthService):
+            auth_service = LocalAuthService()
+
+        dialog = CreateAccountDialog(window if isinstance(window, QWidget) else self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        identifier, password = dialog.values()
+        result = auth_service.register_user(identifier, password)
+        if not result.ok:
+            QMessageBox.warning(self, "Registration failed", result.message)
+            return
+
+        self.email_edit.setText(result.username or identifier)
+        self.password_edit.clear()
+        self.password_edit.setFocus()
         QMessageBox.information(
             self,
-            "Create account",
-            "Connect this action to AURA's account-registration workflow.",
+            "Account created",
+            f"Local account '{result.username or identifier}' is ready. Enter your password "
+            "to sign in.",
         )
 
     def _minimize_window(self) -> None:
@@ -681,8 +809,9 @@ class LoginCanvas(QWidget):
 
 
 class LoginWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, auth_service: LocalAuthService | None = None) -> None:
         super().__init__()
+        self.auth_service = auth_service or LocalAuthService()
         self.setWindowTitle("AURA AI — Sign In")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setMinimumSize(QSize(980, 620))
@@ -693,7 +822,7 @@ class LoginWindow(QMainWindow):
         self.canvas.login_requested.connect(self.on_login_requested)
 
     def on_login_requested(self, email: str, password: str, remember: bool) -> None:
-        """Integration point for AURA authentication."""
+        """Integration point after credentials are verified."""
         del email, password, remember
 
 

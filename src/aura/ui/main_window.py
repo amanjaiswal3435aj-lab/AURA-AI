@@ -568,30 +568,26 @@ class MainWindow(QMainWindow):
         self.send_agent_task(task_prompt)
 
     def open_with_login(self, on_authenticated: object | None = None) -> object:
-        """Show LoginWindow first and reveal MainWindow upon sign-in."""
+        """Show LoginWindow first and reveal MainWindow after authentication."""
+        from aura.core.auth import LocalAuthService
         from aura.ui.aurora_login import LoginWindow
 
-        login = LoginWindow()
+        data_dir = getattr(getattr(self._bridge, "application", None), "data_dir", None)
+        auth_file = Path(data_dir) / "auth_users.json" if data_dir else None
+        login = LoginWindow(auth_service=LocalAuthService(auth_file=auth_file))
 
-        def _complete_login() -> None:
-            username = login.canvas.email_edit.text().strip()
-            password = login.canvas.password_edit.text()
-            if not username or not password:
-                login.canvas._submit()
-                return
+        def _on_login_requested(email: str, password: str, remember: bool) -> None:
+            del password, remember
             self.initialize_state()
             self.show()
             self.raise_()
             self.activateWindow()
-            self.login_authenticated.emit(username)
+            self.login_authenticated.emit(email)
             if callable(on_authenticated):
-                on_authenticated(username)
+                on_authenticated(email)
             login.close()
 
-        login.canvas.sign_in_button.clicked.disconnect()
-        login.canvas.sign_in_button.clicked.connect(_complete_login)
-        login.canvas.password_edit.returnPressed.disconnect()
-        login.canvas.password_edit.returnPressed.connect(_complete_login)
+        login.canvas.login_requested.connect(_on_login_requested)
         self._active_login_window = login
         login.show()
         return login
