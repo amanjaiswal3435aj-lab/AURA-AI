@@ -2,14 +2,24 @@
 
 from typing import Any
 
+from pydantic import Field
+
 from aura.memory.contracts import (
     MemoryCategory,
+    MemoryError,
     MemoryOrigin,
     MemoryProvenance,
     MemoryWriteAuthority,
     MemoryWriteRequest,
 )
 from aura.memory.service import MemoryService
+from aura.tools.base import BaseTool
+from aura.tools.contracts import (
+    StrictToolModel,
+    ToolCategory,
+    ToolMetadata,
+    ToolRiskLevel,
+)
 
 
 def _parse_category(raw: str | None) -> MemoryCategory | None:
@@ -132,3 +142,173 @@ async def memory_summarize(
         "category_counts": summary.category_counts,
         "summary_text": summary.summary_text,
     }
+
+
+class MemoryToolOutput(StrictToolModel):
+    """Structured output returned by Phase 10 memory tools."""
+
+    allowed: bool
+    status: str
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class MemorySearchInput(StrictToolModel):
+    """Input schema for searching approved persistent memories."""
+
+    query: str = Field(default="", max_length=500)
+    category: str | None = Field(default=None, max_length=32)
+    project_key: str | None = Field(default=None, max_length=128)
+    limit: int = Field(default=8, ge=1, le=50)
+
+
+class MemoryProposeInput(StrictToolModel):
+    """Input schema for proposing a memory candidate for user review."""
+
+    category: str = Field(min_length=1, max_length=32)
+    title: str = Field(min_length=1, max_length=240)
+    content: str = Field(min_length=1, max_length=4000)
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    uncertainty_note: str | None = Field(default=None, max_length=500)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    project_key: str | None = Field(default=None, max_length=128)
+    tags: list[str] = Field(default_factory=list)
+
+
+class MemorySummarizeInput(StrictToolModel):
+    """Input schema for summarizing approved memories in a category or project."""
+
+    category: str | None = Field(default=None, max_length=32)
+    project_key: str | None = Field(default=None, max_length=128)
+
+
+class _MemoryToolBase:
+    """Structural Tool adapter backed by MemoryService."""
+
+    def __init__(
+        self,
+        memory_service: MemoryService,
+        metadata: ToolMetadata,
+        input_model: type[StrictToolModel],
+    ) -> None:
+        self._service = memory_service
+        self._metadata = metadata
+        self._input_model = input_model
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return self._metadata
+
+    @property
+    def input_model(self) -> type[StrictToolModel]:
+        return self._input_model
+
+    @property
+    def output_model(self) -> type[StrictToolModel]:
+        return MemoryToolOutput
+
+
+class MemorySearchTool(_MemoryToolBase):
+    """Read-only tool searching approved memories."""
+
+    def __init__(self, memory_service: MemoryService) -> None:
+        super().__init__(
+            memory_service,
+            ToolMetadata(
+                name="memory_search",
+                description="Search approved persistent memories with provenance and scores.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.READ_ONLY,
+                side_effects=False,
+                idempotent=True,
+                retryable=True,
+            ),
+            MemorySearchInput,
+        )
+
+    async def execute(self, params: MemorySearchInput) -> MemoryToolOutput:
+        try:
+            payload = await memory_search(
+                self._service,
+                query=params.query,
+                category=params.category,
+                project_key=params.project_key,
+                limit=params.limit,
+            )
+            return MemoryToolOutput(allowed=True, status="ok", data=payload)
+        except (MemoryError, ValueError) as exc:
+            return MemoryToolOutput(allowed=False, status="error", data={"error": str(exc)})
+
+
+class MemoryProposeTool(_MemoryToolBase):
+    """Approval-gated tool proposing a memory candidate for user review."""
+
+    def __init__(self, memory_service: MemoryService) -> None:
+        super().__init__(
+            memory_service,
+            ToolMetadata(
+                name="memory_propose",
+                description="Propose a memory item staged for explicit user review.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.LOCAL_WRITE,
+                side_effects=True,
+                idempotent=False,
+                retryable=False,
+            ),
+            MemoryProposeInput,
+        )
+
+    async def execute(self, params: MemoryProposeInput) -> MemoryToolOutput:
+        try:
+            payload = await memory_propose(
+                self._service,
+                category=params.category,
+                title=params.title,
+                content=params.content,
+                confidence=params.confidence,
+                uncertainty_note=params.uncertainty_note,
+                importance=params.importance,
+                project_key=params.project_key,
+                tags=params.tags,
+            )
+            return MemoryToolOutput(allowed=True, status="proposed", data=payload)
+        except (MemoryError, ValueError) as exc:
+            return MemoryToolOutput(allowed=False, status="error", data={"error": str(exc)})
+
+
+class MemorySummarizeTool(_MemoryToolBase):
+    """Read-only tool summarizing approved memories."""
+
+    def __init__(self, memory_service: MemoryService) -> None:
+        super().__init__(
+            memory_service,
+            ToolMetadata(
+                name="memory_summarize",
+                description="Summarize approved persistent memories for a category or project.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.READ_ONLY,
+                side_effects=False,
+                idempotent=True,
+                retryable=True,
+            ),
+            MemorySummarizeInput,
+        )
+
+    async def execute(self, params: MemorySummarizeInput) -> MemoryToolOutput:
+        try:
+            payload = await memory_summarize(
+                self._service,
+                category=params.category,
+                project_key=params.project_key,
+            )
+            return MemoryToolOutput(allowed=True, status="ok", data=payload)
+        except (MemoryError, ValueError) as exc:
+            return MemoryToolOutput(allowed=False, status="error", data={"error": str(exc)})
+
+
+def create_memory_tools(memory_service: MemoryService) -> tuple[BaseTool, ...]:
+    """Instantiate controlled Phase 10 memory tools for ToolRegistry registration."""
+    return (
+        MemorySearchTool(memory_service),
+        MemoryProposeTool(memory_service),
+        MemorySummarizeTool(memory_service),
+    )

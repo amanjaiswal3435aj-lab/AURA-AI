@@ -31,6 +31,7 @@ from aura.core.task_manager import TaskManager
 from aura.integrations.service import ExternalIntegrationManager
 from aura.knowledge.service import KnowledgeService
 from aura.memory.service import MemoryService
+from aura.memory.tools import create_memory_tools
 from aura.multimodal.engine import MultimodalEngine
 from aura.proactive.service import ProactiveService
 from aura.storage.database import DatabaseManager
@@ -256,6 +257,8 @@ class Application:
         ):
             self._tool_registry.register(tool)
         for tool in create_knowledge_tools(self._knowledge_service):
+            self._tool_registry.register(tool)
+        for tool in create_memory_tools(self._memory_service):
             self._tool_registry.register(tool)
         self._services.register_instance(ToolRegistry, self._tool_registry)
 

@@ -361,20 +361,31 @@ class MemoryDashboardView(QWidget):
 
     def _on_add_clicked(self) -> None:
         dialog = MemoryEditorDialog(parent=self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        def _on_accepted() -> None:
             payload = dialog.get_payload()
             if payload["title"] and payload["content"]:
                 self.memory_add_requested.emit(payload)
+
+        dialog.accepted.connect(_on_accepted)
+        dialog.open()
 
     def _on_edit_clicked(self) -> None:
         rec = self.selected_memory_record
         if rec is None:
             return
+        memory_id = rec.memory_id
         dialog = MemoryEditorDialog(record=rec, parent=self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        def _on_accepted() -> None:
             payload = dialog.get_payload()
             if payload["title"] and payload["content"]:
-                self.memory_edit_requested.emit(rec.memory_id, payload)
+                self.memory_edit_requested.emit(memory_id, payload)
+
+        dialog.accepted.connect(_on_accepted)
+        dialog.open()
 
     def _emit_review(self, approve: bool) -> None:
         rec = self.selected_memory_record
