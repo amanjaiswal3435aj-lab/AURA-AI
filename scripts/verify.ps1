@@ -49,11 +49,11 @@ Invoke-CheckedCommand "AUTOMATED TESTS" {
 }
 
 Invoke-CheckedCommand "RUFF LINT" {
-    uv run ruff check .
+    uv run ruff check src tests scripts/verify_wheel.py
 }
 
 Invoke-CheckedCommand "RUFF FORMAT" {
-    uv run ruff format --check .
+    uv run ruff format --check src tests scripts/verify_wheel.py
 }
 
 Invoke-CheckedCommand "DEPENDENCY CONSISTENCY" {

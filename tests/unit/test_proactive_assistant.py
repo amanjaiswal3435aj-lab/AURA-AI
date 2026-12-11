@@ -333,8 +333,7 @@ async def test_retry_backoff_and_failure_notification(tmp_path: Path) -> None:
     assert perm_after.status is ProactiveTaskStatus.FAILED
     notifs = await svc.notifications.list_notifications()
     assert any(
-        n.kind is NotificationKind.FAILURE and n.task_id == perm_task.task_id
-        for n in notifs
+        n.kind is NotificationKind.FAILURE and n.task_id == perm_task.task_id for n in notifs
     )
 
     await svc.stop()

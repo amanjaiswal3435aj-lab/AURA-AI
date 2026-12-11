@@ -22,8 +22,8 @@ jobs:
         run: uv lock --check
       - name: Ruff lint and format check
         run: |
-          uv run ruff check src tests
-          uv run ruff format --check src tests
+          uv run ruff check src tests scripts/verify_wheel.py
+          uv run ruff format --check src tests scripts/verify_wheel.py
       - name: Run full pytest suite
         run: uv run pytest -q
       - name: Run security and hygiene gates under python -O
@@ -32,4 +32,4 @@ jobs:
       - name: Build wheel and verify Alembic migrations bundled
         run: |
           uv build --wheel --out-dir dist-ci
-          uv run python scripts/_write_s4.py --verify-wheel dist-ci
+          uv run python scripts/verify_wheel.py dist-ci

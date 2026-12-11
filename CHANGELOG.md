@@ -2,6 +2,12 @@
 
 All notable project changes are documented here.
 
+## [0.2.0-stabilized] - 2026-12-11
+
+### Added & Stabilized (Phases 9B--15, Milestones S0--S4 & Phase 1 Pass 2)
+- Added Phase 9B Knowledge UI, Phase 10 Memory (`0004`), Phase 11 Voice, Phase 12 Workflows (`0005`), Phase 13 Integrations (`0007` + DPAPI vault + pooled `httpx`), Phase 14 Multimodal, and Phase 15 Proactive Assistant (`0006`).
+- Closed `SEC-001`, `SEC-002`, `SEC-003`, `SEC-005`, `BUG-001`, `BUG-002`, `BUG-004`, `REL-001`, `TEST-001`, `PERF-001`, `DEP-001`, `DOC-001`, `CI-001`, `DEP-002`, and `DOC-002`.
+
 ## [0.1.0-stabilized] - 2026-12-07
 
 ### Stabilized (Phases 1--7 Hardening)

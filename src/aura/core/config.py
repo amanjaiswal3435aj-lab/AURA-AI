@@ -134,12 +134,8 @@ class Settings(BaseSettings):
     proactive_start_background_loop: bool = False
     proactive_poll_interval_seconds: float = Field(default=1.0, ge=0.05, le=3600.0)
     proactive_max_concurrent_runs: int = Field(default=3, ge=1, le=20)
-    proactive_default_timezone: str = Field(
-        default="UTC", min_length=1, max_length=64
-    )
-    proactive_max_notifications_retained: int = Field(
-        default=500, ge=10, le=10000
-    )
+    proactive_default_timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    proactive_max_notifications_retained: int = Field(default=500, ge=10, le=10000)
     proactive_require_explicit_user_configuration: bool = True
     proactive_require_approval_for_write_scopes: bool = True
     proactive_quiet_hours_start: str | None = None
@@ -425,9 +421,7 @@ class Settings(BaseSettings):
             require_explicit_user_configuration=(
                 self.proactive_require_explicit_user_configuration
             ),
-            require_approval_for_write_scopes=(
-                self.proactive_require_approval_for_write_scopes
-            ),
+            require_approval_for_write_scopes=(self.proactive_require_approval_for_write_scopes),
             quiet_hours_start=self.proactive_quiet_hours_start,
             quiet_hours_end=self.proactive_quiet_hours_end,
         )

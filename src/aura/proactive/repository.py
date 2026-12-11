@@ -375,10 +375,7 @@ class ProactiveRepository:
             params["task_id"] = task_id
         with self._db.session_scope() as session:
             rows = session.execute(
-                text(
-                    f"SELECT * FROM proactive_runs {where} "
-                    "ORDER BY created_at DESC LIMIT :limit"
-                ),
+                text(f"SELECT * FROM proactive_runs {where} ORDER BY created_at DESC LIMIT :limit"),
                 params,
             ).fetchall()
         return tuple(_row_to_run(row) for row in rows)

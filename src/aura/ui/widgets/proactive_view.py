@@ -166,9 +166,7 @@ class ProactiveDashboardView(QWidget):
         self._tasks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._tasks_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._tasks_table.verticalHeader().setVisible(False)
-        self._tasks_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.Stretch
-        )
+        self._tasks_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._tasks_table.horizontalHeader().setSectionResizeMode(
             3, QHeaderView.ResizeMode.ResizeToContents
         )

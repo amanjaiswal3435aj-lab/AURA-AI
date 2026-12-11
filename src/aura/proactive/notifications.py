@@ -123,9 +123,7 @@ class NotificationEngine:
             update={
                 "status": status,
                 "snoozed_until": (
-                    existing.snoozed_until
-                    if status is NotificationStatus.SNOOZED
-                    else None
+                    existing.snoozed_until if status is NotificationStatus.SNOOZED else None
                 ),
                 "updated_at": ts,
             }

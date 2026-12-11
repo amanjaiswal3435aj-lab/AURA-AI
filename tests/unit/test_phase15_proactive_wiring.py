@@ -183,9 +183,7 @@ async def test_application_scheduled_workflow_bridge_enforces_approval(tmp_path:
     await app.start()
 
     search_tool_name = next(
-        m.name
-        for m in app.tool_registry.list_metadata()
-        if "search" in m.name and "file" in m.name
+        m.name for m in app.tool_registry.list_metadata() if "search" in m.name and "file" in m.name
     )
 
     wf_def = {

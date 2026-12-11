@@ -104,9 +104,7 @@ def test_proactive_dashboard_tab_end_to_end(tmp_path: Path) -> None:
         _wait_until(lambda: "Scheduler: Running" in window.proactive_view.status_text)
 
         window.proactive_view._title_input.setText("Review AVL rotations")
-        window.proactive_view._kind_combo.setCurrentText(
-            ProactiveTaskKind.ONE_TIME_REMINDER.value
-        )
+        window.proactive_view._kind_combo.setCurrentText(ProactiveTaskKind.ONE_TIME_REMINDER.value)
         window.proactive_view._schedule_kind_combo.setCurrentText("once")
         window.proactive_view._schedule_value_input.setText("20")
         window.proactive_view._timezone_input.setText("Asia/Kolkata")

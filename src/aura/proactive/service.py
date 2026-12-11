@@ -197,19 +197,11 @@ class ProactiveService:
         return SchedulerStatusSnapshot(
             running=self._running,
             paused=self._paused,
-            background_loop_active=(
-                self._loop_task is not None and not self._loop_task.done()
-            ),
+            background_loop_active=(self._loop_task is not None and not self._loop_task.done()),
             active_task_ids=tuple(sorted(self._active_tasks.keys())),
-            scheduled_count=sum(
-                1 for t in tasks if t.status is ProactiveTaskStatus.SCHEDULED
-            ),
-            queued_count=sum(
-                1 for t in tasks if t.status is ProactiveTaskStatus.QUEUED
-            ),
-            paused_count=sum(
-                1 for t in tasks if t.status is ProactiveTaskStatus.PAUSED
-            ),
+            scheduled_count=sum(1 for t in tasks if t.status is ProactiveTaskStatus.SCHEDULED),
+            queued_count=sum(1 for t in tasks if t.status is ProactiveTaskStatus.QUEUED),
+            paused_count=sum(1 for t in tasks if t.status is ProactiveTaskStatus.PAUSED),
             awaiting_approval_count=sum(
                 1 for t in tasks if t.status is ProactiveTaskStatus.AWAITING_APPROVAL
             ),
@@ -317,9 +309,7 @@ class ProactiveService:
             raise ProactiveStateError(
                 f"Cannot pause task '{task_id}' in terminal state '{task.status.value}'."
             )
-        updated = task.model_copy(
-            update={"status": ProactiveTaskStatus.PAUSED, "updated_at": ts}
-        )
+        updated = task.model_copy(update={"status": ProactiveTaskStatus.PAUSED, "updated_at": ts})
         await self._repository.update_task(updated)
         await self._publish_task_status(updated, summary="Task paused by user.")
         return updated
@@ -334,13 +324,9 @@ class ProactiveService:
         ts = ensure_utc(now) if now is not None else ensure_utc(self._clock())
         task = await self._repository.get_task(task_id)
         if task.status is not ProactiveTaskStatus.PAUSED:
-            raise ProactiveStateError(
-                f"Task '{task_id}' is '{task.status.value}', not paused."
-            )
+            raise ProactiveStateError(f"Task '{task_id}' is '{task.status.value}', not paused.")
         next_run = task.next_run_at
-        if next_run is None or (
-            task.schedule.kind is not ScheduleKind.ONCE and next_run < ts
-        ):
+        if next_run is None or (task.schedule.kind is not ScheduleKind.ONCE and next_run < ts):
             next_run = compute_next_run(
                 task.schedule,
                 after=ts,
@@ -543,9 +529,7 @@ class ProactiveService:
             if isinstance(target_task_id, str) and target_task_id:
                 target = await self._repository.get_task(target_task_id)
                 if target.status is ProactiveTaskStatus.SCHEDULED:
-                    requeued = target.model_copy(
-                        update={"next_run_at": now, "updated_at": now}
-                    )
+                    requeued = target.model_copy(update={"next_run_at": now, "updated_at": now})
                     await self._repository.update_task(requeued)
         elif rule.action_kind is AutomationActionKind.TRIGGER_WORKFLOW:
             workflow_id = str(cfg.get("workflow_id", "")).strip()
@@ -923,9 +907,7 @@ class ProactiveService:
         self._handlers[ProactiveTaskKind.ONE_TIME_REMINDER] = self._handle_reminder
         self._handlers[ProactiveTaskKind.RECURRING_REMINDER] = self._handle_reminder
         self._handlers[ProactiveTaskKind.DAILY_PLAN] = self._handle_daily_plan
-        self._handlers[ProactiveTaskKind.CALENDAR_NOTIFICATION] = (
-            self._handle_calendar_notification
-        )
+        self._handlers[ProactiveTaskKind.CALENDAR_NOTIFICATION] = self._handle_calendar_notification
         self._handlers[ProactiveTaskKind.STUDY_SCHEDULE] = self._handle_study_schedule
         self._handlers[ProactiveTaskKind.PROJECT_CHECK] = self._handle_project_check
         self._handlers[ProactiveTaskKind.PERIODIC_SUMMARY] = self._handle_periodic_summary
@@ -970,9 +952,8 @@ class ProactiveService:
             and now <= item.next_run_at <= horizon
         ]
         focus_items = list(task.payload.get("focus_items") or [])
-        summary = (
-            f"Daily plan: {len(upcoming)} scheduled item(s) in the next 24h"
-            + (f", {len(focus_items)} focus goal(s)." if focus_items else ".")
+        summary = f"Daily plan: {len(upcoming)} scheduled item(s) in the next 24h" + (
+            f", {len(focus_items)} focus goal(s)." if focus_items else "."
         )
         return {
             "kind": "daily_plan",
@@ -1137,9 +1118,7 @@ class ProactiveService:
                 item_title = str(item.get("title") or "Deadline")
                 overdue = hours_left < 0
                 severity = (
-                    NotificationSeverity.CRITICAL
-                    if overdue
-                    else NotificationSeverity.WARNING
+                    NotificationSeverity.CRITICAL if overdue else NotificationSeverity.WARNING
                 )
                 flagged.append(
                     {
@@ -1180,8 +1159,7 @@ class ProactiveService:
             "flagged": flagged,
             "notification_sent": bool(flagged),
             "summary": (
-                f"Checked {len(deadlines)} deadline(s); "
-                f"{len(flagged)} approaching or overdue."
+                f"Checked {len(deadlines)} deadline(s); {len(flagged)} approaching or overdue."
             ),
         }
 

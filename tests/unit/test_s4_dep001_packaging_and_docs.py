@@ -56,3 +56,15 @@ def test_doc001_proactive_doc_and_stabilization_report_are_current() -> None:
         assert m in report
     readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "Phase 15" in readme and "72" in readme and "0007_external_integrations" in readme
+
+
+def test_ci001_ci_workflow_scripts_exist_and_docs_updated() -> None:
+    import re
+
+    ci_text = (_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    refs = re.findall(r"scripts/[A-Za-z0-9_.-]+\.py", ci_text)
+    assert refs
+    for rel in refs:
+        assert (_REPO_ROOT / rel).is_file(), f"Missing CI script: {rel}"
+    assert "Setup & Verification" in (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "[0.2.0-stabilized]" in (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
