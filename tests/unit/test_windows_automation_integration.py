@@ -69,7 +69,7 @@ async def test_application_registers_all_30_tools_with_policy_and_audit_trails(
 
     try:
         names = {meta.name for meta in app.tool_registry.list_metadata()}
-        assert len(names) == 72
+        assert len(names) == 75
         assert {
             "search_files",
             "read_text_file",

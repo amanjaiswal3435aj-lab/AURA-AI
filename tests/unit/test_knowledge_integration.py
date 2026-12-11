@@ -75,7 +75,7 @@ async def test_application_wires_knowledge_service_51_tools_and_persists_across_
     await app1.start()
     try:
         names = {meta.name for meta in app1.tool_registry.list_metadata()}
-        assert len(names) == 72
+        assert len(names) == 75
         expected_knowledge_tools = {
             "knowledge_status",
             "knowledge_list_documents",
