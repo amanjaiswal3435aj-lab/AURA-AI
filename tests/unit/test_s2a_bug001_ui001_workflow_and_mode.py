@@ -121,3 +121,26 @@ def test_bug001_main_window_wires_workflow_view_end_to_end(tmp_path: Path) -> No
         window.deleteLater()
         app_qt.processEvents()
         bridge.stop()
+
+
+def test_ui002_workflow_view_public_setters_and_main_window_controller_decoupling() -> None:
+    import re
+
+    _qapp()
+    view = WorkflowView()
+    try:
+        view.set_summary("Ready to plan")
+        view.set_run_state("Status: running...", cancel_enabled=True)
+        assert view._summary_label.text() == "Ready to plan"
+        assert view._run_status_label.text() == "Status: running..."
+        assert view._cancel_button.isEnabled() is True
+        view.set_run_state(cancel_enabled=False)
+        assert view._cancel_button.isEnabled() is False
+    finally:
+        view.deleteLater()
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel in ("src/aura/ui/main_window.py", "src/aura/ui/controllers.py"):
+        src = (repo_root / rel).read_text(encoding="utf-8")
+        assert not re.findall(r"self\._\w+\._\w+", src), f"Private child access in {rel}"
+        assert "app._settings" not in src

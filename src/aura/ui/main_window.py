@@ -32,6 +32,12 @@ from aura.core.config import Settings
 from aura.tools.contracts import ToolExecutionStatus, ToolMetadata
 from aura.ui.approval_bridge import DesktopApprovalBridge
 from aura.ui.bridge import AsyncBackendBridge, AsyncTaskHandle, ProgressEmitter
+from aura.ui.controllers import (
+    IntegrationsController,
+    ProactiveController,
+    VisionController,
+    WorkflowController,
+)
 from aura.ui.theme import ThemeManager, ThemeMode
 from aura.ui.tray import SystemTrayController, create_default_aura_icon
 from aura.ui.widgets.approval_dialog import ApprovalDialog
@@ -111,7 +117,6 @@ class MainWindow(QMainWindow):
         self._active_conversation_id: UUID | None = None
         self._active_session_id: UUID | None = None
         self._active_task_handle: AsyncTaskHandle | None = None
-        self._active_workflow_handle: AsyncTaskHandle | None = None
         self._active_approval_dialog: ApprovalDialog | None = None
         self._page_widgets: dict[str, QWidget] = {}
         self._page_keys: list[str] = []
@@ -133,6 +138,29 @@ class MainWindow(QMainWindow):
 
         self._tray = SystemTrayController(parent=self)
         self._build_ui()
+        self._workflow_controller = WorkflowController(
+            self._bridge,
+            self._workflow_view,
+            self._approval_bridge,
+            on_error=self._show_error,
+            on_status=self.statusBar().showMessage,
+        )
+        self._integrations_controller = IntegrationsController(
+            self._bridge,
+            self._integrations_view,
+            on_error=self._show_error,
+        )
+        self._vision_controller = VisionController(
+            self._bridge,
+            self._vision_view,
+            on_error=self._show_error,
+        )
+        self._proactive_controller = ProactiveController(
+            self._bridge,
+            self._proactive_view,
+            on_error=self._show_error,
+            on_status=self.statusBar().showMessage,
+        )
         self._connect_signals()
         self._theme_manager.set_theme(self._theme_manager.mode, target=self)
         self._model_bar.set_theme_label(self._theme_manager.mode.value)
@@ -1385,199 +1413,22 @@ class MainWindow(QMainWindow):
             return
 
         self.cancel_active_task()
-        if self._active_workflow_handle is not None and not self._active_workflow_handle.is_done:
-            self._active_workflow_handle.cancel()
+        self._workflow_controller.cancel_active()
         self._approval_bridge.close()
         self._tray.hide()
         super().closeEvent(event)
 
     def _connect_workflow_signals(self) -> None:
-        """Connect WorkflowView signals to thread-safe async workflow handlers."""
-        self._workflow_view.plan_requested.connect(self._on_workflow_plan_requested)
-        self._workflow_view.approve_and_run_requested.connect(
-            self._on_workflow_approve_and_run_requested
-        )
-        self._workflow_view.cancel_run_requested.connect(self._on_workflow_cancel_run_requested)
-        self._workflow_view.resume_run_requested.connect(self._on_workflow_resume_run_requested)
-        self._workflow_view.refresh_runs_requested.connect(self.refresh_workflow_runs)
-
-    def _on_workflow_plan_requested(self, prompt: str, template_name: str) -> None:
-        """Plan a workflow from prompt/template and display its permission preview."""
-        app = self._bridge.application
-        engine = app.workflow_engine
-        cleaned = prompt.strip()
-        if template_name == "python_project_scaffold":
-            project_name = cleaned or "expense_tracker"
-            request_text = (
-                f"Create a Python {project_name} project, configure it, implement the initial "
-                "application, test it, and prepare documentation."
-            )
-        elif template_name == "workspace_audit":
-            request_text = f"Audit workspace and inspect files: {cleaned or 'project files'}"
-        else:
-            if not cleaned:
-                self._workflow_view._summary_label.setText(
-                    "Enter a workflow prompt or select a template."
-                )
-                return
-            request_text = cleaned
-
-        roots = getattr(app.settings, "agent_approved_directories", ())
-        root_dir = Path(roots[0]).as_posix() if roots else None
-        try:
-            definition = engine.plan_from_request(request_text, root_dir=root_dir)
-            preview = engine.preview_workflow(definition)
-        except Exception as exc:
-            self._show_error(f"Workflow planning failed: {exc}")
-            return
-        self._workflow_view.set_plan_preview(definition, preview)
-
-    def _on_workflow_approve_and_run_requested(self, definition: object) -> None:
-        """Execute an explicitly approved workflow via AsyncBackendBridge."""
-        if not self._bridge.is_running:
-            self._show_error("Backend is not running; cannot execute workflow.")
-            return
-        self._workflow_view._cancel_button.setEnabled(True)
-        self._workflow_view._run_status_label.setText("Status: starting...")
-
-        async def _run(emit: ProgressEmitter) -> tuple[object, object, object]:
-            engine = self._bridge.application.workflow_engine
-
-            async def _on_progress(ev: object) -> None:
-                emit(ev)
-
-            result = await engine.execute_workflow(
-                definition,  # type: ignore[arg-type]
-                plan_approved=True,
-                approval_handler=self._approval_bridge,
-                progress_callback=_on_progress,
-            )
-            ckpt = await engine.get_latest_checkpoint(result.run_id)
-            runs = await engine.list_runs(limit=15)
-            return result, ckpt, runs
-
-        def _on_progress_ui(ev: object) -> None:
-            self._workflow_view.update_progress(ev)  # type: ignore[arg-type]
-
-        def _on_done(payload: object) -> None:
-            self._active_workflow_handle = None
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                self._show_error("Unexpected workflow execution result payload.")
-                return
-            result, ckpt, runs = payload
-            self._workflow_view.set_result(result)  # type: ignore[arg-type]
-            self._workflow_view.set_checkpoint(ckpt)  # type: ignore[arg-type]
-            self._workflow_view.set_runs(runs)  # type: ignore[arg-type]
-            self.statusBar().showMessage("Workflow execution finished.", 4000)
-
-        def _on_failed(err: str) -> None:
-            self._active_workflow_handle = None
-            self._workflow_view._cancel_button.setEnabled(False)
-            self._show_error(f"Workflow execution failed: {err}")
-
-        self._active_workflow_handle = self._bridge.submit(
-            _run,
-            on_progress=_on_progress_ui,
-            on_succeeded=_on_done,
-            on_failed=_on_failed,
-        )
-
-    def _on_workflow_cancel_run_requested(self, run_id: str) -> None:
-        """Signal cooperative cancellation on the backend loop for an active workflow run."""
-        self._workflow_view._cancel_button.setEnabled(False)
-        self._workflow_view._run_status_label.setText("Status: cancelling...")
-        loop = self._bridge.loop
-        engine = self._bridge.application.workflow_engine
-        if loop is not None and self._bridge.is_running:
-            loop.call_soon_threadsafe(engine.cancel_run, run_id)
-
-    def _on_workflow_resume_run_requested(self, run_id: str) -> None:
-        """Resume a workflow run from its latest checkpoint via AsyncBackendBridge."""
-        if not self._bridge.is_running:
-            self._show_error("Backend is not running; cannot resume workflow.")
-            return
-        self._workflow_view._cancel_button.setEnabled(True)
-        self._workflow_view._run_status_label.setText("Status: resuming...")
-
-        async def _resume(emit: ProgressEmitter) -> tuple[object, object, object]:
-            engine = self._bridge.application.workflow_engine
-
-            async def _on_progress(ev: object) -> None:
-                emit(ev)
-
-            result = await engine.resume_workflow(
-                run_id,
-                approval_handler=self._approval_bridge,
-                progress_callback=_on_progress,
-            )
-            ckpt = await engine.get_latest_checkpoint(result.run_id)
-            runs = await engine.list_runs(limit=15)
-            return result, ckpt, runs
-
-        def _on_progress_ui(ev: object) -> None:
-            self._workflow_view.update_progress(ev)  # type: ignore[arg-type]
-
-        def _on_done(payload: object) -> None:
-            self._active_workflow_handle = None
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                self._show_error("Unexpected workflow resume result payload.")
-                return
-            result, ckpt, runs = payload
-            self._workflow_view.set_result(result)  # type: ignore[arg-type]
-            self._workflow_view.set_checkpoint(ckpt)  # type: ignore[arg-type]
-            self._workflow_view.set_runs(runs)  # type: ignore[arg-type]
-            self.statusBar().showMessage("Workflow resume finished.", 4000)
-
-        def _on_failed(err: str) -> None:
-            self._active_workflow_handle = None
-            self._workflow_view._cancel_button.setEnabled(False)
-            self._show_error(f"Workflow resume failed: {err}")
-
-        self._active_workflow_handle = self._bridge.submit(
-            _resume,
-            on_progress=_on_progress_ui,
-            on_succeeded=_on_done,
-            on_failed=_on_failed,
-        )
+        """Connect WorkflowView signals through WorkflowController."""
+        self._workflow_controller.connect_signals()
 
     def refresh_workflow_runs(self) -> AsyncTaskHandle | None:
-        """Refresh persisted workflow runs list cleanly via AsyncBackendBridge."""
-        if not self._bridge.is_running:
-            return None
-
-        async def _fetch(_emit: ProgressEmitter) -> object:
-            engine = self._bridge.application.workflow_engine
-            if not engine.is_started:
-                return ()
-            return await engine.list_runs(limit=15)
-
-        def _apply(payload: object) -> None:
-            self._workflow_view.set_runs(payload)  # type: ignore[arg-type]
-
-        return self._bridge.submit(
-            _fetch,
-            on_succeeded=_apply,
-            on_failed=lambda err: self._show_error(f"Workflow history refresh failed: {err}"),
-        )
+        """Refresh persisted workflow runs list via WorkflowController."""
+        return self._workflow_controller.refresh_runs()
 
     def refresh_integrations_view(self) -> AsyncTaskHandle:
-        """Reload Phase 13 external integration connections, policies, and audits."""
-
-        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            mgr = self._bridge.application.integration_manager
-            return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            connections, policies, audits = payload
-            self._integrations_view.set_snapshot(connections, policies, audits)
-
-        return self._bridge.submit(
-            _fetch,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Reload Phase 13 external integrations via IntegrationsController."""
+        return self._integrations_controller.refresh()
 
     def connect_integration(
         self,
@@ -1586,81 +1437,18 @@ class MainWindow(QMainWindow):
         access_token: str,
         scope_preset: str,
     ) -> AsyncTaskHandle:
-        """Connect an external integration using least-privilege preset scopes."""
-
-        async def _connect(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            from aura.integrations import IntegrationProviderId
-
-            mgr = self._bridge.application.integration_manager
-            pid = IntegrationProviderId(provider)
-            policy = mgr.get_policy(pid)
-            if scope_preset == "all_supported":
-                scopes = (
-                    policy.read_scopes
-                    + policy.draft_scopes
-                    + policy.create_scopes
-                    + policy.send_scopes
-                )
-            elif scope_preset == "read_and_draft":
-                scopes = policy.read_scopes + policy.draft_scopes
-            else:
-                scopes = policy.read_scopes
-            mgr.connect(pid, account_label, access_token, scopes)
-            return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            connections, policies, audits = payload
-            self._integrations_view.set_snapshot(connections, policies, audits)
-
-        return self._bridge.submit(
-            _connect,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
+        """Connect an external integration via IntegrationsController."""
+        return self._integrations_controller.connect(
+            provider, account_label, access_token, scope_preset
         )
 
     def disconnect_integration(self, provider: str) -> AsyncTaskHandle:
-        """Revoke active OAuth token and disconnect the chosen integration."""
-
-        async def _disconnect(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            from aura.integrations import IntegrationProviderId
-
-            mgr = self._bridge.application.integration_manager
-            pid = IntegrationProviderId(provider)
-            mgr.disconnect_and_revoke(pid)
-            return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            connections, policies, audits = payload
-            self._integrations_view.set_snapshot(connections, policies, audits)
-
-        return self._bridge.submit(
-            _disconnect,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Revoke and disconnect an integration via IntegrationsController."""
+        return self._integrations_controller.disconnect(provider)
 
     def refresh_vision_view(self) -> AsyncTaskHandle:
-        """Reload Phase 14 multimodal providers, pending fixes, and redacted audits."""
-
-        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            eng = self._bridge.application.multimodal_engine
-            return eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            providers, fixes, audits = payload
-            self._vision_view.set_snapshot(providers, fixes, audits)
-
-        return self._bridge.submit(
-            _fetch,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Reload Phase 14 multimodal state via VisionController."""
+        return self._vision_controller.refresh()
 
     def analyze_multimodal_from_ui(
         self,
@@ -1670,292 +1458,38 @@ class MainWindow(QMainWindow):
         prompt: str,
         screenshot_authorized: bool,
     ) -> AsyncTaskHandle:
-        """Run a privacy-aware multimodal task from VisionView via AsyncBackendBridge."""
-
-        async def _run(_emit: ProgressEmitter) -> tuple[object, object, object, object]:
-            from aura.multimodal import (
-                ImageSourceKind,
-                VisualTaskKind,
-                analyze_pdf_page_file,
-                load_approved_image_file,
-            )
-
-            app = self._bridge.application
-            eng = app.multimodal_engine
-            roots = app.settings.agent_approved_directories
-            kind = VisualTaskKind(task_kind)
-
-            if kind is VisualTaskKind.PDF_PAGE_ANALYSIS:
-                res = await analyze_pdf_page_file(
-                    eng,
-                    file_path,
-                    page_number,
-                    prompt=prompt,
-                    approved_directories=roots,
-                )
-            elif kind in (
-                VisualTaskKind.SCREENSHOT_UNDERSTANDING,
-                VisualTaskKind.UI_UNDERSTANDING,
-            ):
-                raw_bytes = None
-                if file_path:
-                    _, raw_bytes = load_approved_image_file(
-                        file_path,
-                        approved_directories=roots,
-                        config=eng.config,
-                        source_kind=ImageSourceKind.SCREENSHOT,
-                    )
-                res = await eng.analyze_screenshot(
-                    prompt=prompt,
-                    authorized=screenshot_authorized,
-                    screenshot_bytes=raw_bytes,
-                    task_kind=kind,
-                )
-            elif kind is VisualTaskKind.VOICE_IMAGE_WORKFLOW:
-                _, raw_bytes = load_approved_image_file(
-                    file_path,
-                    approved_directories=roots,
-                    config=eng.config,
-                    source_kind=ImageSourceKind.SCREENSHOT,
-                )
-                res = await eng.run_voice_image_workflow(
-                    voice_transcript=prompt,
-                    image_bytes=raw_bytes,
-                    source_kind=ImageSourceKind.SCREENSHOT,
-                    authorized=screenshot_authorized,
-                )
-            else:
-                res = await eng.analyze_image_file(
-                    file_path,
-                    prompt=prompt,
-                    task_kind=kind,
-                )
-            return res, eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 4:
-                return
-            res, providers, fixes, audits = payload
-            self._vision_view.set_analysis_result(res)
-            self._vision_view.set_snapshot(providers, fixes, audits)
-
-        return self._bridge.submit(
-            _run,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
+        """Run a multimodal analysis task via VisionController."""
+        return self._vision_controller.analyze(
+            task_kind, file_path, page_number, prompt, screenshot_authorized
         )
 
     def approve_multimodal_fix(self, action_id: str) -> AsyncTaskHandle:
-        """Approve a selected proposed multimodal fix action explicitly from the UI."""
-
-        async def _approve(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            eng = self._bridge.application.multimodal_engine
-
-            async def _confirm(fix: object) -> dict[str, object]:
-                return {"approved": True, "action_id": getattr(fix, "action_id", action_id)}
-
-            await eng.execute_proposed_fix(action_id, approved=True, executor=_confirm)
-            return eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            providers, fixes, audits = payload
-            self._vision_view.set_snapshot(providers, fixes, audits)
-
-        return self._bridge.submit(
-            _approve,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Approve a proposed multimodal fix via VisionController."""
+        return self._vision_controller.approve_fix(action_id)
 
     def refresh_proactive_view(self) -> AsyncTaskHandle:
-        """Reload Phase 15 scheduler snapshot, scheduled tasks, and notifications."""
-
-        async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            svc = self._bridge.application.proactive_service
-            snap = await svc.get_status_snapshot()
-            tasks = await svc.list_tasks(limit=200)
-            notifs = await svc.notifications.list_notifications(limit=100)
-            return snap, tasks, notifs
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            snap, tasks, notifs = payload
-            self._proactive_view.set_snapshot(snap, tasks, notifs)
-
-        return self._bridge.submit(
-            _fetch,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Reload Phase 15 proactive dashboard state via ProactiveController."""
+        return self._proactive_controller.refresh()
 
     def pause_proactive_scheduler(self) -> AsyncTaskHandle:
-        """Pause the global proactive scheduler and refresh the dashboard."""
-
-        async def _pause(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            svc = self._bridge.application.proactive_service
-            svc.pause_scheduler()
-            return (
-                await svc.get_status_snapshot(),
-                await svc.list_tasks(limit=200),
-                await svc.notifications.list_notifications(limit=100),
-            )
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            self._proactive_view.set_snapshot(payload[0], payload[1], payload[2])
-            self.statusBar().showMessage("Proactive scheduler paused", 3000)
-
-        return self._bridge.submit(_pause, on_succeeded=_apply, on_failed=self._show_error)
+        """Pause the global proactive scheduler via ProactiveController."""
+        return self._proactive_controller.pause_scheduler()
 
     def resume_proactive_scheduler(self) -> AsyncTaskHandle:
-        """Resume the global proactive scheduler and refresh the dashboard."""
-
-        async def _resume(_emit: ProgressEmitter) -> tuple[object, object, object]:
-            svc = self._bridge.application.proactive_service
-            svc.resume_scheduler()
-            return (
-                await svc.get_status_snapshot(),
-                await svc.list_tasks(limit=200),
-                await svc.notifications.list_notifications(limit=100),
-            )
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 3:
-                return
-            self._proactive_view.set_snapshot(payload[0], payload[1], payload[2])
-            self.statusBar().showMessage("Proactive scheduler resumed", 3000)
-
-        return self._bridge.submit(
-            _resume,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Resume the global proactive scheduler via ProactiveController."""
+        return self._proactive_controller.resume_scheduler()
 
     def tick_proactive_scheduler(self) -> AsyncTaskHandle:
-        """Run one immediate due-task tick and refresh the proactive dashboard."""
-
-        async def _tick(_emit: ProgressEmitter) -> tuple[int, object, object, object]:
-            svc = self._bridge.application.proactive_service
-            runs = await svc.tick()
-            return (
-                len(runs),
-                await svc.get_status_snapshot(),
-                await svc.list_tasks(limit=200),
-                await svc.notifications.list_notifications(limit=100),
-            )
-
-        def _apply(payload: object) -> None:
-            if not isinstance(payload, tuple) or len(payload) != 4:
-                return
-            run_count, snap, tasks, notifs = payload
-            self._proactive_view.set_snapshot(snap, tasks, notifs)
-            self.statusBar().showMessage(f"Executed {run_count} due proactive task(s)", 3000)
-
-        return self._bridge.submit(_tick, on_succeeded=_apply, on_failed=self._show_error)
+        """Run one due-task scheduler tick via ProactiveController."""
+        return self._proactive_controller.tick_scheduler()
 
     def schedule_proactive_task_from_ui(self, payload: dict[str, Any]) -> AsyncTaskHandle:
-        """Create a user-configured scheduled task from ProactiveDashboardView."""
-
-        async def _schedule(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
-            from datetime import UTC, datetime, timedelta
-
-            from aura.proactive import ProactiveTaskKind, ScheduleKind, ScheduleSpec
-
-            svc = self._bridge.application.proactive_service
-            now = datetime.now(UTC)
-            title = str(payload.get("title") or "").strip()
-            task_kind = ProactiveTaskKind(str(payload["task_kind"]))
-            sched_kind = ScheduleKind(str(payload["schedule_kind"]))
-            raw_val = str(payload.get("schedule_value") or "").strip()
-            tz_name = str(payload.get("timezone") or "UTC").strip() or "UTC"
-
-            if sched_kind is ScheduleKind.ONCE:
-                mins = float(raw_val or "15")
-                spec = ScheduleSpec(
-                    kind=ScheduleKind.ONCE,
-                    timezone=tz_name,
-                    run_at=now + timedelta(minutes=max(0.0, mins)),
-                )
-            elif sched_kind is ScheduleKind.INTERVAL:
-                mins = float(raw_val or "30")
-                spec = ScheduleSpec(
-                    kind=ScheduleKind.INTERVAL,
-                    timezone=tz_name,
-                    interval_seconds=max(10, int(mins * 60)),
-                )
-            else:
-                spec = ScheduleSpec(
-                    kind=ScheduleKind.DAILY,
-                    timezone=tz_name,
-                    time_of_day=raw_val or "09:00",
-                )
-
-            rec = await svc.schedule_task(
-                title=title,
-                task_kind=task_kind,
-                schedule=spec,
-                payload={"message": title},
-                user_configured=True,
-                now=now,
-            )
-            return (
-                rec.title,
-                await svc.get_status_snapshot(),
-                await svc.list_tasks(limit=200),
-                await svc.notifications.list_notifications(limit=100),
-            )
-
-        def _apply(result: object) -> None:
-            if not isinstance(result, tuple) or len(result) != 4:
-                return
-            title, snap, tasks, notifs = result
-            self._proactive_view.set_snapshot(snap, tasks, notifs)
-            self.statusBar().showMessage(f"Scheduled proactive task: {title}", 3000)
-
-        return self._bridge.submit(
-            _schedule,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Schedule a proactive task via ProactiveController."""
+        return self._proactive_controller.schedule_task(payload)
 
     def manage_proactive_task_from_ui(self, task_id: str, operation: str) -> AsyncTaskHandle:
-        """Pause, resume, approve, or cancel a scheduled task from the UI."""
-
-        async def _manage(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
-            svc = self._bridge.application.proactive_service
-            if operation == "pause_task":
-                rec = await svc.pause_task(task_id)
-            elif operation == "resume_task":
-                rec = await svc.resume_task(task_id)
-            elif operation == "approve_task":
-                rec = await svc.approve_task(task_id)
-            elif operation == "cancel_task":
-                rec = await svc.cancel_task(task_id)
-            else:
-                raise ValueError(f"Unsupported proactive task operation: '{operation}'.")
-            return (
-                rec.status.value,
-                await svc.get_status_snapshot(),
-                await svc.list_tasks(limit=200),
-                await svc.notifications.list_notifications(limit=100),
-            )
-
-        def _apply(result: object) -> None:
-            if not isinstance(result, tuple) or len(result) != 4:
-                return
-            new_status, snap, tasks, notifs = result
-            self._proactive_view.set_snapshot(snap, tasks, notifs)
-            self.statusBar().showMessage(f"Task updated: {new_status}", 3000)
-
-        return self._bridge.submit(
-            _manage,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
-        )
+        """Manage a scheduled proactive task via ProactiveController."""
+        return self._proactive_controller.manage_task(task_id, operation)
 
     def update_proactive_notification_from_ui(
         self,
@@ -1963,37 +1497,7 @@ class MainWindow(QMainWindow):
         operation: str,
         snooze_minutes: int = 15,
     ) -> AsyncTaskHandle:
-        """Read, acknowledge, dismiss, or snooze a proactive notification."""
-
-        async def _update(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
-            from aura.proactive import NotificationStatus
-
-            svc = self._bridge.application.proactive_service
-            if operation == "snooze":
-                rec = await svc.notifications.snooze(notification_id, minutes=snooze_minutes)
-            else:
-                status_map = {
-                    "read": NotificationStatus.READ,
-                    "acknowledge": NotificationStatus.ACKNOWLEDGED,
-                    "dismiss": NotificationStatus.DISMISSED,
-                }
-                rec = await svc.notifications.mark_status(notification_id, status_map[operation])
-            return (
-                rec.status.value,
-                await svc.get_status_snapshot(),
-                await svc.list_tasks(limit=200),
-                await svc.notifications.list_notifications(limit=100),
-            )
-
-        def _apply(result: object) -> None:
-            if not isinstance(result, tuple) or len(result) != 4:
-                return
-            new_status, snap, tasks, notifs = result
-            self._proactive_view.set_snapshot(snap, tasks, notifs)
-            self.statusBar().showMessage(f"Notification marked {new_status}", 3000)
-
-        return self._bridge.submit(
-            _update,
-            on_succeeded=_apply,
-            on_failed=self._show_error,
+        """Update a proactive notification via ProactiveController."""
+        return self._proactive_controller.update_notification(
+            notification_id, operation, snooze_minutes
         )

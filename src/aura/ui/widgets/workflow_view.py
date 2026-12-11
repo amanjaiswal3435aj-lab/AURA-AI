@@ -334,3 +334,19 @@ class WorkflowView(QWidget):
             _ = item
         if runs:
             self._resume_button.setEnabled(True)
+
+    def set_summary(self, text: str) -> None:
+        """Update the workflow summary text."""
+        self._summary_label.setText(text)
+
+    def set_run_state(
+        self,
+        status_text: str | None = None,
+        *,
+        cancel_enabled: bool | None = None,
+    ) -> None:
+        """Update the workflow run status label and cancel button state."""
+        if status_text is not None:
+            self._run_status_label.setText(status_text)
+        if cancel_enabled is not None:
+            self._cancel_button.setEnabled(cancel_enabled)
