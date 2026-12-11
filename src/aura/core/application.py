@@ -288,6 +288,7 @@ class Application:
         # Phase 13B External Application Integrations (21st service).
         self._integration_manager = ExternalIntegrationManager(
             config=settings.to_integration_config(),
+            db=self._database_manager,
         )
         self._services.register_instance(
             ExternalIntegrationManager,

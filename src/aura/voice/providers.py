@@ -3,10 +3,13 @@
 import asyncio
 import importlib.util
 import io
+import logging
 import wave
 from collections.abc import Callable, Sequence
 
 from aura.voice.contracts import AudioInputDevice, TranscriptionResult
+
+logger = logging.getLogger(__name__)
 
 
 def is_package_available(package_name: str) -> bool:
@@ -251,8 +254,8 @@ def _co_uninit(com_mod: object | None) -> None:
     if callable(uninit):
         try:
             uninit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("COM CoUninitialize cleanup failed: %s", exc)
 
 
 class LocalTtsAdapter:
@@ -296,8 +299,8 @@ class LocalTtsAdapter:
             if callable(stop_fn):
                 try:
                     stop_fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Local TTS stop() failed: %s", exc)
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
 

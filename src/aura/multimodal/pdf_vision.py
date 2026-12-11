@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from aura.multimodal.privacy import (
     detect_mime_and_dimensions,
 )
 from aura.tools.path_security import normalize_approved_roots, resolve_approved_path
+
+logger = logging.getLogger(__name__)
 
 
 def _extract_embedded_png_or_jpeg(raw_pdf: bytes) -> list[bytes]:
@@ -36,8 +39,8 @@ def _extract_embedded_png_or_jpeg(raw_pdf: bytes) -> list[bytes]:
         try:
             detect_mime_and_dimensions(candidate)
             found.append(candidate)
-        except MultimodalInputError:
-            pass
+        except MultimodalInputError as exc:
+            logger.debug("Skipping invalid embedded PNG candidate in PDF: %s", exc)
         pos = end_idx + 8
 
     pos = 0
@@ -94,7 +97,7 @@ def extract_pdf_page_images(
                 except MultimodalInputError:
                     continue
     except ImportError:
-        pass
+        logger.debug("pypdf not available; falling back to embedded PDF image scan.")
     except MultimodalInputError:
         raise
     except Exception:

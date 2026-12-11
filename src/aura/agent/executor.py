@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -34,6 +35,7 @@ from aura.tools.contracts import (
     ToolExecutionStatus,
     ToolInvocationRequest,
     ToolRiskLevel,
+    tool_approval_context,
 )
 from aura.tools.exceptions import (
     ToolExecutionError,
@@ -42,6 +44,8 @@ from aura.tools.exceptions import (
     ToolValidationError,
 )
 from aura.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 SleepFunc = Callable[[float], Awaitable[None]]
 
@@ -605,7 +609,10 @@ class ToolExecutor:
                     try:
                         await asyncio.wait({exec_task}, timeout=_CANCEL_GRACE_SECONDS)
                     except asyncio.CancelledError:
-                        pass
+                        logger.debug(
+                            "Cancellation grace wait interrupted for invocation %s.",
+                            invocation_id,
+                        )
                     worker_still_active = not exec_task.done()
 
                 if exec_task.done() and not exec_task.cancelled():
@@ -1084,20 +1091,21 @@ class ToolExecutor:
             worker_active=True,
         )
         try:
-            (
-                raw_output,
-                attempts,
-                failure_status,
-                failure_lifecycle,
-                failure_error,
-                worker_still_active,
-            ) = await self._invoke_with_retries(
-                tool,
-                validated_input,
-                invocation_id=request.invocation_id,
-                intent_audit_id=intent_audit_id,
-                started_monotonic=started,
-            )
+            with tool_approval_context(approval_status is ApprovalStatus.APPROVED):
+                (
+                    raw_output,
+                    attempts,
+                    failure_status,
+                    failure_lifecycle,
+                    failure_error,
+                    worker_still_active,
+                ) = await self._invoke_with_retries(
+                    tool,
+                    validated_input,
+                    invocation_id=request.invocation_id,
+                    intent_audit_id=intent_audit_id,
+                    started_monotonic=started,
+                )
         except asyncio.CancelledError:
             duration = self._elapsed_ms(started)
             snap = self.get_operation_snapshot(request.invocation_id)
@@ -1145,8 +1153,12 @@ class ToolExecutor:
                         duration_ms=duration,
                     )
                 )
-            except Exception:
-                pass
+            except Exception as audit_exc:
+                logger.warning(
+                    "Failed to finalize cancellation audit for tool '%s': %s",
+                    metadata.name,
+                    audit_exc,
+                )
             raise
 
         if failure_status is not None:

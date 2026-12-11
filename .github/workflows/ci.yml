@@ -1,0 +1,35 @@
+name: AURA AI Windows CI
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Install Python 3.14.10
+        run: uv python install 3.14.10
+      - name: Sync locked environment
+        run: uv sync --locked --python 3.14.10
+      - name: Verify lockfile
+        run: uv lock --check
+      - name: Ruff lint and format check
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+      - name: Run full pytest suite
+        run: uv run pytest -q
+      - name: Run security and hygiene gates under python -O
+        run: |
+          uv run python -O -m pytest tests/unit/test_s0_sec001_multimodal_auth.py tests/unit/test_s1a_sec002_token_vault.py tests/unit/test_s1b_sec003_sec005_auth_and_ssrf.py tests/unit/test_s2b_bug002_integration_persistence.py tests/unit/test_s2c_bug004_rel001_hygiene.py tests/unit/test_s3_test001_perf001_matrix_and_pooling.py tests/unit/test_s4_dep001_packaging_and_docs.py -q
+      - name: Build wheel and verify Alembic migrations bundled
+        run: |
+          uv build --wheel --out-dir dist-ci
+          uv run python scripts/_write_s4.py --verify-wheel dist-ci

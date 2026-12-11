@@ -23,6 +23,7 @@ from aura.integrations.service import (
 from aura.integrations.vault import (
     InMemoryTokenVault,
     LocalEncryptedTokenVault,
+    TokenVaultError,
     TokenVaultProtocol,
 )
 
@@ -42,6 +43,7 @@ __all__ = [
     "LocalEncryptedTokenVault",
     "OfficialApiHttpClient",
     "ProviderAdapterRegistry",
+    "TokenVaultError",
     "TokenVaultProtocol",
     "validate_official_endpoint",
 ]

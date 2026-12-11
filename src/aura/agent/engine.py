@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from aura.agent.exceptions import ExecutionLimitExceededError
+from aura.agent.exceptions import ExecutionLimitExceededError, PlanningError
 from aura.agent.executor import ToolExecutor
 from aura.agent.planner import (
     ExecutionPlan,
@@ -259,8 +259,8 @@ class AgentEngine:
         if source_record is None or not source_record.tool_results:
             return []
 
-        assert step.expand_list_field is not None
-        assert step.expand_target_argument is not None
+        if step.expand_list_field is None or step.expand_target_argument is None:
+            raise PlanningError(f"Step '{step.step_id}' is missing expansion target metadata.")
 
         expanded: list[dict[str, Any]] = []
         for res in source_record.tool_results:
@@ -324,8 +324,7 @@ class AgentEngine:
             and (bool(all_tool_results) or not goal.requires_tools)
         )
 
-        if can_use_llm:
-            assert self._ai_manager is not None
+        if can_use_llm and self._ai_manager is not None:
             selected = self._ai_manager.selected_model
             resolved_model = model_id or (selected.model_id if selected else None)
             resolved_provider = provider_id or (selected.provider_id if selected else None)
@@ -513,7 +512,8 @@ class AgentEngine:
                     step_started = datetime.now(UTC)
 
                     if step.kind is PlanStepKind.TOOL_CALL:
-                        assert step.tool_name is not None
+                        if not step.tool_name:
+                            raise PlanningError(f"Plan step '{step.step_id}' is missing tool_name.")
                         dep_failed = any(
                             records_by_id[dep].status
                             in (

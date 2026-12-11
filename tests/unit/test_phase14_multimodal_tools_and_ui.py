@@ -10,12 +10,25 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from aura.agent.policy import ApprovalDecision, ApprovalRequest
 from aura.core.application import Application
 from aura.core.config import Settings
 from aura.multimodal import MultimodalEngine
 from aura.tools.contracts import ToolExecutionStatus, ToolInvocationRequest
 from aura.ui import AsyncBackendBridge, MainWindow
 from aura.ui.widgets.vision_view import VisionView
+
+
+class _ApproveAllHandler:
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision(
+            request_id=request.request_id,
+            approved=True,
+            decided_by="test_user",
+            note="Approved in Phase 14C unit test.",
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
+        )
 
 
 def _qapp() -> QApplication:
@@ -77,32 +90,29 @@ async def test_phase14c_application_registers_66_tools_and_executes_multimodal_t
         assert img_res.output["allowed"] is True
         assert img_res.output["provider_locality"] == "local"
 
-        # 2. Unauthorized screenshot is denied cleanly
+        # 2. Unapproved screenshot requires explicit PolicyEngine/ApprovalHandler approval
         unauth_shot = await app.tool_executor.execute(
             ToolInvocationRequest(
                 tool_name="multimodal_analyze_screenshot",
                 arguments={
                     "prompt": "Explain the error shown on my screen.",
-                    "authorized": False,
                     "screenshot_path": str(img_path),
                 },
             )
         )
-        assert unauth_shot.status is ToolExecutionStatus.SUCCEEDED
-        assert unauth_shot.output is not None
-        assert unauth_shot.output["allowed"] is False
+        assert unauth_shot.status is ToolExecutionStatus.APPROVAL_REQUIRED
 
-        # 3. Authorized screenshot explains error and proposes approval-gated fix
+        # 3. Explicitly approved screenshot explains error and proposes approval-gated fix
         auth_shot = await app.tool_executor.execute(
             ToolInvocationRequest(
                 tool_name="multimodal_analyze_screenshot",
                 arguments={
                     "prompt": "Explain the error shown on my screen.",
-                    "authorized": True,
                     "screenshot_path": str(img_path),
                     "window_title": "VS Code Terminal",
                 },
-            )
+            ),
+            approval_handler=_ApproveAllHandler(),
         )
         assert auth_shot.status is ToolExecutionStatus.SUCCEEDED
         assert auth_shot.output is not None
@@ -127,7 +137,7 @@ async def test_phase14c_application_registers_66_tools_and_executes_multimodal_t
         assert pdf_res.output["allowed"] is True
         assert "page=1" in pdf_res.output["input_scope"]
 
-        # 5. Voice+image workflow tool returns spoken summary
+        # 5. Voice+image screenshot workflow requires approval and returns spoken summary
         vi_res = await app.tool_executor.execute(
             ToolInvocationRequest(
                 tool_name="multimodal_voice_image_workflow",
@@ -135,26 +145,36 @@ async def test_phase14c_application_registers_66_tools_and_executes_multimodal_t
                     "voice_transcript": "Explain the error shown on my screen.",
                     "file_path": str(img_path),
                     "is_screenshot": True,
-                    "authorized": True,
                 },
-            )
+            ),
+            approval_handler=_ApproveAllHandler(),
         )
         assert vi_res.status is ToolExecutionStatus.SUCCEEDED
         assert vi_res.output is not None
         assert vi_res.output["allowed"] is True
         assert vi_res.output["spoken_summary"]
 
-        # 6. Proposed fix tool fails closed without approval=True and succeeds with approval=True
-        fix_tool = app.tool_registry.get("multimodal_approve_fix_action")
-        unapp_fix = await fix_tool.execute(
-            fix_tool.input_model(action_id=fix_ids[0], approved=False)
+        # 6. Proposed fix tool requires verified ToolExecutor approval and records truthfully
+        unapp_fix = await app.tool_executor.execute(
+            ToolInvocationRequest(
+                tool_name="multimodal_approve_fix_action",
+                arguments={"action_id": fix_ids[0]},
+            )
         )
-        assert unapp_fix.allowed is False
-        assert unapp_fix.status == "approval_required"
+        assert unapp_fix.status is ToolExecutionStatus.APPROVAL_REQUIRED
 
-        app_fix = await fix_tool.execute(fix_tool.input_model(action_id=fix_ids[0], approved=True))
-        assert app_fix.allowed is True
-        assert app_fix.status == "approved_and_executed"
+        app_fix = await app.tool_executor.execute(
+            ToolInvocationRequest(
+                tool_name="multimodal_approve_fix_action",
+                arguments={"action_id": fix_ids[0]},
+            ),
+            approval_handler=_ApproveAllHandler(),
+        )
+        assert app_fix.status is ToolExecutionStatus.SUCCEEDED
+        assert app_fix.output is not None
+        assert app_fix.output["allowed"] is True
+        assert app_fix.output["status"] == "approved_recorded"
+        assert app_fix.output["data"]["executed"] is False
     finally:
         await app.shutdown()
 

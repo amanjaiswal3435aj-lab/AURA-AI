@@ -604,7 +604,8 @@ class AIProviderManager:
                         break
                     raise
 
-        assert last_error is not None  # pragma: no cover
+        if last_error is None:  # pragma: no cover
+            raise AIProviderError("Provider execution failed without an error detail.")
         raise last_error
 
     async def generate(
@@ -798,7 +799,8 @@ class AIProviderManager:
                     if callable(aclose):
                         await aclose()
 
-        assert last_error is not None  # pragma: no cover
+        if last_error is None:  # pragma: no cover
+            raise AIProviderError("Provider execution failed without an error detail.")
         raise last_error
 
     async def unload_provider(self, provider_id: str, model_id: str | None = None) -> None:

@@ -110,7 +110,8 @@ def compute_next_run(
         return target_utc
 
     if spec.kind is ScheduleKind.INTERVAL:
-        assert spec.interval_seconds is not None
+        if spec.interval_seconds is None:
+            raise ProactiveScheduleError("INTERVAL schedule requires interval_seconds.")
         if run_count == 0 and spec.run_at is not None:
             candidate = ensure_utc(spec.run_at)
             if candidate > ref_utc or (include_exact and candidate >= ref_utc):
@@ -127,7 +128,8 @@ def compute_next_run(
 
     tz = get_zoneinfo(spec.timezone)
     local_ref = ref_utc.astimezone(tz)
-    assert spec.time_of_day is not None
+    if spec.time_of_day is None:
+        raise ProactiveScheduleError("Calendar schedule requires time_of_day.")
     hour, minute = parse_hhmm(spec.time_of_day)
 
     def _is_eligible(candidate_utc: datetime) -> bool:
@@ -173,7 +175,8 @@ def compute_next_run(
         raise ProactiveScheduleError("Unable to resolve next WEEKLY occurrence.")
 
     if spec.kind is ScheduleKind.MONTHLY:
-        assert spec.day_of_month is not None
+        if spec.day_of_month is None:
+            raise ProactiveScheduleError("MONTHLY schedule requires day_of_month.")
         year = local_ref.year
         month = local_ref.month
         for _ in range(0, 14):

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
@@ -15,22 +16,66 @@ from aura.integrations.contracts import (
 )
 
 
+def _has_unsafe_path_segments(raw_path: str) -> bool:
+    """Detect dot-segment traversal or encoded slash/backslash smuggling in URL paths."""
+    if "\\" in raw_path:
+        return True
+    lowered = raw_path.lower()
+    if "%2f" in lowered or "%5c" in lowered or "%00" in lowered:
+        return True
+    for candidate in (raw_path, unquote(raw_path)):
+        if "\\" in candidate or "\x00" in candidate:
+            return True
+        segments = candidate.split("/")
+        if any(seg in (".", "..") for seg in segments):
+            return True
+    return False
+
+
+def _matches_allowlist_prefix(parsed_url: Any, prefix: str) -> bool:
+    """Match HTTPS scheme, exact hostname, port, and strict path-segment boundary."""
+    p_prefix = urlparse(prefix)
+    if p_prefix.scheme.lower() != "https" or not p_prefix.hostname:
+        return False
+    if parsed_url.hostname.lower() != p_prefix.hostname.lower():
+        return False
+    url_port = parsed_url.port or 443
+    prefix_port = p_prefix.port or 443
+    if url_port != prefix_port:
+        return False
+    u_path = parsed_url.path or "/"
+    p_path = p_prefix.path or "/"
+    if p_path.endswith("/"):
+        return u_path.startswith(p_path)
+    return u_path == p_path or u_path.startswith(f"{p_path}/")
+
+
 def validate_official_endpoint(url: str, policy: IntegrationScopePolicy) -> str:
     """Ensure every outbound API URL uses HTTPS and matches the provider's official allowlist."""
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url) or "\\" in url:
+        raise ValueError(f"Malformed external integration endpoint URL: {url!r}")
     parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.netloc:
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"External integration endpoint must use HTTPS: {url}")
     if parsed.username or parsed.password:
         raise ValueError("Credentials in URL are forbidden for external integrations.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in external integration endpoint: {url}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"Non-standard HTTPS port is forbidden for integrations: {url}")
+    if _has_unsafe_path_segments(parsed.path):
+        raise ValueError(f"Unsafe path traversal in external integration endpoint: {url}")
     if not policy.endpoint_allowlist:
         raise ValueError(f"No official endpoint allowlist configured for {policy.provider_id}.")
-    if not any(url.startswith(prefix) for prefix in policy.endpoint_allowlist):
+    if not any(_matches_allowlist_prefix(parsed, p) for p in policy.endpoint_allowlist):
         raise ValueError(f"URL '{url}' is outside official allowlist for {policy.display_name}.")
     return url
 
 
 class OfficialApiHttpClient:
-    """Thin HTTPS client wrapper with redirect blocking and injectable transport for tests."""
+    """Pooled HTTPS client wrapper with redirect blocking and injectable transport."""
 
     def __init__(
         self,
@@ -40,6 +85,39 @@ class OfficialApiHttpClient:
     ) -> None:
         self._timeout = timeout_seconds
         self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def is_client_open(self) -> bool:
+        """Return True when a pooled httpx.AsyncClient is currently open."""
+        return self._client is not None and not self._client.is_closed
+
+    def _get_or_create_client(self) -> httpx.AsyncClient:
+        running_loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not running_loop:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                follow_redirects=False,
+                transport=self._transport,
+            )
+            self._client_loop = running_loop
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the pooled httpx.AsyncClient cleanly if open."""
+        client = self._client
+        self._client = None
+        self._client_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def __aenter__(self) -> OfficialApiHttpClient:
+        self._get_or_create_client()
+        return self
+
+    async def __aexit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        await self.aclose()
 
     async def request_json(
         self,
@@ -60,23 +138,19 @@ class OfficialApiHttpClient:
         }
         if extra_headers:
             headers.update(extra_headers)
-        async with httpx.AsyncClient(
-            timeout=self._timeout,
-            follow_redirects=False,
-            transport=self._transport,
-        ) as client:
-            resp = await client.request(
-                method=method,
-                url=safe_url,
-                params=params,
-                json=json_body,
-                headers=headers,
-            )
-            resp.raise_for_status()
-            if not resp.content:
-                return {"status_code": resp.status_code}
-            data = resp.json()
-            return data if isinstance(data, dict) else {"items": data}
+        client = self._get_or_create_client()
+        resp = await client.request(
+            method=method,
+            url=safe_url,
+            params=params,
+            json=json_body,
+            headers=headers,
+        )
+        resp.raise_for_status()
+        if not resp.content:
+            return {"status_code": resp.status_code}
+        data = resp.json()
+        return data if isinstance(data, dict) else {"items": data}
 
 
 class ProviderAdapterRegistry:

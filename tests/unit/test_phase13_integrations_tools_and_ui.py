@@ -9,6 +9,7 @@ import httpx
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from aura.agent.policy import ApprovalDecision, ApprovalRequest
 from aura.core.application import Application
 from aura.core.config import Settings
 from aura.integrations import (
@@ -20,6 +21,18 @@ from aura.integrations import (
 )
 from aura.tools.contracts import ToolExecutionStatus, ToolInvocationRequest
 from aura.ui.widgets.integrations_view import IntegrationsView
+
+
+class _ApproveAllHandler:
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision(
+            request_id=request.request_id,
+            approved=True,
+            decided_by="test_user",
+            note="Approved in Phase 13C unit test.",
+            invocation_id=request.invocation_id,
+            arguments_digest=request.arguments_digest,
+        )
 
 
 def _qapp() -> QApplication:
@@ -118,27 +131,32 @@ async def test_phase13c_application_registers_61_tools_and_enforces_policies(
         assert draft_out.allowed is True
         assert draft_out.data["sent"] is False
 
-        send_tool = app.tool_registry.get("integration_send_email")
-        unapproved = await send_tool.execute(
-            send_tool.input_model(
-                provider="gmail",
-                recipient_or_draft_id="peer@example.com",
-                body_text="Hello",
-                approved=False,
+        unapproved = await app.tool_executor.execute(
+            ToolInvocationRequest(
+                tool_name="integration_send_email",
+                arguments={
+                    "provider": "gmail",
+                    "recipient_or_draft_id": "peer@example.com",
+                    "body_text": "Hello",
+                },
             )
         )
-        assert unapproved.allowed is False
-        assert unapproved.status == "approval_required"
+        assert unapproved.status is ToolExecutionStatus.APPROVAL_REQUIRED
 
-        approved = await send_tool.execute(
-            send_tool.input_model(
-                provider="gmail",
-                recipient_or_draft_id="peer@example.com",
-                body_text="Hello",
-                approved=True,
-            )
+        approved = await app.tool_executor.execute(
+            ToolInvocationRequest(
+                tool_name="integration_send_email",
+                arguments={
+                    "provider": "gmail",
+                    "recipient_or_draft_id": "peer@example.com",
+                    "body_text": "Hello",
+                },
+            ),
+            approval_handler=_ApproveAllHandler(),
         )
-        assert approved.allowed is True
+        assert approved.status is ToolExecutionStatus.SUCCEEDED
+        assert approved.output is not None
+        assert approved.output["allowed"] is True
 
         revoked = app.integration_manager.disconnect_and_revoke(IntegrationProviderId.GMAIL)
         assert revoked.status is IntegrationConnectionStatus.REVOKED

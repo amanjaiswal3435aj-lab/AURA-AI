@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import logging
 import os
 import shutil
 import stat
@@ -30,6 +31,8 @@ from aura.tools.path_security import (
     resolve_approved_path,
     validate_path_component,
 )
+
+logger = logging.getLogger(__name__)
 
 _EXTENSION_CATEGORIES: dict[str, str] = {
     ".txt": "documents",
@@ -721,8 +724,12 @@ class CopyPathTool(BaseTool[CopyPathInput, CopyPathOutput]):
                 for new_dir in reversed(created_dirs):
                     try:
                         new_dir.rmdir()
-                    except OSError:
-                        pass
+                    except OSError as cleanup_exc:
+                        logger.debug(
+                            "Rollback could not remove directory %s: %s",
+                            new_dir,
+                            cleanup_exc,
+                        )
                 if not rollback_complete:
                     raise ToolExecutionError(
                         f"Directory copy failed ({exc}) and rollback was incomplete. "
@@ -1697,8 +1704,12 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
             for new_dir in reversed(created_dirs):
                 try:
                     new_dir.rmdir()
-                except OSError:
-                    pass
+                except OSError as cleanup_exc:
+                    logger.debug(
+                        "Archive rollback could not remove directory %s: %s",
+                        new_dir,
+                        cleanup_exc,
+                    )
             if not rollback_complete:
                 raise ToolExecutionError(
                     f"Archive extraction failed ({exc}). Rollback incomplete; original backups "

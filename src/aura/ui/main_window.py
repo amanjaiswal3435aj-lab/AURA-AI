@@ -62,6 +62,7 @@ from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
 from aura.ui.widgets.vision_view import VisionView
+from aura.ui.widgets.workflow_view import WorkflowView
 
 _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("chat", "Chat"),
@@ -70,6 +71,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
     ("memory", "Memory"),
     ("knowledge", "Knowledge"),
     ("automation", "Automation"),
+    ("workflows", "Workflows"),
     ("integrations", "Integrations"),
     ("vision", "Vision"),
     ("proactive", "Proactive"),
@@ -109,6 +111,7 @@ class MainWindow(QMainWindow):
         self._active_conversation_id: UUID | None = None
         self._active_session_id: UUID | None = None
         self._active_task_handle: AsyncTaskHandle | None = None
+        self._active_workflow_handle: AsyncTaskHandle | None = None
         self._active_approval_dialog: ApprovalDialog | None = None
         self._page_widgets: dict[str, QWidget] = {}
         self._page_keys: list[str] = []
@@ -212,6 +215,11 @@ class MainWindow(QMainWindow):
         return self._automation_dashboard
 
     @property
+    def workflow_view(self) -> WorkflowView:
+        """Return the Phase 12 autonomous workflows dashboard widget."""
+        return self._workflow_view
+
+    @property
     def settings_page(self) -> SettingsPage:
         """Return the SettingsPage view."""
         return self._settings_page
@@ -267,6 +275,7 @@ class MainWindow(QMainWindow):
         self._memory_dashboard = MemoryDashboardView()
         self._knowledge_dashboard = KnowledgeDashboardView()
         self._automation_dashboard = AutomationDashboardView()
+        self._workflow_view = WorkflowView()
         self._integrations_view = IntegrationsView()
         self._vision_view = VisionView()
         self._proactive_view = ProactiveDashboardView()
@@ -286,6 +295,7 @@ class MainWindow(QMainWindow):
             "memory": self._memory_dashboard,
             "knowledge": self._knowledge_dashboard,
             "automation": self._automation_dashboard,
+            "workflows": self._workflow_view,
             "integrations": self._integrations_view,
             "vision": self._vision_view,
             "proactive": self._proactive_view,
@@ -353,6 +363,7 @@ class MainWindow(QMainWindow):
         self._memory_dashboard.memory_delete_requested.connect(self.delete_memory_item)
         self._memory_dashboard.memory_export_requested.connect(self.export_memory_items)
         self._knowledge_dashboard.refresh_requested.connect(self.refresh_knowledge_dashboard)
+        self._connect_workflow_signals()
         self._integrations_view.refresh_requested.connect(self.refresh_integrations_view)
         self._integrations_view.connect_requested.connect(self.connect_integration)
         self._integrations_view.disconnect_requested.connect(self.disconnect_integration)
@@ -360,19 +371,11 @@ class MainWindow(QMainWindow):
         self._vision_view.analyze_requested.connect(self.analyze_multimodal_from_ui)
         self._vision_view.approve_fix_requested.connect(self.approve_multimodal_fix)
         self._proactive_view.refresh_requested.connect(self.refresh_proactive_view)
-        self._proactive_view.scheduler_pause_requested.connect(
-            self.pause_proactive_scheduler
-        )
-        self._proactive_view.scheduler_resume_requested.connect(
-            self.resume_proactive_scheduler
-        )
+        self._proactive_view.scheduler_pause_requested.connect(self.pause_proactive_scheduler)
+        self._proactive_view.scheduler_resume_requested.connect(self.resume_proactive_scheduler)
         self._proactive_view.tick_requested.connect(self.tick_proactive_scheduler)
-        self._proactive_view.schedule_task_requested.connect(
-            self.schedule_proactive_task_from_ui
-        )
-        self._proactive_view.task_action_requested.connect(
-            self.manage_proactive_task_from_ui
-        )
+        self._proactive_view.schedule_task_requested.connect(self.schedule_proactive_task_from_ui)
+        self._proactive_view.task_action_requested.connect(self.manage_proactive_task_from_ui)
         self._proactive_view.notification_action_requested.connect(
             self.update_proactive_notification_from_ui
         )
@@ -429,6 +432,8 @@ class MainWindow(QMainWindow):
                     self.refresh_knowledge_dashboard()
                 elif key == "automation":
                     self.refresh_automation_dashboard()
+                elif key == "workflows":
+                    self.refresh_workflow_runs()
                 elif key == "integrations":
                     self.refresh_integrations_view()
                 elif key == "vision":
@@ -577,7 +582,8 @@ class MainWindow(QMainWindow):
         )
 
     def _on_bootstrap_loaded(self, payload: object) -> None:
-        assert isinstance(payload, tuple)
+        if not isinstance(payload, tuple):
+            return
         extra_knowledge = payload[9:] if len(payload) >= 11 else ()
         (
             session_id,
@@ -602,9 +608,7 @@ class MainWindow(QMainWindow):
             limits=limits,
         )
         self._settings_page.set_runtime_settings(settings)
-        self._proactive_view.set_default_timezone(
-            settings.proactive_default_timezone
-        )
+        self._proactive_view.set_default_timezone(settings.proactive_default_timezone)
         self._knowledge_dashboard.set_llm_synthesis_enabled(settings.knowledge_enable_llm_synthesis)
         self._knowledge_dashboard.set_privacy_posture(
             allow_cloud_sensitive_data=settings.agent_allow_cloud_sensitive_data
@@ -633,9 +637,11 @@ class MainWindow(QMainWindow):
             return result, ai.selected_model, refresh
 
         def _on_loaded(payload: object) -> None:
-            assert isinstance(payload, tuple)
+            if not isinstance(payload, tuple):
+                return
             result, selected, was_refresh = payload
-            assert isinstance(result, ModelFetchResult)
+            if not isinstance(result, ModelFetchResult):
+                return
             self._model_bar.set_models(
                 result.models,
                 selected=selected,
@@ -710,7 +716,8 @@ class MainWindow(QMainWindow):
             return convs, records, stats
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             convs, records, stats = payload
             self._memory_dashboard.set_conversations(convs)
             self._memory_dashboard.set_memory_snapshot(records, stats)
@@ -752,7 +759,8 @@ class MainWindow(QMainWindow):
             return records, stats
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 2
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                return
             self._memory_dashboard.set_memory_snapshot(payload[0], payload[1])
 
         return self._bridge.submit(_fetch, on_succeeded=_apply, on_failed=self._show_error)
@@ -928,7 +936,8 @@ class MainWindow(QMainWindow):
             return await self._bridge.application.conversation_engine.list_conversations()
 
         def _apply(convs: object) -> None:
-            assert isinstance(convs, tuple)
+            if not isinstance(convs, tuple):
+                return
             self._sidebar.set_conversations(
                 convs,
                 select_id=select_id or self._active_conversation_id,
@@ -959,9 +968,11 @@ class MainWindow(QMainWindow):
         )
 
     def _on_conversation_created(self, payload: object) -> None:
-        assert isinstance(payload, tuple)
+        if not isinstance(payload, tuple):
+            return
         created, all_convs = payload
-        assert isinstance(created, ConversationRecord)
+        if not isinstance(created, ConversationRecord):
+            return
         self._active_conversation_id = created.conversation_id
         self._sidebar.set_conversations(all_convs, select_id=created.conversation_id)
         self._memory_dashboard.set_conversations(all_convs)
@@ -987,9 +998,11 @@ class MainWindow(QMainWindow):
         )
 
     def _on_conversation_loaded(self, payload: object) -> None:
-        assert isinstance(payload, tuple)
+        if not isinstance(payload, tuple):
+            return
         conv, history = payload
-        assert isinstance(conv, ConversationRecord)
+        if not isinstance(conv, ConversationRecord):
+            return
         self._active_conversation_id = conv.conversation_id
         self._chat_workspace.set_conversation_title(conv.title or "Untitled conversation")
         self._chat_workspace.set_messages(history)
@@ -1003,7 +1016,8 @@ class MainWindow(QMainWindow):
             return await engine.list_conversations()
 
         def _after_delete(convs: object) -> None:
-            assert isinstance(convs, tuple)
+            if not isinstance(convs, tuple):
+                return
             if self._active_conversation_id == conversation_id:
                 self._active_conversation_id = convs[0].conversation_id if convs else None
             self._sidebar.set_conversations(convs, select_id=self._active_conversation_id)
@@ -1088,7 +1102,8 @@ class MainWindow(QMainWindow):
                     )
 
         def _on_done(payload: object) -> None:
-            assert isinstance(payload, tuple)
+            if not isinstance(payload, tuple):
+                return
             conv_id, conv = payload
             self._active_conversation_id = conv_id
             self._chat_workspace.set_conversation_title(conv.title or "Untitled conversation")
@@ -1148,7 +1163,8 @@ class MainWindow(QMainWindow):
                 self.agent_progress_received.emit(event)
 
         def _on_result(result: object) -> None:
-            assert isinstance(result, AgentExecutionResult)
+            if not isinstance(result, AgentExecutionResult):
+                return
             lines = [result.final_response]
             if result.sources:
                 lines.append("\nSources:\n" + "\n".join(f"- {s}" for s in result.sources))
@@ -1204,7 +1220,8 @@ class MainWindow(QMainWindow):
             return stats, docs
 
         def _apply(data: object) -> None:
-            assert isinstance(data, tuple)
+            if not isinstance(data, tuple):
+                return
             self._knowledge_dashboard.set_stats(data[0])
             self._knowledge_dashboard.set_documents(data[1])
 
@@ -1368,30 +1385,26 @@ class MainWindow(QMainWindow):
             return
 
         self.cancel_active_task()
+        if self._active_workflow_handle is not None and not self._active_workflow_handle.is_done:
+            self._active_workflow_handle.cancel()
         self._approval_bridge.close()
         self._tray.hide()
         super().closeEvent(event)
 
     def _connect_workflow_signals(self) -> None:
-        """Connect WorkflowView signals to workflow planning, execution, and resume handlers."""
-        if not hasattr(self, "_workflow_view"):
-            return
+        """Connect WorkflowView signals to thread-safe async workflow handlers."""
         self._workflow_view.plan_requested.connect(self._on_workflow_plan_requested)
         self._workflow_view.approve_and_run_requested.connect(
             self._on_workflow_approve_and_run_requested
         )
         self._workflow_view.cancel_run_requested.connect(self._on_workflow_cancel_run_requested)
         self._workflow_view.resume_run_requested.connect(self._on_workflow_resume_run_requested)
-        self._workflow_view.refresh_runs_requested.connect(self._on_workflow_refresh_runs_requested)
+        self._workflow_view.refresh_runs_requested.connect(self.refresh_workflow_runs)
 
     def _on_workflow_plan_requested(self, prompt: str, template_name: str) -> None:
         """Plan a workflow from prompt/template and display its permission preview."""
-        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
-        if engine is None:
-            self._workflow_view._summary_label.setText(
-                "WorkflowEngine is not available on this application instance."
-            )
-            return
+        app = self._bridge.application
+        engine = app.workflow_engine
         cleaned = prompt.strip()
         if template_name == "python_project_scaffold":
             project_name = cleaned or "expense_tracker"
@@ -1409,99 +1422,143 @@ class MainWindow(QMainWindow):
                 return
             request_text = cleaned
 
-        roots = getattr(
-            getattr(getattr(self, "_application", None), "_settings", None),
-            "agent_approved_directories",
-            (),
-        )
+        roots = getattr(app._settings, "agent_approved_directories", ())
         root_dir = Path(roots[0]).as_posix() if roots else None
-        definition = engine.plan_from_request(request_text, root_dir=root_dir)
-        preview = engine.preview_workflow(definition)
+        try:
+            definition = engine.plan_from_request(request_text, root_dir=root_dir)
+            preview = engine.preview_workflow(definition)
+        except Exception as exc:
+            self._show_error(f"Workflow planning failed: {exc}")
+            return
         self._workflow_view.set_plan_preview(definition, preview)
 
-    def _on_workflow_approve_and_run_requested(self, definition) -> None:
-        """Queue approved workflow execution through the active async bridge if available."""
-        bridge = getattr(self, "_bridge", None) or getattr(self, "_backend_bridge", None)
-        if bridge is not None and hasattr(bridge, "submit_coroutine"):
-            bridge.submit_coroutine(self._execute_workflow_from_ui(definition))
+    def _on_workflow_approve_and_run_requested(self, definition: object) -> None:
+        """Execute an explicitly approved workflow via AsyncBackendBridge."""
+        if not self._bridge.is_running:
+            self._show_error("Backend is not running; cannot execute workflow.")
+            return
+        self._workflow_view._cancel_button.setEnabled(True)
+        self._workflow_view._run_status_label.setText("Status: starting...")
+
+        async def _run(emit: ProgressEmitter) -> tuple[object, object, object]:
+            engine = self._bridge.application.workflow_engine
+
+            async def _on_progress(ev: object) -> None:
+                emit(ev)
+
+            result = await engine.execute_workflow(
+                definition,  # type: ignore[arg-type]
+                plan_approved=True,
+                approval_handler=self._approval_bridge,
+                progress_callback=_on_progress,
+            )
+            ckpt = await engine.get_latest_checkpoint(result.run_id)
+            runs = await engine.list_runs(limit=15)
+            return result, ckpt, runs
+
+        def _on_progress_ui(ev: object) -> None:
+            self._workflow_view.update_progress(ev)  # type: ignore[arg-type]
+
+        def _on_done(payload: object) -> None:
+            self._active_workflow_handle = None
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                self._show_error("Unexpected workflow execution result payload.")
+                return
+            result, ckpt, runs = payload
+            self._workflow_view.set_result(result)  # type: ignore[arg-type]
+            self._workflow_view.set_checkpoint(ckpt)  # type: ignore[arg-type]
+            self._workflow_view.set_runs(runs)  # type: ignore[arg-type]
+            self.statusBar().showMessage("Workflow execution finished.", 4000)
+
+        def _on_failed(err: str) -> None:
+            self._active_workflow_handle = None
+            self._workflow_view._cancel_button.setEnabled(False)
+            self._show_error(f"Workflow execution failed: {err}")
+
+        self._active_workflow_handle = self._bridge.submit(
+            _run,
+            on_progress=_on_progress_ui,
+            on_succeeded=_on_done,
+            on_failed=_on_failed,
+        )
 
     def _on_workflow_cancel_run_requested(self, run_id: str) -> None:
-        """Cancel an active workflow run if tracked by the window."""
-        cancel_events = getattr(self, "_workflow_cancel_events", None)
-        if isinstance(cancel_events, dict) and run_id in cancel_events:
-            cancel_events[run_id].set()
-            self._workflow_view._cancel_button.setEnabled(False)
-            self._workflow_view._run_status_label.setText("Status: cancelling...")
+        """Signal cooperative cancellation on the backend loop for an active workflow run."""
+        self._workflow_view._cancel_button.setEnabled(False)
+        self._workflow_view._run_status_label.setText("Status: cancelling...")
+        loop = self._bridge.loop
+        engine = self._bridge.application.workflow_engine
+        if loop is not None and self._bridge.is_running:
+            loop.call_soon_threadsafe(engine.cancel_run, run_id)
 
     def _on_workflow_resume_run_requested(self, run_id: str) -> None:
-        """Queue resuming a workflow run from its latest checkpoint."""
-        bridge = getattr(self, "_bridge", None) or getattr(self, "_backend_bridge", None)
-        if bridge is not None and hasattr(bridge, "submit_coroutine"):
-            bridge.submit_coroutine(self._resume_workflow_from_ui(run_id))
-
-    def _on_workflow_refresh_runs_requested(self) -> None:
-        """Refresh persisted workflow runs list when engine is already started."""
-        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
-        if engine is None or not getattr(engine, "is_started", False):
+        """Resume a workflow run from its latest checkpoint via AsyncBackendBridge."""
+        if not self._bridge.is_running:
+            self._show_error("Backend is not running; cannot resume workflow.")
             return
-        bridge = getattr(self, "_bridge", None) or getattr(self, "_backend_bridge", None)
-        if bridge is not None and hasattr(bridge, "submit_coroutine"):
-            bridge.submit_coroutine(self._refresh_workflow_runs_from_ui())
-
-    async def _execute_workflow_from_ui(self, definition) -> None:
-        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
-        if engine is None:
-            return
-        import asyncio
-
-        run_cancel = asyncio.Event()
-        if not hasattr(self, "_workflow_cancel_events"):
-            self._workflow_cancel_events = {}
-        tracked_id = f"pending-{id(definition)}"
-        self._workflow_cancel_events[tracked_id] = run_cancel
-        self._workflow_view._active_run_id = tracked_id
         self._workflow_view._cancel_button.setEnabled(True)
+        self._workflow_view._run_status_label.setText("Status: resuming...")
 
-        async def _on_progress(ev) -> None:
-            if ev.run_id not in self._workflow_cancel_events:
-                self._workflow_cancel_events[ev.run_id] = run_cancel
-            self._workflow_view.update_progress(ev)
+        async def _resume(emit: ProgressEmitter) -> tuple[object, object, object]:
+            engine = self._bridge.application.workflow_engine
 
-        try:
-            result = await engine.execute_workflow(
-                definition,
-                plan_approved=True,
+            async def _on_progress(ev: object) -> None:
+                emit(ev)
+
+            result = await engine.resume_workflow(
+                run_id,
+                approval_handler=self._approval_bridge,
                 progress_callback=_on_progress,
-                cancel_event=run_cancel,
             )
-            self._workflow_view.set_result(result)
             ckpt = await engine.get_latest_checkpoint(result.run_id)
-            self._workflow_view.set_checkpoint(ckpt)
             runs = await engine.list_runs(limit=15)
-            self._workflow_view.set_runs(runs)
-        finally:
-            self._workflow_cancel_events.pop(tracked_id, None)
+            return result, ckpt, runs
 
-    async def _resume_workflow_from_ui(self, run_id: str) -> None:
-        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
-        if engine is None:
-            return
-        result = await engine.resume_workflow(
-            run_id,
-            progress_callback=self._workflow_view.update_progress,
+        def _on_progress_ui(ev: object) -> None:
+            self._workflow_view.update_progress(ev)  # type: ignore[arg-type]
+
+        def _on_done(payload: object) -> None:
+            self._active_workflow_handle = None
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                self._show_error("Unexpected workflow resume result payload.")
+                return
+            result, ckpt, runs = payload
+            self._workflow_view.set_result(result)  # type: ignore[arg-type]
+            self._workflow_view.set_checkpoint(ckpt)  # type: ignore[arg-type]
+            self._workflow_view.set_runs(runs)  # type: ignore[arg-type]
+            self.statusBar().showMessage("Workflow resume finished.", 4000)
+
+        def _on_failed(err: str) -> None:
+            self._active_workflow_handle = None
+            self._workflow_view._cancel_button.setEnabled(False)
+            self._show_error(f"Workflow resume failed: {err}")
+
+        self._active_workflow_handle = self._bridge.submit(
+            _resume,
+            on_progress=_on_progress_ui,
+            on_succeeded=_on_done,
+            on_failed=_on_failed,
         )
-        self._workflow_view.set_result(result)
-        ckpt = await engine.get_latest_checkpoint(result.run_id)
-        self._workflow_view.set_checkpoint(ckpt)
-        runs = await engine.list_runs(limit=15)
-        self._workflow_view.set_runs(runs)
 
-    async def _refresh_workflow_runs_from_ui(self) -> None:
-        engine = getattr(getattr(self, "_application", None), "workflow_engine", None)
-        if engine is None:
-            return
-        runs = await engine.list_runs(limit=15)
-        self._workflow_view.set_runs(runs)
+    def refresh_workflow_runs(self) -> AsyncTaskHandle | None:
+        """Refresh persisted workflow runs list cleanly via AsyncBackendBridge."""
+        if not self._bridge.is_running:
+            return None
+
+        async def _fetch(_emit: ProgressEmitter) -> object:
+            engine = self._bridge.application.workflow_engine
+            if not engine.is_started:
+                return ()
+            return await engine.list_runs(limit=15)
+
+        def _apply(payload: object) -> None:
+            self._workflow_view.set_runs(payload)  # type: ignore[arg-type]
+
+        return self._bridge.submit(
+            _fetch,
+            on_succeeded=_apply,
+            on_failed=lambda err: self._show_error(f"Workflow history refresh failed: {err}"),
+        )
 
     def refresh_integrations_view(self) -> AsyncTaskHandle:
         """Reload Phase 13 external integration connections, policies, and audits."""
@@ -1511,7 +1568,8 @@ class MainWindow(QMainWindow):
             return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             connections, policies, audits = payload
             self._integrations_view.set_snapshot(connections, policies, audits)
 
@@ -1551,7 +1609,8 @@ class MainWindow(QMainWindow):
             return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             connections, policies, audits = payload
             self._integrations_view.set_snapshot(connections, policies, audits)
 
@@ -1573,7 +1632,8 @@ class MainWindow(QMainWindow):
             return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             connections, policies, audits = payload
             self._integrations_view.set_snapshot(connections, policies, audits)
 
@@ -1591,7 +1651,8 @@ class MainWindow(QMainWindow):
             return eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             providers, fixes, audits = payload
             self._vision_view.set_snapshot(providers, fixes, audits)
 
@@ -1672,7 +1733,8 @@ class MainWindow(QMainWindow):
             return res, eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 4
+            if not isinstance(payload, tuple) or len(payload) != 4:
+                return
             res, providers, fixes, audits = payload
             self._vision_view.set_analysis_result(res)
             self._vision_view.set_snapshot(providers, fixes, audits)
@@ -1696,7 +1758,8 @@ class MainWindow(QMainWindow):
             return eng.router.list_specs(), eng.pending_fixes(), eng.audit_entries()
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             providers, fixes, audits = payload
             self._vision_view.set_snapshot(providers, fixes, audits)
 
@@ -1717,7 +1780,8 @@ class MainWindow(QMainWindow):
             return snap, tasks, notifs
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             snap, tasks, notifs = payload
             self._proactive_view.set_snapshot(snap, tasks, notifs)
 
@@ -1740,7 +1804,8 @@ class MainWindow(QMainWindow):
             )
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             self._proactive_view.set_snapshot(payload[0], payload[1], payload[2])
             self.statusBar().showMessage("Proactive scheduler paused", 3000)
 
@@ -1759,7 +1824,8 @@ class MainWindow(QMainWindow):
             )
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 3
+            if not isinstance(payload, tuple) or len(payload) != 3:
+                return
             self._proactive_view.set_snapshot(payload[0], payload[1], payload[2])
             self.statusBar().showMessage("Proactive scheduler resumed", 3000)
 
@@ -1783,7 +1849,8 @@ class MainWindow(QMainWindow):
             )
 
         def _apply(payload: object) -> None:
-            assert isinstance(payload, tuple) and len(payload) == 4
+            if not isinstance(payload, tuple) or len(payload) != 4:
+                return
             run_count, snap, tasks, notifs = payload
             self._proactive_view.set_snapshot(snap, tasks, notifs)
             self.statusBar().showMessage(f"Executed {run_count} due proactive task(s)", 3000)
@@ -1843,7 +1910,8 @@ class MainWindow(QMainWindow):
             )
 
         def _apply(result: object) -> None:
-            assert isinstance(result, tuple) and len(result) == 4
+            if not isinstance(result, tuple) or len(result) != 4:
+                return
             title, snap, tasks, notifs = result
             self._proactive_view.set_snapshot(snap, tasks, notifs)
             self.statusBar().showMessage(f"Scheduled proactive task: {title}", 3000)
@@ -1854,9 +1922,7 @@ class MainWindow(QMainWindow):
             on_failed=self._show_error,
         )
 
-    def manage_proactive_task_from_ui(
-        self, task_id: str, operation: str
-    ) -> AsyncTaskHandle:
+    def manage_proactive_task_from_ui(self, task_id: str, operation: str) -> AsyncTaskHandle:
         """Pause, resume, approve, or cancel a scheduled task from the UI."""
 
         async def _manage(_emit: ProgressEmitter) -> tuple[str, object, object, object]:
@@ -1879,7 +1945,8 @@ class MainWindow(QMainWindow):
             )
 
         def _apply(result: object) -> None:
-            assert isinstance(result, tuple) and len(result) == 4
+            if not isinstance(result, tuple) or len(result) != 4:
+                return
             new_status, snap, tasks, notifs = result
             self._proactive_view.set_snapshot(snap, tasks, notifs)
             self.statusBar().showMessage(f"Task updated: {new_status}", 3000)
@@ -1903,18 +1970,14 @@ class MainWindow(QMainWindow):
 
             svc = self._bridge.application.proactive_service
             if operation == "snooze":
-                rec = await svc.notifications.snooze(
-                    notification_id, minutes=snooze_minutes
-                )
+                rec = await svc.notifications.snooze(notification_id, minutes=snooze_minutes)
             else:
                 status_map = {
                     "read": NotificationStatus.READ,
                     "acknowledge": NotificationStatus.ACKNOWLEDGED,
                     "dismiss": NotificationStatus.DISMISSED,
                 }
-                rec = await svc.notifications.mark_status(
-                    notification_id, status_map[operation]
-                )
+                rec = await svc.notifications.mark_status(notification_id, status_map[operation])
             return (
                 rec.status.value,
                 await svc.get_status_snapshot(),
@@ -1923,7 +1986,8 @@ class MainWindow(QMainWindow):
             )
 
         def _apply(result: object) -> None:
-            assert isinstance(result, tuple) and len(result) == 4
+            if not isinstance(result, tuple) or len(result) != 4:
+                return
             new_status, snap, tasks, notifs = result
             self._proactive_view.set_snapshot(snap, tasks, notifs)
             self.statusBar().showMessage(f"Notification marked {new_status}", 3000)

@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -112,7 +113,27 @@ class ChatWorkspace(QWidget):
         self._mode_combo = QComboBox()
         self._mode_combo.addItem("Chat", "chat")
         self._mode_combo.addItem("Agent (Tools)", "agent")
-        header.addWidget(self._mode_combo)
+        self._mode_combo.setVisible(False)
+
+        self._chat_mode_btn = QPushButton("Chat")
+        self._chat_mode_btn.setCheckable(True)
+        self._chat_mode_btn.setChecked(True)
+        self._chat_mode_btn.setProperty("role", "mode_toggle")
+
+        self._agent_mode_btn = QPushButton("Agent (Tools)")
+        self._agent_mode_btn.setCheckable(True)
+        self._agent_mode_btn.setProperty("role", "mode_toggle")
+
+        self._mode_button_group = QButtonGroup(self)
+        self._mode_button_group.setExclusive(True)
+        self._mode_button_group.addButton(self._chat_mode_btn, 0)
+        self._mode_button_group.addButton(self._agent_mode_btn, 1)
+        self._chat_mode_btn.clicked.connect(lambda: self.set_mode("chat"))
+        self._agent_mode_btn.clicked.connect(lambda: self.set_mode("agent"))
+        self._mode_combo.currentIndexChanged.connect(self._sync_mode_buttons_from_combo)
+
+        header.addWidget(self._chat_mode_btn)
+        header.addWidget(self._agent_mode_btn)
         layout.addLayout(header)
 
         self._transcript = QTextBrowser()
@@ -180,11 +201,17 @@ class ChatWorkspace(QWidget):
         """Return currently staged attachment file paths."""
         return tuple(path for path, _ in self._attachments)
 
+    def _sync_mode_buttons_from_combo(self, _index: int = 0) -> None:
+        is_agent = self.current_mode == "agent"
+        self._chat_mode_btn.setChecked(not is_agent)
+        self._agent_mode_btn.setChecked(is_agent)
+
     def set_mode(self, mode: str) -> None:
-        """Switch mode combo between 'chat' and 'agent'."""
+        """Switch mode between 'chat' and 'agent' and keep buttons synced."""
         idx = self._mode_combo.findData(mode)
         if idx >= 0:
             self._mode_combo.setCurrentIndex(idx)
+            self._sync_mode_buttons_from_combo(idx)
 
     def set_conversation_title(self, title: str | None) -> None:
         """Update conversation title header."""
@@ -200,6 +227,8 @@ class ChatWorkspace(QWidget):
         self._send_button.setEnabled(not busy)
         self._attach_button.setEnabled(not busy)
         self._mode_combo.setEnabled(not busy)
+        self._chat_mode_btn.setEnabled(not busy)
+        self._agent_mode_btn.setEnabled(not busy)
         self._stop_button.setEnabled(busy)
 
     def add_attachment(self, path: Path) -> bool:
@@ -281,9 +310,11 @@ class ChatWorkspace(QWidget):
         """Append a streamed text token to the active assistant message."""
         if self._streaming_index is None:
             self.begin_assistant_stream()
-        assert self._streaming_index is not None
-        speaker, existing = self._entries[self._streaming_index]
-        self._entries[self._streaming_index] = (speaker, existing + delta)
+        idx = self._streaming_index
+        if idx is None:
+            return
+        speaker, existing = self._entries[idx]
+        self._entries[idx] = (speaker, existing + delta)
         self._render_transcript()
 
     def finish_assistant_stream(self, final_text: str | None = None) -> None:

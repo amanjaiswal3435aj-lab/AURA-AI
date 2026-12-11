@@ -1,6 +1,7 @@
 """Browser backend protocol and isolated Playwright Chromium implementation."""
 
 import hashlib
+import logging
 import os
 import tempfile
 from collections.abc import Mapping
@@ -31,6 +32,8 @@ from aura.browser.url_security import (
     is_url_allowed,
     validate_and_normalize_url,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -199,8 +202,8 @@ class PlaywrightBrowserBackend:
                     await resource.close()
                 elif hasattr(resource, "stop"):
                     await resource.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Browser resource teardown error: %s", exc)
         self._context = None
         self._browser = None
         self._playwright = None
@@ -280,8 +283,12 @@ class PlaywrightBrowserBackend:
         self._active_tab_id = resolved_id
         try:
             await page.bring_to_front()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed to bring browser tab %s to front: %s",
+                resolved_id,
+                exc,
+            )
         return BrowserTabInfo(
             tab_id=resolved_id,
             url=str(page.url or "about:blank"),
@@ -297,8 +304,8 @@ class PlaywrightBrowserBackend:
         self._created_at.pop(tab_id, None)
         try:
             await page.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to close browser tab %s cleanly: %s", tab_id, exc)
         if self._active_tab_id == tab_id:
             self._active_tab_id = next(iter(self._pages), None)
         return True
@@ -430,8 +437,8 @@ class PlaywrightBrowserBackend:
             await page.locator(submit_selector).first.click()
             try:
                 await page.wait_for_load_state("domcontentloaded")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Form submit load-state wait ended early: %s", exc)
 
         final_url = str(page.url)
         validate_and_normalize_url(

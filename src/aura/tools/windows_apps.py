@@ -124,7 +124,8 @@ def _get_win32_user32() -> ctypes.WinDLL:
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowRect.restype = wintypes.BOOL
 
-    assert _WNDENUMPROC is not None
+    if _WNDENUMPROC is None:
+        raise ToolExecutionError("Win32 WNDENUMPROC callback type is unavailable.")
     user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
 
@@ -866,7 +867,8 @@ class Win32ApplicationBackend:
     ) -> tuple[WindowInfo, ...]:
         self._ensure_windows()
         user32 = _get_win32_user32()
-        assert _WNDENUMPROC is not None
+        if _WNDENUMPROC is None:
+            raise ToolExecutionError("Win32 WNDENUMPROC callback type is unavailable.")
         hwnds: list[int] = []
 
         def _callback(hwnd: int, _lparam: int) -> bool:
@@ -908,7 +910,8 @@ class Win32ApplicationBackend:
     def _list_top_level_hwnds_for_pids(self, target_pids: set[int]) -> list[tuple[int, int]]:
         """Return (hwnd, owner_pid) for all top-level windows belonging to target_pids."""
         user32 = _get_win32_user32()
-        assert _WNDENUMPROC is not None
+        if _WNDENUMPROC is None:
+            raise ToolExecutionError("Win32 WNDENUMPROC callback type is unavailable.")
         matched: list[tuple[int, int]] = []
 
         def _cb(hwnd: int, _lparam: int) -> bool:
@@ -958,8 +961,8 @@ class Win32ApplicationBackend:
         elif action == "restore":
             user32.ShowWindow(hwnd, _SW_RESTORE)
         else:
-            assert x is not None and y is not None
-            assert width is not None and height is not None
+            if x is None or y is None or width is None or height is None:
+                raise ToolExecutionError("Move/resize requires x, y, width, and height.")
             user32.ShowWindow(hwnd, _SW_RESTORE)
             if not user32.MoveWindow(hwnd, int(x), int(y), int(width), int(height), True):
                 err = ctypes.get_last_error()
@@ -1131,7 +1134,8 @@ class Win32ApplicationBackend:
     ) -> tuple[bool, str | None]:
         self._ensure_windows()
         user32 = _get_win32_user32()
-        assert _WNDENUMPROC is not None
+        if _WNDENUMPROC is None:
+            raise ToolExecutionError("Win32 WNDENUMPROC callback type is unavailable.")
         needle = control_name.strip().lower()
         found_child: list[int] = []
 
@@ -1165,7 +1169,8 @@ class Win32ApplicationBackend:
             user32.SetFocus(target)
             return True, None
         if action == "set_text":
-            assert text is not None
+            if text is None:
+                raise ToolExecutionError("Action set_text requires a non-null text value.")
             text_buf = ctypes.create_unicode_buffer(text)
             self._send_message_bounded(user32, target, _WM_SETTEXT, 0, ctypes.addressof(text_buf))
             return True, text

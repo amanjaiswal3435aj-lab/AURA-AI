@@ -1,6 +1,9 @@
 """Immutable contracts for tool metadata, invocations, specs, and results."""
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
@@ -164,3 +167,24 @@ class ToolExecutionResult(BaseModel):
     duration_ms: int = Field(default=0, ge=0)
     audit_persisted: bool = True
     audit_warning: str | None = None
+
+
+_CURRENT_EXECUTION_APPROVED: ContextVar[bool] = ContextVar(
+    "aura_current_tool_execution_approved",
+    default=False,
+)
+
+
+def is_current_execution_approved() -> bool:
+    """Return True only inside a ToolExecutor invocation that passed explicit approval."""
+    return _CURRENT_EXECUTION_APPROVED.get()
+
+
+@contextmanager
+def tool_approval_context(approved: bool) -> Iterator[None]:
+    """Bind verified ToolExecutor approval state to the active async execution context."""
+    token = _CURRENT_EXECUTION_APPROVED.set(bool(approved))
+    try:
+        yield
+    finally:
+        _CURRENT_EXECUTION_APPROVED.reset(token)

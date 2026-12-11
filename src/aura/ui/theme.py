@@ -152,6 +152,38 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{
     border: 1px solid {p.accent};
 }}
 
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid {p.border};
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {p.surface_bg};
+    color: {p.text_primary};
+    border: 1px solid {p.accent};
+    selection-background-color: {p.selection_bg};
+    selection-color: {p.text_primary};
+    outline: 0;
+}}
+
+QComboBox QAbstractItemView::item {{
+    padding: 6px 10px;
+    min-height: 24px;
+}}
+
+QComboBox QAbstractItemView::item:hover {{
+    background-color: {p.elevated_bg};
+}}
+
+QPushButton[role="mode_toggle"]:checked {{
+    background-color: {p.accent};
+    color: {p.accent_text};
+    border: 1px solid {p.accent};
+    font-weight: 600;
+}}
+
 QListWidget, QTableWidget, QTreeWidget {{
     background-color: {p.surface_bg};
     color: {p.text_primary};

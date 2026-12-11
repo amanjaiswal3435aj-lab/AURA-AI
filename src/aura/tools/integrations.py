@@ -18,6 +18,7 @@ from aura.tools.contracts import (
     ToolCategory,
     ToolMetadata,
     ToolRiskLevel,
+    is_current_execution_approved,
 )
 
 
@@ -54,7 +55,6 @@ class SendEmailInput(StrictToolModel):
     provider: str = Field(default="gmail", pattern="^(gmail|microsoft_outlook)$")
     recipient_or_draft_id: str = Field(min_length=1, max_length=256)
     body_text: str = Field(min_length=1, max_length=1000)
-    approved: bool = False
 
 
 class ReadCalendarInput(StrictToolModel):
@@ -76,7 +76,6 @@ class CreateCalendarEventInput(StrictToolModel):
     )
     calendar_id: str = Field(default="primary", min_length=1, max_length=128)
     summary: str = Field(min_length=1, max_length=300)
-    approved: bool = False
 
 
 class SearchContactsInput(StrictToolModel):
@@ -95,7 +94,6 @@ class CreateDriveFileInput(StrictToolModel):
     """Input for creating an explicitly approved Google Drive file (CREATE only)."""
 
     file_name: str = Field(min_length=1, max_length=256)
-    approved: bool = False
 
 
 class GitHubRepoStatusInput(StrictToolModel):
@@ -109,7 +107,6 @@ class CreateGitHubIssueInput(StrictToolModel):
 
     repo: str = Field(min_length=3, max_length=200)
     title: str = Field(min_length=1, max_length=300)
-    approved: bool = False
 
 
 class _IntegrationToolBase:
@@ -145,7 +142,6 @@ class _IntegrationToolBase:
         operation_name: str,
         target_resource: str = "",
         payload_summary: str = "",
-        approved: bool = False,
     ) -> IntegrationToolOutput:
         req = IntegrationActionRequest(
             request_id=f"tool-{uuid.uuid4().hex[:12]}",
@@ -154,7 +150,7 @@ class _IntegrationToolBase:
             operation_name=operation_name,
             target_resource=target_resource,
             payload_summary=payload_summary,
-            approved=approved,
+            approved=is_current_execution_approved(),
         )
         res = await self._manager.execute_action(req)
         return IntegrationToolOutput(
@@ -242,7 +238,6 @@ class IntegrationSendEmailTool(_IntegrationToolBase):
             operation_name="send_email",
             target_resource=params.recipient_or_draft_id,
             payload_summary=params.body_text,
-            approved=params.approved,
         )
 
 
@@ -294,7 +289,6 @@ class IntegrationCreateCalendarEventTool(_IntegrationToolBase):
             operation_name="create_calendar_event",
             target_resource=params.calendar_id,
             payload_summary=params.summary,
-            approved=params.approved,
         )
 
 
@@ -370,7 +364,6 @@ class IntegrationCreateDriveFileTool(_IntegrationToolBase):
             action=IntegrationActionKind.CREATE,
             operation_name="create_drive_file",
             target_resource=params.file_name,
-            approved=params.approved,
         )
 
 
@@ -422,7 +415,6 @@ class IntegrationCreateGitHubIssueTool(_IntegrationToolBase):
             operation_name="create_github_issue",
             target_resource=params.repo,
             payload_summary=params.title,
-            approved=params.approved,
         )
 
 

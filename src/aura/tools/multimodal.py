@@ -26,6 +26,7 @@ from aura.tools.contracts import (
     ToolCategory,
     ToolMetadata,
     ToolRiskLevel,
+    is_current_execution_approved,
 )
 from aura.tools.path_security import PathSecurityError
 
@@ -57,10 +58,9 @@ class AnalyzeImageInput(StrictToolModel):
 
 
 class AnalyzeScreenshotInput(StrictToolModel):
-    """Input for analyzing an explicitly authorized screenshot or app window."""
+    """Input for analyzing an explicitly approved screenshot or app window."""
 
     prompt: str = Field(min_length=1, max_length=2000)
-    authorized: bool = False
     screenshot_path: str | None = Field(default=None, max_length=500)
     window_title: str | None = Field(default=None, max_length=256)
     prefer_local: bool = True
@@ -81,16 +81,14 @@ class VoiceImageWorkflowInput(StrictToolModel):
     voice_transcript: str = Field(min_length=1, max_length=2000)
     file_path: str = Field(min_length=1, max_length=500)
     is_screenshot: bool = True
-    authorized: bool = False
     window_title: str | None = Field(default=None, max_length=256)
     prefer_local: bool = True
 
 
 class ApproveMultimodalFixInput(StrictToolModel):
-    """Input for approving a pending proposed fix action after visual error diagnosis."""
+    """Input for recording approval on a proposed fix after visual error diagnosis."""
 
     action_id: str = Field(min_length=1, max_length=128)
-    approved: bool = False
 
 
 def _result_to_output(res: VisionAnalysisResult) -> MultimodalToolOutput:
@@ -215,7 +213,7 @@ class MultimodalAnalyzeScreenshotTool(_MultimodalToolBase):
                 )
             res = await self._engine.analyze_screenshot(
                 prompt=params.prompt,
-                authorized=params.authorized,
+                authorized=is_current_execution_approved(),
                 screenshot_bytes=raw_bytes,
                 window_title=params.window_title,
                 task_kind=VisualTaskKind.UI_UNDERSTANDING,
@@ -308,7 +306,7 @@ class MultimodalVoiceImageWorkflowTool(_MultimodalToolBase):
                 voice_transcript=params.voice_transcript,
                 image_bytes=raw_bytes,
                 source_kind=source_kind,
-                authorized=params.authorized if params.is_screenshot else True,
+                authorized=is_current_execution_approved() if params.is_screenshot else True,
                 window_title=params.window_title,
                 prefer_local=params.prefer_local,
             )
@@ -349,20 +347,24 @@ class MultimodalApproveFixTool(_MultimodalToolBase):
                 "action_id": fix.action_id,
                 "title": fix.title,
                 "approved": True,
+                "executed": False,
                 "tool_name": fix.tool_name,
             }
 
         try:
             done_fix, outcome = await self._engine.execute_proposed_fix(
                 params.action_id,
-                approved=params.approved,
+                approved=is_current_execution_approved(),
                 executor=_confirm,
             )
             return MultimodalToolOutput(
                 task_kind=VisualTaskKind.UI_UNDERSTANDING.value,
                 allowed=True,
-                status="approved_and_executed",
-                answer=f"Approved fix '{done_fix.action_id}': {done_fix.title}",
+                status="approved_recorded",
+                answer=(
+                    f"Recorded approval for fix '{done_fix.action_id}': {done_fix.title} "
+                    "(remediation not executed automatically)."
+                ),
                 data=outcome,
             )
         except (KeyError, MultimodalPrivacyError) as exc:

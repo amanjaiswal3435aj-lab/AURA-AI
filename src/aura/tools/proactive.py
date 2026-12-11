@@ -24,6 +24,7 @@ from aura.tools.contracts import (
     ToolCategory,
     ToolMetadata,
     ToolRiskLevel,
+    is_current_execution_approved,
 )
 
 
@@ -55,7 +56,6 @@ class ScheduleProactiveTaskInput(StrictToolModel):
     priority: int = Field(default=50, ge=1, le=100)
     payload: dict[str, Any] = Field(default_factory=dict)
     permission_scope: ToolRiskLevel = ToolRiskLevel.READ_ONLY
-    approved: bool = False
     max_attempts: int = Field(default=3, ge=1, le=10)
     initial_retry_delay_seconds: float = Field(default=30.0, ge=0.0, le=86400.0)
 
@@ -187,7 +187,7 @@ class ProactiveScheduleTaskTool(_ProactiveToolBase):
                 payload=params.payload,
                 retry_policy=retry_policy,
                 permission_scope=params.permission_scope,
-                approved=params.approved,
+                approved=False,
                 user_configured=True,
             )
             next_str = task.next_run_at.isoformat() if task.next_run_at else "none"
@@ -300,6 +300,13 @@ class ProactiveManageTaskTool(_ProactiveToolBase):
             elif op == "resume_task":
                 rec = await self._service.resume_task(params.task_id)
             elif op == "approve_task":
+                if not is_current_execution_approved():
+                    return ProactiveToolOutput(
+                        action=op,
+                        allowed=False,
+                        status="approval_required",
+                        summary="Approving a scheduled task requires verified user approval.",
+                    )
                 rec = await self._service.approve_task(params.task_id)
             else:
                 rec = await self._service.cancel_task(params.task_id)

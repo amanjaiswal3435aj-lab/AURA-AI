@@ -318,7 +318,8 @@ class KnowledgeService:
             self._ensure_ready()
             if document_id:
                 return await self._store.delete_document(document_id)
-            assert file_path is not None
+            if file_path is None:
+                raise KnowledgeError("Either document_id or file_path must be provided.")
             return await self._store.delete_document_by_path(file_path)
 
     async def get_stats(self) -> IndexStats:

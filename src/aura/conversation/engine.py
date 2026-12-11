@@ -371,8 +371,10 @@ class ConversationEngine:
                 validated_message,
             )
 
-            if self._should_short_circuit_clarification(analysis, active_preferences):
-                assert analysis.clarification_question is not None
+            if (
+                self._should_short_circuit_clarification(analysis, active_preferences)
+                and analysis.clarification_question is not None
+            ):
                 assistant_row = await self._repository.append_message(
                     conversation_id,
                     MessageRole.ASSISTANT,
@@ -505,8 +507,10 @@ class ConversationEngine:
                 user_message,
             )
 
-            if self._should_short_circuit_clarification(analysis, preferences):
-                assert analysis.clarification_question is not None
+            if (
+                self._should_short_circuit_clarification(analysis, preferences)
+                and analysis.clarification_question is not None
+            ):
                 assistant_row = await self._repository.append_message(
                     conversation_id,
                     MessageRole.ASSISTANT,

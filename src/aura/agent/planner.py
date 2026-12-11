@@ -209,6 +209,74 @@ class _StructuredPlanProposal(BaseModel):
     steps: list[_ProposedStep] = Field(min_length=1, max_length=10)
 
 
+_BATTERY_KEYWORDS: tuple[str, ...] = (
+    "battery",
+    "charging",
+    "charge level",
+    "charge percentage",
+    "ac power",
+    "power plugged",
+    "plugged in",
+)
+
+_SYSTEM_INFO_KEYWORDS: tuple[str, ...] = (
+    "system info",
+    "system information",
+    "os version",
+    "windows version",
+    "uptime",
+    "hostname",
+    "machine info",
+)
+
+_RESOURCE_KEYWORDS: tuple[str, ...] = (
+    "cpu usage",
+    "ram usage",
+    "memory usage",
+    "swap usage",
+    "resource usage",
+)
+
+_DISK_KEYWORDS: tuple[str, ...] = (
+    "disk space",
+    "disk usage",
+    "free space",
+    "storage space",
+    "drive space",
+)
+
+_NETWORK_KEYWORDS: tuple[str, ...] = (
+    "network status",
+    "network adapter",
+    "ip address",
+    "wifi status",
+    "wi-fi status",
+)
+
+_PROCESS_KEYWORDS: tuple[str, ...] = (
+    "running processes",
+    "process list",
+    "active processes",
+)
+
+
+def _infer_system_tool_name(lowered: str, tool_names: set[str]) -> str | None:
+    """Infer a read-only system status tool from natural-language hardware/status queries."""
+    if "get_battery_status" in tool_names and any(kw in lowered for kw in _BATTERY_KEYWORDS):
+        return "get_battery_status"
+    if "get_system_info" in tool_names and any(kw in lowered for kw in _SYSTEM_INFO_KEYWORDS):
+        return "get_system_info"
+    if "get_resource_usage" in tool_names and any(kw in lowered for kw in _RESOURCE_KEYWORDS):
+        return "get_resource_usage"
+    if "get_disk_usage" in tool_names and any(kw in lowered for kw in _DISK_KEYWORDS):
+        return "get_disk_usage"
+    if "get_network_status" in tool_names and any(kw in lowered for kw in _NETWORK_KEYWORDS):
+        return "get_network_status"
+    if "list_running_processes" in tool_names and any(kw in lowered for kw in _PROCESS_KEYWORDS):
+        return "list_running_processes"
+    return None
+
+
 class TaskInterpreter:
     """Interpret a natural-language request into an immutable TaskGoal."""
 
@@ -230,11 +298,13 @@ class TaskInterpreter:
             (name for name in sorted(tool_names) if name in lowered),
             None,
         )
+        inferred_tool = _infer_system_tool_name(lowered, tool_names)
+        matched_tool = explicit_tool or inferred_tool
         wants_search = any(trigger in lowered for trigger in _SEARCH_TRIGGERS)
         wants_summary = any(trigger in lowered for trigger in _SUMMARY_TRIGGERS)
         query = self._extract_search_query(cleaned)
 
-        if explicit_tool is not None:
+        if matched_tool is not None:
             return TaskGoal(
                 raw_request=cleaned,
                 objective=cleaned,
@@ -242,7 +312,7 @@ class TaskInterpreter:
                 requires_tools=True,
                 search_query=query,
                 needs_summarization=wants_summary,
-                requested_tool_name=explicit_tool,
+                requested_tool_name=matched_tool,
             )
 
         if wants_search and wants_summary:
@@ -315,7 +385,8 @@ class PlanningEngine:
             )
         for step in plan.steps:
             if step.kind is PlanStepKind.TOOL_CALL:
-                assert step.tool_name is not None
+                if not step.tool_name:
+                    raise PlanningError(f"Plan step '{step.step_id}' is missing a tool_name.")
                 if not self._registry.has(step.tool_name):
                     raise PlanningError(
                         f"Plan step '{step.step_id}' references unregistered tool "
@@ -458,7 +529,8 @@ class PlanningEngine:
         provider_id: str | None,
         model_id: str | None,
     ) -> ExecutionPlan | None:
-        assert self._ai_manager is not None
+        if self._ai_manager is None:
+            return None
         selected = self._ai_manager.selected_model
         resolved_model = model_id or (selected.model_id if selected is not None else None)
         resolved_provider = provider_id or (selected.provider_id if selected is not None else None)
@@ -505,7 +577,8 @@ class PlanningEngine:
             return None
 
         proposal = response.output
-        assert isinstance(proposal, _StructuredPlanProposal)
+        if not isinstance(proposal, _StructuredPlanProposal):
+            return None
         try:
             steps = tuple(
                 PlanStep(

@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -10,6 +11,7 @@ from PySide6.QtCore import QObject, Signal
 
 from aura.core.application import Application
 
+logger = logging.getLogger(__name__)
 ProgressEmitter = Callable[[Any], None]
 
 
@@ -200,8 +202,8 @@ class AsyncBackendBridge(QObject):
         if loop is not None and loop.is_running():
             try:
                 loop.call_soon_threadsafe(loop.stop)
-            except RuntimeError:
-                pass
+            except RuntimeError as exc:
+                logger.debug("Backend event loop already closed during stop(): %s", exc)
 
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout_seconds)

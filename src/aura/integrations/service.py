@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -21,11 +23,15 @@ from aura.integrations.contracts import (
     IntegrationProviderId,
     IntegrationScopePolicy,
 )
+from aura.integrations.repository import IntegrationRepository
 from aura.integrations.vault import (
     InMemoryTokenVault,
     LocalEncryptedTokenVault,
     TokenVaultProtocol,
 )
+from aura.storage.database import DatabaseManager
+
+logger = logging.getLogger(__name__)
 
 IntegrationHandler = Callable[[IntegrationActionRequest], Awaitable[dict[str, Any]]]
 
@@ -140,8 +146,12 @@ class ExternalIntegrationManager:
         token_vault: TokenVaultProtocol | None = None,
         config: IntegrationConfig | None = None,
         http_client: OfficialApiHttpClient | None = None,
+        db: DatabaseManager | None = None,
     ) -> None:
         self._config = config if config is not None else IntegrationConfig()
+        self._repo: IntegrationRepository | None = (
+            IntegrationRepository(db) if db is not None else None
+        )
         self._started = False
         base_policies = dict(policies) if policies is not None else dict(DEFAULT_POLICIES)
         self._policies: dict[IntegrationProviderId, IntegrationScopePolicy] = {
@@ -167,13 +177,13 @@ class ExternalIntegrationManager:
         ] = {}
         self._audit_log: list[IntegrationAuditEntry] = []
 
+        self._http_client: OfficialApiHttpClient | None = http_client
         if self._config.bind_default_adapters:
-            client = (
-                http_client
-                if http_client is not None
-                else OfficialApiHttpClient(timeout_seconds=self._config.http_timeout_seconds)
-            )
-            ProviderAdapterRegistry(client).bind_all(self)
+            if self._http_client is None:
+                self._http_client = OfficialApiHttpClient(
+                    timeout_seconds=self._config.http_timeout_seconds
+                )
+            ProviderAdapterRegistry(self._http_client).bind_all(self)
 
     @property
     def name(self) -> str:
@@ -190,12 +200,66 @@ class ExternalIntegrationManager:
         """Return active integration configuration."""
         return self._config
 
+    @property
+    def http_client(self) -> OfficialApiHttpClient | None:
+        """Return the pooled OfficialApiHttpClient bound to this manager, if any."""
+        return self._http_client
+
+    def _load_persisted_state_sync(self) -> None:
+        if self._repo is None or not self._repo.is_ready:
+            return
+        persisted_conns = self._repo.list_connections()
+        persisted_audits = self._repo.list_audits(limit=self._config.max_audit_entries)
+        self._audit_log = list(persisted_audits)
+        for rec in persisted_conns:
+            if rec.provider_id not in self._policies:
+                continue
+            if rec.status is IntegrationConnectionStatus.CONNECTED and not (
+                self._vault.has_active_token(rec.token_id)
+            ):
+                reconciled = IntegrationConnectionRecord(
+                    provider_id=rec.provider_id,
+                    account_label="not_connected",
+                    status=IntegrationConnectionStatus.DISCONNECTED,
+                    granted_scopes=(),
+                    token_id=None,
+                    connected_at=rec.connected_at,
+                    revoked_at=rec.revoked_at,
+                    last_error="Stored OAuth token is missing or revoked in local vault.",
+                )
+                self._connections[rec.provider_id] = reconciled
+                self._persist_connection(reconciled)
+                self._record_audit(
+                    provider_id=rec.provider_id,
+                    operation_name="oauth_reconcile",
+                    outcome="reconciled_missing_token",
+                    detail="Reset connection because local vault token was absent.",
+                )
+                continue
+            self._connections[rec.provider_id] = rec
+
+    def _persist_connection(self, record: IntegrationConnectionRecord) -> None:
+        if self._repo is None or not self._repo.is_ready:
+            return
+        try:
+            self._repo.upsert_connection(record)
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist integration connection %s: %s",
+                record.provider_id,
+                exc,
+            )
+
     async def start(self) -> None:
-        """Start the external integration manager without initiating network traffic."""
+        """Start the external integration manager and hydrate persisted metadata."""
+        if self._repo is not None and self._repo.is_ready:
+            await asyncio.to_thread(self._load_persisted_state_sync)
         self._started = True
 
     async def stop(self) -> None:
-        """Stop the external integration manager cleanly."""
+        """Stop the external integration manager and close pooled HTTP resources."""
+        if self._http_client is not None:
+            await self._http_client.aclose()
         self._started = False
 
     def _record_audit(
@@ -217,6 +281,11 @@ class ExternalIntegrationManager:
         self._audit_log.append(entry)
         if len(self._audit_log) > self._config.max_audit_entries:
             self._audit_log = self._audit_log[-self._config.max_audit_entries :]
+        if self._repo is not None and self._repo.is_ready:
+            try:
+                self._repo.append_audit(entry, max_entries=self._config.max_audit_entries)
+            except Exception as exc:
+                logger.warning("Failed to persist integration audit entry: %s", exc)
 
     def get_policy(self, provider_id: IntegrationProviderId) -> IntegrationScopePolicy:
         return self._policies[provider_id]
@@ -310,6 +379,7 @@ class ExternalIntegrationManager:
             last_error=None,
         )
         self._connections[provider_id] = record
+        self._persist_connection(record)
         self._record_audit(
             provider_id=provider_id,
             operation_name="oauth_connect",
@@ -335,6 +405,7 @@ class ExternalIntegrationManager:
             last_error=None,
         )
         self._connections[provider_id] = record
+        self._persist_connection(record)
         self._record_audit(
             provider_id=provider_id,
             operation_name="oauth_revoke_disconnect",
