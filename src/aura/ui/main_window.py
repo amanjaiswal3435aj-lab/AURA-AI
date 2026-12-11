@@ -1422,7 +1422,7 @@ class MainWindow(QMainWindow):
                 return
             request_text = cleaned
 
-        roots = getattr(app._settings, "agent_approved_directories", ())
+        roots = getattr(app.settings, "agent_approved_directories", ())
         root_dir = Path(roots[0]).as_posix() if roots else None
         try:
             definition = engine.plan_from_request(request_text, root_dir=root_dir)
@@ -1682,7 +1682,7 @@ class MainWindow(QMainWindow):
 
             app = self._bridge.application
             eng = app.multimodal_engine
-            roots = app._settings.agent_approved_directories
+            roots = app.settings.agent_approved_directories
             kind = VisualTaskKind(task_kind)
 
             if kind is VisualTaskKind.PDF_PAGE_ANALYSIS:

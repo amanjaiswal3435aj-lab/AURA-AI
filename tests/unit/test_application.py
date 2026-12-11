@@ -989,3 +989,9 @@ async def test_application_shutdown_preserves_dependencies_when_task_drain_times
 
         if application.state is not LifecycleState.STOPPED:
             await application.shutdown()
+
+
+def test_application_exposes_public_settings_property(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, environment="testing", data_dir=tmp_path)
+    app = Application(settings, logging.getLogger("test.application.settings"))
+    assert app.settings is settings

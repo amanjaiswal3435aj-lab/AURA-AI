@@ -356,6 +356,11 @@ class Application:
         self._registered_component_ids.add(id(self._task_manager))
 
     @property
+    def settings(self) -> Settings:
+        """Return the immutable application settings."""
+        return self._settings
+
+    @property
     def state(self) -> LifecycleState:
         """Return the current application lifecycle state."""
         return self._lifecycle.state
