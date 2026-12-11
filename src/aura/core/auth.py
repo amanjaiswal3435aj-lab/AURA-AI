@@ -71,6 +71,27 @@ class LocalAuthService:
         self._save_users(users)
         return AuthResult(True, "Account created.", username=identifier.strip())
 
+    def reset_password(self, identifier: str, new_password: str) -> AuthResult:
+        """Replace the password hash for an existing local account."""
+        key = identifier.strip().lower()
+        if not key or len(new_password) < 8:
+            return AuthResult(False, "Use a valid username/email and at least 8 characters.")
+
+        users = self._load_users()
+        record = users.get(key)
+        if record is None:
+            return AuthResult(False, "No local account found for that username or email.")
+
+        salt = os.urandom(16)
+        display_name = str(record.get("display_name") or identifier.strip())
+        users[key] = {
+            "display_name": display_name,
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "hash": self._hash_password(new_password, salt),
+        }
+        self._save_users(users)
+        return AuthResult(True, "Password updated.", username=display_name)
+
     def authenticate(self, identifier: str, password: str) -> AuthResult:
         """Verify credentials against the local user store."""
         key = identifier.strip().lower()

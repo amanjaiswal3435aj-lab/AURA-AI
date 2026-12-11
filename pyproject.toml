@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic==1.20.1",
+    "edge-tts==7.4.2",
     "httpx==0.29.0",
     "openpyxl==3.1.5",
     "playwright==1.65.3",
@@ -19,6 +20,7 @@ dependencies = [
     "pypdf==7.3.0",
     "pyside6==6.12.1",
     "python-docx==1.2.0",
+    "pyttsx3==2.99",
     "sqlalchemy==2.1.9",
     "tzdata==2026.6",
 ]

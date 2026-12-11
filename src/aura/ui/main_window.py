@@ -579,6 +579,7 @@ class MainWindow(QMainWindow):
         def _on_login_requested(email: str, password: str, remember: bool) -> None:
             del password, remember
             self.initialize_state()
+            self._attach_desktop_voice_backend()
             self.show()
             self.raise_()
             self.activateWindow()
@@ -592,8 +593,61 @@ class MainWindow(QMainWindow):
         login.show()
         return login
 
+    def _resolve_voice_controls(self) -> object | None:
+        """Return the active VoiceControlsWidget instance if available."""
+        workspace = getattr(self, "_chat_workspace", None)
+        if workspace is not None and hasattr(workspace, "voice_controls"):
+            return workspace.voice_controls
+        return getattr(self, "_voice_controls", None) or getattr(self, "voice_controls", None)
+
+    def _attach_desktop_voice_backend(self) -> None:
+        """Connect DesktopVoiceBackend when no VoiceService backend is attached."""
+        from aura.voice.desktop_backend import DesktopVoiceBackend
+
+        voice_widget = self._resolve_voice_controls()
+        if voice_widget is None or not hasattr(voice_widget, "set_backend"):
+            return
+
+        is_avail = getattr(voice_widget, "is_available", None)
+        already_available = is_avail() if callable(is_avail) else bool(is_avail)
+        if already_available:
+            return
+
+        voice_service = getattr(self._bridge, "voice_service", None)
+        on_transcript = getattr(self, "_on_voice_transcript", None)
+        backend = DesktopVoiceBackend(
+            voice_service=voice_service,
+            on_transcript=on_transcript if callable(on_transcript) else None,
+        )
+        self._desktop_voice_backend = backend
+        voice_widget.set_backend(backend)
+
+        if hasattr(voice_widget, "microphone_selected"):
+            voice_widget.microphone_selected.connect(backend.set_microphone)
+        if hasattr(voice_widget, "voice_selected"):
+            voice_widget.voice_selected.connect(backend.set_voice)
+        if hasattr(voice_widget, "interrupt_requested"):
+            voice_widget.interrupt_requested.connect(backend.interrupt_speech)
+
+    def _speak_assistant_reply(self, text: str) -> None:
+        """Speak assistant output when TTS is enabled in VoiceControlsWidget."""
+        if not isinstance(text, str):
+            return
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        voice_widget = self._resolve_voice_controls()
+        if voice_widget is not None and hasattr(voice_widget, "speak_if_enabled"):
+            voice_widget.speak_if_enabled(cleaned)
+
+    def on_assistant_reply(self, text: str) -> None:
+        """Public hook for completed assistant chat replies."""
+        self._speak_assistant_reply(text)
+
     def initialize_state(self) -> AsyncTaskHandle:
         """Load initial session, models, conversations, audit logs, and tool snapshot."""
+
+        self._attach_desktop_voice_backend()
 
         async def _bootstrap(
             _emit: ProgressEmitter,
@@ -1012,6 +1066,9 @@ class MainWindow(QMainWindow):
         async def _create(
             _emit: ProgressEmitter,
         ) -> tuple[ConversationRecord, tuple[ConversationRecord, ...]]:
+            ai = getattr(self._bridge.application, "ai_manager", None)
+            if ai is not None:
+                self._apply_connectivity_route(ai)
             engine = self._bridge.application.conversation_engine
             created = await engine.create_conversation(session_id=self._active_session_id)
             all_convs = await engine.list_conversations()
@@ -1120,6 +1177,69 @@ class MainWindow(QMainWindow):
         else:
             self.send_chat_message(message_text)
 
+    def _apply_connectivity_route(
+        self,
+        ai_manager: object,
+        *,
+        mode: str = "auto",
+    ) -> object | None:
+        """Select online model when connected or local Ollama when offline."""
+        from aura.ai.connectivity_router import resolve_online_offline_route
+
+        list_models = getattr(ai_manager, "list_models", None)
+        select_model = getattr(ai_manager, "select_model", None)
+        if not callable(list_models) or not callable(select_model):
+            return None
+
+        models = list(list_models())
+        if not models:
+            return None
+
+        selected = getattr(ai_manager, "selected_model", None)
+        selected_meta = selected() if callable(selected) else selected
+
+        online_models = [m for m in models if getattr(m, "provider_id", "") != "ollama"]
+        offline_models = [m for m in models if getattr(m, "provider_id", "") == "ollama"]
+        if not online_models or not offline_models:
+            return None
+
+        if selected_meta is not None and getattr(selected_meta, "provider_id", "") != "ollama":
+            online_choice = selected_meta
+        else:
+            online_choice = online_models[0]
+
+        if selected_meta is not None and getattr(selected_meta, "provider_id", "") == "ollama":
+            offline_choice = selected_meta
+        else:
+            offline_choice = offline_models[0]
+
+        resolved_mode = getattr(self, "_connectivity_mode", mode)
+        decision = resolve_online_offline_route(
+            mode=resolved_mode,
+            online_provider_id=online_choice.provider_id,
+            online_model_id=online_choice.model_id,
+            offline_provider_id=offline_choice.provider_id,
+            offline_model_id=offline_choice.model_id,
+        )
+        select_model(decision.provider_id, decision.model_id)
+        if hasattr(ai_manager, "_default_fallback_policy"):
+            ai_manager._default_fallback_policy = decision.fallback_policy
+        self._last_routing_decision = decision
+        return decision
+
+    def _routing_mode_label(self) -> str:
+        """Return a human-readable Online or Offline / Ollama label for status messages."""
+        decision = getattr(self, "_last_routing_decision", None)
+        if decision is None:
+            return ""
+        is_online = getattr(decision, "is_online", None)
+        provider_id = str(getattr(decision, "provider_id", "") or "")
+        if is_online is True:
+            return " [Online]"
+        if is_online is False:
+            return f" [Offline / {provider_id or 'ollama'}]"
+        return ""
+
     def send_chat_message(self, user_message: str) -> AsyncTaskHandle:
         """Stream one conversation turn asynchronously without blocking Qt."""
         self._chat_workspace.set_busy(True)
@@ -1165,7 +1285,7 @@ class MainWindow(QMainWindow):
             self._chat_workspace.set_conversation_title(conv.title or "Untitled conversation")
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
-            self.statusBar().showMessage("Response complete", 3000)
+            self.statusBar().showMessage(f"Response complete{self._routing_mode_label()}", 3000)
             self.conversation_updated.emit(conv)
             self.refresh_conversations(select_id=conv_id)
 
@@ -1200,6 +1320,9 @@ class MainWindow(QMainWindow):
         conv_id = self._active_conversation_id
 
         async def _run_agent(emit: ProgressEmitter) -> AgentExecutionResult:
+            ai = getattr(self._bridge.application, "ai_manager", None)
+            if ai is not None:
+                self._apply_connectivity_route(ai)
             agent = self._bridge.application.agent_engine
 
             def _on_progress(progress_event: AgentProgressEvent) -> None:
@@ -1235,7 +1358,8 @@ class MainWindow(QMainWindow):
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
             self.statusBar().showMessage(
-                f"Agent finished ({result.status.value}, {result.tool_calls_used} tool calls)",
+                f"Agent finished ({result.status.value}, {result.tool_calls_used} tool calls)"
+                f"{self._routing_mode_label()}",
                 5000,
             )
             self.agent_run_finished.emit(result)
