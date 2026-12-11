@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from aura.proactive.contracts import (
     AutomationActionKind,
@@ -94,6 +94,14 @@ class ManageAutomationRuleInput(StrictToolModel):
     condition: dict[str, Any] = Field(default_factory=dict)
     action_config: dict[str, Any] = Field(default_factory=dict)
     cooldown_seconds: int = Field(default=0, ge=0, le=604_800)
+
+    @model_validator(mode="after")
+    def _reject_approved_in_action_config(self) -> ManageAutomationRuleInput:
+        if isinstance(self.action_config, dict) and "approved" in self.action_config:
+            raise ValueError(
+                "action_config must not set 'approved'; approval is server-controlled."
+            )
+        return self
 
 
 class ListProactiveNotificationsInput(StrictToolModel):

@@ -533,7 +533,7 @@ class ProactiveService:
                     await self._repository.update_task(requeued)
         elif rule.action_kind is AutomationActionKind.TRIGGER_WORKFLOW:
             workflow_id = str(cfg.get("workflow_id", "")).strip()
-            approved = bool(cfg.get("approved", False))
+            approved = False
             if not approved:
                 await self._notifications.notify(
                     kind=NotificationKind.APPROVAL_REQUIRED,
@@ -551,7 +551,7 @@ class ProactiveService:
                 await self._workflow_trigger(
                     workflow_id,
                     dict(cfg.get("parameters") or {}),
-                    True,
+                    False,
                 )
 
     async def tick(self, *, now: datetime | None = None) -> tuple[ProactiveRunRecord, ...]:
