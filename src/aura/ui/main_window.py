@@ -86,6 +86,7 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
 
 
 class MainWindow(QMainWindow):
+    _connectivity_probed = Signal(bool)
     login_authenticated = Signal(str)
     """Non-blocking desktop GUI window wired to AURA via AsyncBackendBridge."""
 
@@ -1401,6 +1402,7 @@ class MainWindow(QMainWindow):
             return
         from PySide6.QtCore import QTimer
 
+        self._connectivity_probed.connect(self._handle_connectivity_probe_result)
         timer = QTimer(self)
         timer.setInterval(2000)
         timer.timeout.connect(self._poll_connectivity_async)
@@ -1419,25 +1421,28 @@ class MainWindow(QMainWindow):
         self._connectivity_probe_running = True
 
         def _worker() -> None:
-            from PySide6.QtCore import QTimer
-
             from aura.ai.connectivity_router import probe_internet
 
             base_url = os.environ.get(
                 "AURA_OPENAI_BASE_URL",
                 "https://api.groq.com/openai/v1",
             )
+            _ = base_url
             try:
-                is_online = probe_internet(base_url, timeout_seconds=1.5)
+                is_online = bool(probe_internet(timeout_seconds=1.5))
             except Exception:
                 is_online = False
             finally:
                 self._connectivity_probe_running = False
 
-            QTimer.singleShot(
-                0,
-                lambda online=is_online: self._handle_connectivity_probe_result(online),
-            )
+            try:
+                self._connectivity_probed.emit(is_online)
+            except RuntimeError:
+                import logging
+
+                logging.getLogger(__name__).debug(
+                    "MainWindow closed before connectivity signal emitted."
+                )
 
         threading.Thread(target=_worker, daemon=True).start()
 
