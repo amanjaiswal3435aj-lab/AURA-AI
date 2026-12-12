@@ -1402,7 +1402,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QTimer
 
         timer = QTimer(self)
-        timer.setInterval(4000)
+        timer.setInterval(2000)
         timer.timeout.connect(self._poll_connectivity_async)
         timer.start()
         self._connectivity_timer = timer
