@@ -709,7 +709,12 @@ class MainWindow(QMainWindow):
             settings,
         ) = payload[:9]
         self._active_session_id = session_id
-        self._model_bar.set_models(models, selected=selected_model)
+        self._apply_mode_and_filter_models(models)
+        if not getattr(self, "_did_initial_model_refresh", False):
+            self._did_initial_model_refresh = True
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(0, lambda: self.refresh_models(refresh=True))
         first_id = conversations[0].conversation_id if conversations else None
         self._sidebar.set_conversations(conversations, select_id=first_id)
         self._memory_dashboard.set_conversations(conversations)
@@ -754,11 +759,7 @@ class MainWindow(QMainWindow):
             result, selected, was_refresh = payload
             if not isinstance(result, ModelFetchResult):
                 return
-            self._model_bar.set_models(
-                result.models,
-                selected=selected,
-                error_message=result.error_message,
-            )
+            self._apply_mode_and_filter_models(result.models)
             if result.error_message:
                 if was_refresh:
                     self._show_error(f"Model discovery issue: {result.error_message}")
@@ -1168,12 +1169,148 @@ class MainWindow(QMainWindow):
             on_failed=self._show_error,
         )
 
+    def _resolve_ai_manager(self) -> object | None:
+        """Locate the active AIProviderManager attached to MainWindow or its controller."""
+        for attr in ("_ai_manager", "ai_manager"):
+            mgr = getattr(self, attr, None)
+            if mgr is not None:
+                return mgr
+        for holder_attr in ("_controller", "_app", "_application", "_backend"):
+            holder = getattr(self, holder_attr, None)
+            if holder is None:
+                continue
+            for attr in ("ai_manager", "_ai_manager"):
+                mgr = getattr(holder, attr, None)
+                if mgr is not None:
+                    return mgr
+        return None
+
+    @staticmethod
+    def _pick_preferred_model(
+        models: list[object],
+        preferred_ids: tuple[str, ...],
+    ) -> object | None:
+        """Pick the first matching preferred model ID, or fall back to the first available."""
+        if not models:
+            return None
+        by_lower = {str(getattr(m, "model_id", "")).lower(): m for m in models}
+        for target in preferred_ids:
+            t_low = target.strip().lower()
+            if not t_low:
+                continue
+            if t_low in by_lower:
+                return by_lower[t_low]
+            for mid, model in by_lower.items():
+                if mid.startswith(t_low):
+                    return model
+        return models[0]
+
+    def _update_auto_mode_indicator(self, *, is_online: bool) -> None:
+        """Update the Auto dropdown text to show Auto (Online) or Auto (Offline)."""
+        combo = getattr(self, "_connectivity_mode_combo", None)
+        if combo is None:
+            return
+        auto_idx = combo.findData("auto")
+        if auto_idx >= 0:
+            state = "Online" if is_online else "Offline"
+            combo.setItemText(auto_idx, f"Auto ({state})")
+
+    def _apply_mode_and_filter_models(
+        self,
+        models: list[object] | None = None,
+    ) -> bool:
+        """Filter model bar to online-only or offline-only and auto-select default."""
+        import os
+
+        from aura.ai.connectivity_router import ConnectivityMode, probe_internet
+
+        if models is not None:
+            self._all_models = list(models)
+        all_models = list(getattr(self, "_all_models", []))
+        if not all_models:
+            return False
+
+        local_providers = {"ollama", "fake", "local"}
+        online_models = [
+            m for m in all_models if getattr(m, "provider_id", "") not in local_providers
+        ]
+        offline_models = [m for m in all_models if getattr(m, "provider_id", "") in local_providers]
+
+        mode_str = str(getattr(self, "_connectivity_mode", ConnectivityMode.AUTO.value))
+        if mode_str == ConnectivityMode.ONLINE.value:
+            is_online = True
+        elif mode_str == ConnectivityMode.OFFLINE.value:
+            is_online = False
+        else:
+            base_url = os.environ.get(
+                "AURA_OPENAI_BASE_URL",
+                "https://api.groq.com/openai/v1",
+            )
+            is_online = bool(online_models) and probe_internet(base_url)
+
+        self._update_auto_mode_indicator(is_online=is_online)
+
+        visible_models = online_models if is_online else offline_models
+        preferred_online = (
+            os.environ.get("AURA_ONLINE_MODEL", "openai/gpt-oss-120b"),
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+        )
+        preferred_offline = (
+            os.environ.get("AURA_OFFLINE_MODEL", ""),
+            "llama3.2:3b",
+            "qwen2.5:3b",
+            "gemma2:2b",
+            "phi3:mini",
+            "llama3.2:1b",
+            "qwen2.5:7b",
+            "llama3.1:8b",
+        )
+        preferred = preferred_online if is_online else preferred_offline
+        chosen = self._pick_preferred_model(visible_models, preferred)
+        chosen_id = getattr(chosen, "model_id", None) if chosen is not None else None
+        chosen_pid = getattr(chosen, "provider_id", None) if chosen is not None else None
+
+        if hasattr(self, "_model_bar") and hasattr(self._model_bar, "set_models"):
+            self._model_bar.set_models(visible_models, selected=chosen)
+
+        if chosen is not None and chosen_id and chosen_pid:
+            chosen_key = (chosen_pid, chosen_id)
+            if getattr(self, "_last_auto_selected_model", None) != chosen_key:
+                self._last_auto_selected_model = chosen_key
+                ai_manager = self._resolve_ai_manager()
+                if ai_manager is not None and hasattr(ai_manager, "select_model"):
+                    ai_manager.select_model(chosen_pid, chosen_id)
+                if getattr(self, "_bridge", None) is not None:
+                    on_selected = getattr(self, "_on_model_selected", None)
+                    if callable(on_selected):
+                        on_selected(chosen_pid, chosen_id)
+
+        route_tag = "Online" if is_online else "Offline"
+        mode_label = f"Auto ({route_tag})" if mode_str == "auto" else route_tag
+        try:
+            if chosen_id:
+                self.statusBar().showMessage(f"{mode_label} | Model: {chosen_id}", 3500)
+            else:
+                self.statusBar().showMessage(
+                    f"{mode_label} | No {route_tag.lower()} models available",
+                    3500,
+                )
+        except RuntimeError:
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "Status bar unavailable during connectivity mode update."
+            )
+        return is_online
+
     def _on_send_requested(
         self,
         message_text: str,
         mode: str,
         _attached_paths: object,
     ) -> None:
+        self._apply_mode_and_filter_models()
         if mode == "agent":
             self.send_agent_task(message_text)
         else:
@@ -1185,7 +1322,9 @@ class MainWindow(QMainWindow):
         *,
         mode: str = "auto",
     ) -> object | None:
-        """Select online model when connected or local Ollama when offline."""
+        """Select preferred online model when connected or fast Ollama when offline."""
+        import os
+
         from aura.ai.connectivity_router import resolve_online_offline_route
 
         list_models = getattr(ai_manager, "list_models", None)
@@ -1197,23 +1336,29 @@ class MainWindow(QMainWindow):
         if not models:
             return None
 
-        selected = getattr(ai_manager, "selected_model", None)
-        selected_meta = selected() if callable(selected) else selected
-
         online_models = [m for m in models if getattr(m, "provider_id", "") != "ollama"]
         offline_models = [m for m in models if getattr(m, "provider_id", "") == "ollama"]
-        if not online_models or not offline_models:
+
+        preferred_online = (
+            os.environ.get("AURA_ONLINE_MODEL", "openai/gpt-oss-120b"),
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+        )
+        preferred_offline = (
+            os.environ.get("AURA_OFFLINE_MODEL", ""),
+            "llama3.2:3b",
+            "qwen2.5:3b",
+            "gemma2:2b",
+            "phi3:mini",
+            "llama3.2:1b",
+            "qwen2.5:7b",
+            "llama3.1:8b",
+        )
+        online_choice = self._pick_preferred_model(online_models, preferred_online)
+        offline_choice = self._pick_preferred_model(offline_models, preferred_offline)
+        if online_choice is None or offline_choice is None:
+            self._apply_mode_and_filter_models(models)
             return None
-
-        if selected_meta is not None and getattr(selected_meta, "provider_id", "") != "ollama":
-            online_choice = selected_meta
-        else:
-            online_choice = online_models[0]
-
-        if selected_meta is not None and getattr(selected_meta, "provider_id", "") == "ollama":
-            offline_choice = selected_meta
-        else:
-            offline_choice = offline_models[0]
 
         resolved_mode = getattr(self, "_connectivity_mode", mode)
         decision = resolve_online_offline_route(
@@ -1226,20 +1371,95 @@ class MainWindow(QMainWindow):
         select_model(decision.provider_id, decision.model_id)
         if hasattr(ai_manager, "_default_fallback_policy"):
             ai_manager._default_fallback_policy = decision.fallback_policy
+        self._apply_mode_and_filter_models(models)
         self._last_routing_decision = decision
         return decision
 
     def _on_connectivity_mode_changed(self, mode_value: str) -> None:
-        """Update active connectivity routing mode from UI selection."""
+        """Update active connectivity routing mode and filter models immediately."""
         from aura.ai.connectivity_router import ConnectivityMode
 
-        normalized = (mode_value or "").strip().lower()
         try:
-            mode = ConnectivityMode(normalized)
+            mode = ConnectivityMode(mode_value)
         except ValueError:
             mode = ConnectivityMode.AUTO
         self._connectivity_mode = mode.value
-        self.statusBar().showMessage(f"Connectivity mode: {mode.value.upper()}", 3000)
+        self._last_auto_selected_model = None
+        if not self._apply_mode_and_filter_models():
+            self.statusBar().showMessage(
+                f"Connectivity mode: {mode.value.upper()}",
+                3000,
+            )
+
+    def _start_connectivity_monitor(self) -> None:
+        """Start a lightweight background timer to auto-switch Auto (Online/Offline)."""
+        import os
+
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        if getattr(self, "_connectivity_timer", None) is not None:
+            return
+        from PySide6.QtCore import QTimer
+
+        timer = QTimer(self)
+        timer.setInterval(4000)
+        timer.timeout.connect(self._poll_connectivity_async)
+        timer.start()
+        self._connectivity_timer = timer
+
+    def _poll_connectivity_async(self) -> None:
+        """Probe internet in a background thread when Auto mode is active."""
+        import os
+        import threading
+
+        if str(getattr(self, "_connectivity_mode", "auto")) != "auto":
+            return
+        if getattr(self, "_connectivity_probe_running", False):
+            return
+        self._connectivity_probe_running = True
+
+        def _worker() -> None:
+            from PySide6.QtCore import QTimer
+
+            from aura.ai.connectivity_router import probe_internet
+
+            base_url = os.environ.get(
+                "AURA_OPENAI_BASE_URL",
+                "https://api.groq.com/openai/v1",
+            )
+            try:
+                is_online = probe_internet(base_url, timeout_seconds=1.5)
+            except Exception:
+                is_online = False
+            finally:
+                self._connectivity_probe_running = False
+
+            QTimer.singleShot(
+                0,
+                lambda online=is_online: self._handle_connectivity_probe_result(online),
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_connectivity_probe_result(self, is_online: bool) -> None:
+        """Apply mode switch immediately on the Qt main thread when state changes."""
+        if str(getattr(self, "_connectivity_mode", "auto")) != "auto":
+            return
+        prev = getattr(self, "_last_probed_online", None)
+        if prev is is_online:
+            return
+        self._last_probed_online = is_online
+        self._last_auto_selected_model = None
+
+        all_models = list(getattr(self, "_all_models", []))
+        local_providers = {"ollama", "fake", "local"}
+        has_online = any(getattr(m, "provider_id", "") not in local_providers for m in all_models)
+        if is_online and not has_online:
+            self._update_auto_mode_indicator(is_online=True)
+            self.refresh_models(refresh=True)
+            return
+
+        self._apply_mode_and_filter_models()
 
     def _build_connectivity_mode_selector(self) -> object:
         """Create a QComboBox selector for AUTO, ONLINE, and OFFLINE routing modes."""
@@ -1267,6 +1487,7 @@ class MainWindow(QMainWindow):
             lambda index: self._on_connectivity_mode_changed(str(combo.itemData(index) or "auto"))
         )
         self._connectivity_mode_combo = combo
+        self._start_connectivity_monitor()
         return combo
 
     def _routing_mode_label(self) -> str:

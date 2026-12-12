@@ -108,6 +108,28 @@ def resolve_online_offline_route(
     )
 
 
+def get_online_api_key(
+    api_key_env: str = "AURA_OPENAI_API_KEY",
+    *,
+    service_name: str = "aura-ai",
+) -> str:
+    """Resolve the online API key from env first, then Windows Credential Manager."""
+    import os
+
+    env_val = os.environ.get(api_key_env, "").strip()
+    if env_val:
+        return env_val
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return ""
+    try:
+        import keyring
+
+        stored = keyring.get_password(service_name, api_key_env)
+        return (stored or "").strip()
+    except Exception:
+        return ""
+
+
 def build_online_provider_from_env(
     *,
     provider_id: str = "openai_compatible",
@@ -123,7 +145,7 @@ def build_online_provider_from_env(
     from aura.ai.providers.openai_compatible.config import OpenAICompatibleConfig
     from aura.ai.providers.openai_compatible.provider import OpenAICompatibleProvider
 
-    raw_key = os.environ.get(api_key_env, "").strip()
+    raw_key = get_online_api_key(api_key_env)
     if not raw_key:
         raise ValueError(f"Missing required environment variable '{api_key_env}'.")
 

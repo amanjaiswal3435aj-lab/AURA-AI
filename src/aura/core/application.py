@@ -153,6 +153,13 @@ class Application:
         )
         ollama_provider = OllamaProvider(settings.to_ollama_config())
         self._ai_manager.register_provider(ollama_provider)
+        from aura.ai.connectivity_router import (
+            build_online_provider_from_env,
+            get_online_api_key,
+        )
+
+        if get_online_api_key():
+            self._ai_manager.register_provider(build_online_provider_from_env())
         if settings.ai_default_model is not None:
             self._ai_manager.register_model(
                 ModelMetadata(
