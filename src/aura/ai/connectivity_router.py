@@ -106,3 +106,89 @@ def resolve_online_offline_route(
         is_online=False,
         fallback_policy=FallbackPolicy(enabled=False, targets=(), allow_cross_provider=False),
     )
+
+
+def build_online_provider_from_env(
+    *,
+    provider_id: str = "openai_compatible",
+    base_url_env: str = "AURA_OPENAI_BASE_URL",
+    api_key_env: str = "AURA_OPENAI_API_KEY",
+    default_base_url: str = "https://api.openai.com/v1",
+) -> object:
+    """Build an OpenAICompatibleProvider from environment variables using SecretStr."""
+    import os
+
+    from pydantic import SecretStr
+
+    from aura.ai.providers.openai_compatible.config import OpenAICompatibleConfig
+    from aura.ai.providers.openai_compatible.provider import OpenAICompatibleProvider
+
+    raw_key = os.environ.get(api_key_env, "").strip()
+    if not raw_key:
+        raise ValueError(f"Missing required environment variable '{api_key_env}'.")
+
+    raw_base = os.environ.get(base_url_env, "").strip() or default_base_url
+    config = OpenAICompatibleConfig(
+        provider_id=provider_id,
+        base_url=raw_base,
+        api_key=SecretStr(raw_key),
+        verify_on_initialize=False,
+    )
+    return OpenAICompatibleProvider(config)
+
+
+async def ask_online_ai(
+    prompt: str,
+    *,
+    mode: ConnectivityMode = ConnectivityMode.AUTO,
+    online_provider_id: str = "openai_compatible",
+    online_model_id: str | None = None,
+    offline_provider_id: str = "ollama",
+    offline_model_id: str = "qwen2.5:7b",
+    timeout_seconds: float = 1.5,
+) -> str:
+    """Probe reachability, resolve routing, and query the online provider."""
+    import os
+
+    from aura.ai.contracts import GenerationRequest, Message, MessageRole
+
+    cleaned_prompt = (prompt or "").strip()
+    if not cleaned_prompt:
+        raise ValueError("Prompt must be a non-empty string.")
+
+    base_url = (
+        os.environ.get("AURA_OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    )
+    resolved_online_model = (
+        (online_model_id or "").strip()
+        or os.environ.get("AURA_ONLINE_MODEL", "").strip()
+        or "gpt-4o-mini"
+    )
+    probe_url = f"{base_url}/models" if base_url else None
+
+    decision = resolve_online_offline_route(
+        mode=mode,
+        online_provider_id=online_provider_id,
+        online_model_id=resolved_online_model,
+        offline_provider_id=offline_provider_id,
+        offline_model_id=offline_model_id,
+        probe_url=probe_url,
+        timeout_seconds=timeout_seconds,
+    )
+    if not decision.is_online:
+        raise RuntimeError(
+            f"Online route unavailable (selected '{decision.provider_id}:{decision.model_id}')."
+        )
+
+    provider = build_online_provider_from_env(provider_id=decision.provider_id)
+    await provider.initialize()
+    try:
+        response = await provider.generate(
+            GenerationRequest(
+                model_id=decision.model_id,
+                messages=(Message(role=MessageRole.USER, content=cleaned_prompt),),
+            )
+        )
+        return response.content
+    finally:
+        await provider.close()

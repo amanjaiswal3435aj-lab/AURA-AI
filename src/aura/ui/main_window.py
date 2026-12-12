@@ -277,6 +277,8 @@ class MainWindow(QMainWindow):
 
         self._model_bar = ModelSelectorBar()
         root_layout.addWidget(self._model_bar)
+        self._connectivity_mode = getattr(self, "_connectivity_mode", "auto")
+        root_layout.addWidget(self._build_connectivity_mode_selector())
 
         self._notification_banner = NotificationBanner()
         self._notification_manager = NotificationManager(
@@ -1226,6 +1228,46 @@ class MainWindow(QMainWindow):
             ai_manager._default_fallback_policy = decision.fallback_policy
         self._last_routing_decision = decision
         return decision
+
+    def _on_connectivity_mode_changed(self, mode_value: str) -> None:
+        """Update active connectivity routing mode from UI selection."""
+        from aura.ai.connectivity_router import ConnectivityMode
+
+        normalized = (mode_value or "").strip().lower()
+        try:
+            mode = ConnectivityMode(normalized)
+        except ValueError:
+            mode = ConnectivityMode.AUTO
+        self._connectivity_mode = mode.value
+        self.statusBar().showMessage(f"Connectivity mode: {mode.value.upper()}", 3000)
+
+    def _build_connectivity_mode_selector(self) -> object:
+        """Create a QComboBox selector for AUTO, ONLINE, and OFFLINE routing modes."""
+        from PySide6.QtWidgets import QComboBox
+
+        from aura.ai.connectivity_router import ConnectivityMode
+
+        try:
+            combo = QComboBox(self)
+        except RuntimeError:
+            combo = QComboBox()
+        combo.setObjectName("connectivityModeCombo")
+        combo.setToolTip(
+            "Select AI routing mode: auto (online with Ollama fallback), online, or offline"
+        )
+        for mode in (ConnectivityMode.AUTO, ConnectivityMode.ONLINE, ConnectivityMode.OFFLINE):
+            combo.addItem(mode.value.capitalize(), mode.value)
+
+        current = getattr(self, "_connectivity_mode", ConnectivityMode.AUTO.value)
+        idx = combo.findData(current)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+        combo.currentIndexChanged.connect(
+            lambda index: self._on_connectivity_mode_changed(str(combo.itemData(index) or "auto"))
+        )
+        self._connectivity_mode_combo = combo
+        return combo
 
     def _routing_mode_label(self) -> str:
         """Return a human-readable Online or Offline / Ollama label for status messages."""

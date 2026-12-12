@@ -185,3 +185,107 @@ def test_mainwindow_routing_mode_label() -> None:
         provider_id="ollama",
     )
     assert window._routing_mode_label() == " [Offline / ollama]"
+
+
+def test_mainwindow_connectivity_mode_selector_updates_routing() -> None:
+    import os
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication, QComboBox
+
+    from aura.ai.resilience import FallbackPolicy
+    from aura.ui.main_window import MainWindow
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    models = [
+        SimpleNamespace(provider_id="openai_compatible", model_id="gpt-4o-mini"),
+        SimpleNamespace(provider_id="ollama", model_id="qwen2.5:7b"),
+    ]
+    current = [models[0]]
+    fake_ai = SimpleNamespace(
+        list_models=lambda: models,
+        selected_model=lambda: current[0],
+        select_model=lambda pid, mid: current.__setitem__(
+            0, SimpleNamespace(provider_id=pid, model_id=mid)
+        ),
+        _default_fallback_policy=FallbackPolicy(),
+    )
+
+    from PySide6.QtWidgets import QMainWindow
+
+    window = MainWindow.__new__(MainWindow)
+    QMainWindow.__init__(window)
+    window._connectivity_mode = "auto"
+    combo = window._build_connectivity_mode_selector()
+    assert isinstance(combo, QComboBox)
+    assert combo.count() == 3
+
+    offline_idx = combo.findData("offline")
+    assert offline_idx >= 0
+    combo.setCurrentIndex(offline_idx)
+    assert window._connectivity_mode == "offline"
+
+    with patch("aura.ai.connectivity_router.probe_internet", return_value=True):
+        decision = window._apply_connectivity_route(fake_ai)
+
+    assert decision is not None
+    assert decision.provider_id == "ollama"
+    assert decision.is_online is False
+
+
+def test_build_online_provider_from_env_requires_api_key(monkeypatch) -> None:
+    import pytest
+
+    from aura.ai.connectivity_router import build_online_provider_from_env
+
+    monkeypatch.delenv("AURA_OPENAI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="AURA_OPENAI_API_KEY"):
+        build_online_provider_from_env()
+
+
+def test_ask_online_ai_returns_response_and_closes_provider(monkeypatch) -> None:
+    import asyncio
+
+    from aura.ai.connectivity_router import ConnectivityMode, ask_online_ai
+    from aura.ai.contracts import GenerationResponse
+
+    monkeypatch.setenv("AURA_OPENAI_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("AURA_OPENAI_API_KEY", "sk-test-secret-value")
+    monkeypatch.setenv("AURA_ONLINE_MODEL", "gpt-4o-mini")
+
+    closed = {"value": False}
+    initialized = {"value": False}
+
+    class FakeProvider:
+        def __init__(self, config) -> None:
+            self.config = config
+
+        async def initialize(self) -> None:
+            initialized["value"] = True
+
+        async def generate(self, request) -> GenerationResponse:
+            assert request.model_id == "gpt-4o-mini"
+            assert request.messages[-1].content == "Ping online AI"
+            return GenerationResponse(
+                provider_id="openai_compatible",
+                model_id="gpt-4o-mini",
+                content="Online routing confirmed.",
+            )
+
+        async def close(self) -> None:
+            closed["value"] = True
+
+    monkeypatch.setattr("aura.ai.connectivity_router.probe_internet", lambda **kwargs: True)
+    monkeypatch.setattr(
+        "aura.ai.providers.openai_compatible.provider.OpenAICompatibleProvider",
+        FakeProvider,
+    )
+
+    reply = asyncio.run(ask_online_ai("Ping online AI", mode=ConnectivityMode.AUTO))
+    assert reply == "Online routing confirmed."
+    assert initialized["value"] is True
+    assert closed["value"] is True
