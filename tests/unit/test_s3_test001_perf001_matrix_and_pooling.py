@@ -111,7 +111,7 @@ async def test_test001_all_72_tools_enforce_strict_schemas_and_fail_closed_polic
     await app.start()
     try:
         specs = app.tool_registry.list_specs()
-        assert len(specs) == 75
+        assert len(specs) == 161
 
         for spec in specs:
             schema = spec.input_schema

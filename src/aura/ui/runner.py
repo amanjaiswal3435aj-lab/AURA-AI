@@ -71,6 +71,9 @@ def run_desktop_app(
         if window is not None:
             window.force_quit()
         stopped_cleanly = bridge.stop(timeout_seconds=shutdown_timeout_seconds)
+        managed_ollama = getattr(application, "_managed_ollama", None)
+        if managed_ollama is not None:
+            managed_ollama.stop_if_owned()
         if not stopped_cleanly:
             unresolved = application.tool_executor.unresolved_operations()
             resolved_logger.error(

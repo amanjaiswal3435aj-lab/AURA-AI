@@ -211,3 +211,71 @@ def is_sensitive_form_field(selector: str, field_name: str = "") -> bool:
     if "type=password" in combined.lower().replace('"', "").replace("'", "").replace(" ", ""):
         return True
     return bool(_SENSITIVE_FIELD_RE.search(combined))
+
+
+_AUTH_OAUTH_HOST_LABELS = frozenset(
+    {"accounts", "account", "auth", "login", "signin", "oauth", "oauth2", "sso", "identity"}
+)
+_AUTH_OAUTH_PATH_SEGMENTS = frozenset(
+    {"login", "signin", "sign-in", "log-in", "oauth", "oauth2", "authorize", "consent", "sso"}
+)
+_FINANCIAL_HOST_LABELS = frozenset(
+    {
+        "bank",
+        "banking",
+        "netbanking",
+        "checkout",
+        "pay",
+        "payments",
+        "billing",
+        "wallet",
+        "paypal",
+        "stripe",
+        "razorpay",
+    }
+)
+_FINANCIAL_PATH_SEGMENTS = frozenset(
+    {
+        "checkout",
+        "payment",
+        "payments",
+        "billing",
+        "netbanking",
+        "banking",
+        "upi",
+        "fund-transfer",
+        "wire-transfer",
+    }
+)
+
+
+def classify_sensitive_url(raw_url: str) -> tuple[bool, str, str]:
+    """Detect auth/OAuth (Item 49) and banking/checkout (Item 50) URLs by host label or path."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False, "", ""
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return False, "", ""
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    host_labels = {lbl for lbl in hostname.split(".") if lbl}
+    path_segments = {seg.strip().lower() for seg in (parsed.path or "").split("/") if seg.strip()}
+
+    if (host_labels & _FINANCIAL_HOST_LABELS) or (path_segments & _FINANCIAL_PATH_SEGMENTS):
+        return (
+            True,
+            "financial_checkout",
+            f"URL '{raw_url.strip()}' targets a banking, payment, or checkout flow "
+            "and requires explicit user approval.",
+        )
+
+    if (host_labels & _AUTH_OAUTH_HOST_LABELS) or (path_segments & _AUTH_OAUTH_PATH_SEGMENTS):
+        return (
+            True,
+            "auth_oauth",
+            f"URL '{raw_url.strip()}' targets a sign-in or OAuth consent flow "
+            "and requires explicit user approval.",
+        )
+
+    return False, "", ""

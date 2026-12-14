@@ -38,16 +38,35 @@ from aura.skills import SkillRegistry, register_builtin_skills
 from aura.storage.database import DatabaseManager
 from aura.storage.repositories import ConversationRepository
 from aura.tools.browser_automation import create_browser_tools
+from aura.tools.communication import create_communication_tools
+from aura.tools.desktop_macros import create_desktop_macro_tools
 from aura.tools.desktop_ops import create_desktop_ops_tools
+from aura.tools.dev_ops import create_dev_ops_tools
+from aura.tools.dev_ops_ext import create_dev_ops_ext_tools
+from aura.tools.document_ops import create_document_ops_tools
 from aura.tools.file_management import create_file_management_tools
+from aura.tools.file_ops_extended import create_extended_file_ops_tools
 from aura.tools.filesystem import ReadTextFileTool, SearchFilesTool
 from aura.tools.integrations import create_integration_tools
 from aura.tools.knowledge_management import create_knowledge_tools
+from aura.tools.media_performance import create_media_performance_tools
 from aura.tools.multimodal import create_multimodal_tools
+from aura.tools.os_controls import create_os_control_tools
+from aura.tools.os_controls_extended import create_extended_os_control_tools
+from aura.tools.privacy_security import create_privacy_security_tools
 from aura.tools.proactive import create_proactive_tools
+from aura.tools.productivity import create_productivity_tools
 from aura.tools.registry import ToolRegistry
+from aura.tools.self_healing import (
+    create_self_healing_pass1_tools,
+    create_self_healing_pass2_tools,
+)
+from aura.tools.study_academic import create_study_academic_tools
 from aura.tools.system_info import create_system_info_tools
+from aura.tools.vault_ops import create_vault_ops_tools
+from aura.tools.web_research import create_web_research_tools
 from aura.tools.windows_apps import create_windows_app_tools
+from aura.tools.workspace_ops import create_workspace_ops_tools
 from aura.voice.engine import VoiceService
 from aura.voice.providers import (
     FasterWhisperSttAdapter,
@@ -148,6 +167,14 @@ class Application:
         self._services.register_instance(AuditRepository, self._audit_repository)
 
         # AI Provider Manager stays strictly lazy until a request is issued.
+        # --- MANAGED_OLLAMA_START ---
+        from aura.ai.providers.ollama_process import ManagedOllamaProcess
+
+        self._managed_ollama = ManagedOllamaProcess(
+            base_url=getattr(settings.to_ollama_config(), "base_url", "http://127.0.0.1:11434"),
+            enabled=True,
+        )
+        # --- MANAGED_OLLAMA_END ---
         self._ai_manager = AIProviderManager(
             default_retry_policy=settings.to_retry_policy(),
         )
@@ -249,6 +276,83 @@ class Application:
         self._tool_registry.register(SearchFilesTool(settings.agent_approved_directories))
         self._tool_registry.register(ReadTextFileTool(settings.agent_approved_directories))
         for tool in create_system_info_tools():
+            self._tool_registry.register(tool)
+        for tool in create_os_control_tools():
+            self._tool_registry.register(tool)
+        for tool in create_extended_os_control_tools(
+            protected_processes=policy_config.protected_processes,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_workspace_ops_tools(
+            approved_directories=settings.agent_approved_directories,
+            layouts_file=settings.data_dir / "window_layouts.json",
+            protected_processes=policy_config.protected_processes,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_desktop_macro_tools(
+            protected_processes=policy_config.protected_processes,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_dev_ops_tools(
+            approved_directories=settings.agent_approved_directories,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_dev_ops_ext_tools(
+            approved_directories=settings.agent_approved_directories,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_web_research_tools(
+            approved_directories=settings.agent_approved_directories,
+            data_dir=settings.data_dir,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_study_academic_tools(
+            approved_directories=settings.agent_approved_directories,
+            data_dir=settings.data_dir,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_productivity_tools(
+            approved_directories=settings.agent_approved_directories,
+            data_dir=settings.data_dir,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_communication_tools(
+            approved_directories=settings.agent_approved_directories,
+            data_dir=settings.data_dir,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_media_performance_tools(
+            approved_directories=settings.agent_approved_directories,
+            data_dir=settings.data_dir,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_privacy_security_tools(
+            approved_directories=settings.agent_approved_directories,
+            data_dir=settings.data_dir,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_extended_file_ops_tools(
+            approved_directories=settings.agent_approved_directories,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_document_ops_tools(
+            approved_directories=settings.agent_approved_directories,
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_vault_ops_tools(
+            approved_directories=settings.agent_approved_directories,
+            vault_directory=settings.data_dir / "vault",
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_self_healing_pass1_tools(
+            approved_directories=settings.agent_approved_directories,
+            default_log_dir=settings.data_dir / "logs",
+        ):
+            self._tool_registry.register(tool)
+        for tool in create_self_healing_pass2_tools(
+            approved_directories=settings.agent_approved_directories,
+            protected_processes=policy_config.protected_processes,
+        ):
             self._tool_registry.register(tool)
         for tool in create_file_management_tools(settings.agent_approved_directories):
             self._tool_registry.register(tool)
@@ -582,6 +686,10 @@ class Application:
         return self._services.resolve(key)
 
     async def start(self) -> None:
+        # --- MANAGED_OLLAMA_START ---
+        if getattr(self, "_managed_ollama", None) is not None:
+            await asyncio.to_thread(self._managed_ollama.ensure_running)
+        # --- MANAGED_OLLAMA_END ---
         """Resolve services and initialize registered application components."""
         self._logger.info("Starting %s", self._settings.app_name)
         self._logger.info("Environment: %s", self._settings.environment)
@@ -615,7 +723,13 @@ class Application:
 
     async def shutdown(self) -> None:
         """Shut down the application and release component resources."""
-        await self._lifecycle.shutdown()
+        try:
+            await self._lifecycle.shutdown()
+        finally:
+            # --- MANAGED_OLLAMA_START ---
+            if getattr(self, "_managed_ollama", None) is not None:
+                await asyncio.to_thread(self._managed_ollama.stop_if_owned)
+            # --- MANAGED_OLLAMA_END ---
 
         self._logger.info(
             "Application lifecycle entered %s state.",

@@ -1,6 +1,7 @@
 """Task interpretation, decomposition, and validated planning for AURA's agent."""
 
 import json
+import logging
 import re
 from collections.abc import Sequence
 from enum import StrEnum
@@ -591,6 +592,653 @@ class PlanningEngine:
         )
         return ExecutionPlan(goal=goal, steps=tuple(steps), notes=tuple(notes))
 
+    @staticmethod
+    def _is_read_only_request(raw_request: str) -> bool:
+        """Return True when the prompt asks only to inspect/read state without mutations."""
+        import re
+
+        tokens = set(re.findall(r"[a-z0-9]+", raw_request.lower()))
+        read_verbs = {
+            "check",
+            "get",
+            "show",
+            "list",
+            "what",
+            "status",
+            "current",
+            "inspect",
+            "read",
+            "find",
+            "search",
+        }
+        action_verbs = {
+            "set",
+            "change",
+            "switch",
+            "turn",
+            "adjust",
+            "mute",
+            "unmute",
+            "increase",
+            "decrease",
+            "raise",
+            "lower",
+            "dim",
+            "brighten",
+            "open",
+            "launch",
+            "start",
+            "close",
+            "kill",
+            "terminate",
+            "lock",
+            "sleep",
+            "hibernate",
+            "restart",
+            "shutdown",
+            "cancel",
+            "create",
+            "write",
+            "delete",
+            "remove",
+            "move",
+            "copy",
+            "rename",
+            "organize",
+            "extract",
+            "capture",
+            "screenshot",
+            "send",
+            "draft",
+            "click",
+            "type",
+            "press",
+            "schedule",
+            "pause",
+            "resume",
+            "approve",
+            "run",
+            "execute",
+            "install",
+            "update",
+            "modify",
+            "toggle",
+            "enable",
+            "disable",
+            "connect",
+            "disconnect",
+            "snap",
+            "tile",
+            "save",
+            "restore",
+            "dictate",
+            "macro",
+            "commit",
+            "stage",
+            "unstage",
+            "push",
+            "pull",
+            "stash",
+            "reset",
+            "lint",
+            "test",
+            "recycle",
+            "trash",
+            "cleanup",
+            "deduplicate",
+            "merge",
+            "split",
+            "compress",
+            "zip",
+            "convert",
+            "empty",
+            "encrypt",
+            "decrypt",
+            "vault",
+            "unlock",
+            "protect",
+        }
+        return bool(tokens & read_verbs) and not bool(tokens & action_verbs)
+
+    @staticmethod
+    def _select_relevant_specs(
+        goal: TaskGoal,
+        specs: tuple[ToolSpec, ...],
+        *,
+        max_tools: int = 8,
+    ) -> tuple[ToolSpec, ...]:
+        """Filter large tool registries down to the top-K most relevant schemas for local LLMs."""
+        if len(specs) <= max_tools:
+            return specs
+
+        import re
+
+        stop_words = {
+            "a",
+            "an",
+            "and",
+            "are",
+            "at",
+            "be",
+            "by",
+            "can",
+            "check",
+            "do",
+            "for",
+            "from",
+            "get",
+            "have",
+            "i",
+            "in",
+            "is",
+            "it",
+            "me",
+            "my",
+            "of",
+            "on",
+            "or",
+            "please",
+            "run",
+            "show",
+            "tell",
+            "that",
+            "the",
+            "this",
+            "to",
+            "use",
+            "what",
+            "with",
+            "you",
+        }
+        raw_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", goal.raw_request.lower())
+            if len(tok) > 1 and tok not in stop_words
+        }
+
+        alias_map: dict[str, set[str]] = {
+            "open": {"launch", "application", "window", "browser", "tab"},
+            "start": {"launch", "application"},
+            "launch": {"launch", "application"},
+            "close": {"close", "application", "window", "tab"},
+            "kill": {"close", "process", "application"},
+            "notepad": {"launch", "application", "window", "close"},
+            "chrome": {"launch", "application", "browser"},
+            "edge": {"launch", "application", "browser"},
+            "vscode": {"launch", "application"},
+            "calc": {"launch", "application"},
+            "calculator": {"launch", "application"},
+            "cpu": {"resource", "usage", "system", "process"},
+            "ram": {"resource", "usage", "memory", "system", "process"},
+            "memory": {"resource", "usage", "memory", "system"},
+            "battery": {"battery", "power", "status"},
+            "charge": {"battery", "power"},
+            "disk": {"disk", "storage", "usage"},
+            "storage": {"disk", "usage"},
+            "wifi": {"wireless", "radio", "network", "status"},
+            "network": {"network", "status"},
+            "internet": {"network", "status", "browser"},
+            "file": {"file", "search", "read", "write", "copy", "move", "rename"},
+            "files": {"file", "search", "organize", "directory"},
+            "folder": {"directory", "organize", "file", "move", "copy"},
+            "screenshot": {"screenshot", "capture", "clipboard", "screen", "analyze"},
+            "screen": {"brightness", "display", "screen", "window"},
+            "clipboard": {"clipboard", "read", "write"},
+            "email": {"email", "draft", "send", "search"},
+            "mail": {"email", "draft", "send", "search"},
+            "calendar": {"calendar", "event", "schedule"},
+            "remind": {"proactive", "schedule", "task", "notification"},
+            "reminder": {"proactive", "schedule", "task", "notification"},
+            "search": {"search", "files", "knowledge", "browser"},
+            "web": {"browser", "search", "navigate", "research"},
+            "website": {"browser", "navigate", "open", "summarize"},
+            "pdf": {
+                "convert",
+                "extract",
+                "knowledge",
+                "merge",
+                "multimodal",
+                "pages",
+                "pdf",
+                "pdfs",
+                "text",
+                "transform",
+            },
+            "image": {"image", "multimodal", "analyze"},
+            "zip": {"archive", "create", "extract", "zip"},
+            "volume": {"volume", "audio", "system", "mute"},
+            "sound": {"volume", "audio", "system", "mute"},
+            "audio": {"volume", "audio", "system", "mute"},
+            "mute": {"volume", "audio", "system", "mute"},
+            "unmute": {"volume", "audio", "system", "mute"},
+            "brightness": {"brightness", "display", "screen", "system"},
+            "dim": {"brightness", "display", "screen", "system"},
+            "power": {"power", "plan", "battery", "system", "action"},
+            "plan": {"power", "plan", "system"},
+            "plans": {"power", "plan", "system"},
+            "lock": {"power", "action", "lock", "system"},
+            "sleep": {"power", "action", "sleep", "system"},
+            "hibernate": {"power", "action", "hibernate", "system"},
+            "restart": {"power", "action", "restart", "system"},
+            "shutdown": {"power", "action", "shutdown", "system"},
+            "night": {"night", "light", "system"},
+            "nightlight": {"night", "light", "system"},
+            "warmth": {"night", "light", "strength", "system"},
+            "strength": {"night", "light", "strength", "system"},
+            "light": {"night", "light", "brightness", "system"},
+            "wireless": {"wireless", "radio", "bluetooth", "wifi", "status"},
+            "radio": {"wireless", "radio", "bluetooth", "wifi"},
+            "airplane": {"wireless", "radio", "status"},
+            "bluetooth": {"bluetooth", "wireless", "radio", "device"},
+            "headset": {"bluetooth", "audio", "device"},
+            "headphones": {"bluetooth", "audio", "device", "default"},
+            "earbuds": {"bluetooth", "audio", "device"},
+            "buds": {"bluetooth", "audio", "device"},
+            "speaker": {"audio", "device", "default", "output"},
+            "speakers": {"audio", "device", "default", "output"},
+            "mic": {"audio", "device", "default", "input"},
+            "microphone": {"audio", "device", "default", "input"},
+            "frozen": {"unresponsive", "process", "find", "terminate"},
+            "hung": {"unresponsive", "process", "find", "terminate"},
+            "unresponsive": {"unresponsive", "process", "find", "terminate"},
+            "terminate": {"terminate", "unresponsive", "process"},
+            "snap": {"snap", "window", "tile", "preset"},
+            "tile": {"snap", "window", "tile", "preset"},
+            "layout": {"layout", "layouts", "window", "save", "restore", "list"},
+            "layouts": {"layout", "layouts", "window", "save", "restore", "list"},
+            "workspace": {"layout", "layouts", "window", "save", "restore"},
+            "type": {"type", "focused", "field", "text", "macro"},
+            "dictate": {"type", "focused", "field", "text"},
+            "typing": {"type", "focused", "field", "text"},
+            "macro": {"macro", "verified", "ui", "shortcut", "click", "type"},
+            "hotkey": {"shortcut", "keyboard", "macro"},
+            "shortcut": {"shortcut", "keyboard", "macro"},
+            "git": {"git", "repo", "inspect", "workflow", "destructive", "branch", "commit"},
+            "repo": {"git", "repo", "inspect", "status", "diff"},
+            "repository": {"git", "repo", "inspect", "status", "diff"},
+            "diff": {"git", "repo", "inspect", "diff"},
+            "branch": {"git", "repo", "workflow", "destructive", "branch"},
+            "commit": {"git", "workflow", "commit", "repo"},
+            "stage": {"git", "workflow", "stage"},
+            "push": {"git", "workflow", "destructive", "push"},
+            "pull": {"git", "workflow", "pull"},
+            "stash": {"git", "workflow", "stash"},
+            "pytest": {"pytest", "tests", "lint", "run", "command"},
+            "tests": {"pytest", "tests", "lint", "run"},
+            "test": {"pytest", "tests", "lint", "run"},
+            "ruff": {"ruff", "lint", "tests", "run", "command"},
+            "lint": {"ruff", "lint", "tests", "run"},
+            "command": {"command", "validated", "run"},
+            "terminal": {"command", "validated", "run"},
+            "shell": {"command", "validated", "run"},
+            "batch": {"batch", "rename", "preview", "apply"},
+            "rename": {"rename", "batch", "preview", "apply", "path"},
+            "duplicate": {"duplicate", "duplicates", "scan", "large", "files"},
+            "duplicates": {"duplicate", "duplicates", "scan", "large", "files"},
+            "large": {"large", "duplicate", "scan", "files"},
+            "cleanup": {"duplicate", "large", "scan", "recycle", "delete", "files"},
+            "recycle": {"recycle", "bin", "move", "delete"},
+            "trash": {"recycle", "bin", "move", "delete"},
+            "delete": {"delete", "permanently", "recycle", "bin", "path"},
+            "merge": {"merge", "pdfs", "pdf"},
+            "split": {"transform", "pdf", "pages", "split"},
+            "reorder": {"transform", "pdf", "pages"},
+            "compress": {"transform", "pdf", "archive", "create", "zip"},
+            "archive": {"archive", "create", "extract"},
+            "convert": {"convert", "file", "format", "docx", "pdf", "xlsx", "csv"},
+            "empty": {"empty", "recycle", "bin"},
+            "vault": {"vault", "lock", "unlock", "list", "files", "encrypt", "decrypt"},
+            "encrypt": {"vault", "lock", "file", "encrypt"},
+            "decrypt": {"vault", "unlock", "file", "decrypt"},
+            "password": {"vault", "lock", "unlock", "file"},
+            "backup": {"archive", "create", "zip"},
+            "modified": {"search", "files"},
+            "recent": {"search", "files"},
+            "thermal": {"system", "thermals", "workload", "check"},
+            "thermals": {"system", "thermals", "workload", "check"},
+            "logs": {"rotate", "compress", "logs"},
+            "rotate": {"rotate", "compress", "logs"},
+            "offline": {"network", "llm", "fallback", "check"},
+            "fallback": {"network", "llm", "fallback", "check"},
+            "cache": {"clean", "temp", "stale", "caches"},
+            "caches": {"clean", "temp", "stale", "caches"},
+            "retry": {"run", "retry", "fallback"},
+            "snapshot": {"create", "rolling", "backup"},
+            "sqlite": {"verify", "repair", "sqlite", "dbs"},
+            "startup": {"audit", "startup", "programs"},
+            "submodule": {"manage", "sub", "module", "health"},
+            "http": {"test", "local", "http", "endpoint"},
+            "endpoint": {"test", "local", "http", "endpoint"},
+            "api": {"test", "local", "http", "endpoint"},
+            "server": {"open", "dev", "workspace", "server"},
+            "winget": {"manage", "dev", "environment", "path"},
+            "table": {"extract", "web", "tables", "csv"},
+            "watch": {"watch", "webpage", "changes"},
+            "briefing": {"prefetch", "daily", "briefing"},
+            "flashcard": {"manage", "study", "flashcards", "quiz"},
+            "quiz": {"manage", "study", "flashcards", "quiz"},
+            "lecture": {"sort", "lecture", "materials", "subject"},
+            "deadline": {"track", "academic", "deadlines"},
+            "exam": {"track", "academic", "deadlines"},
+            "transcribe": {"transcribe", "local", "audio", "lecture"},
+            "wiki": {"build", "personal", "wiki", "graph"},
+            "backlink": {"build", "personal", "wiki", "graph"},
+            "focus": {"manage", "focus", "mode"},
+            "pomodoro": {"manage", "focus", "mode"},
+            "screentime": {"track", "screen", "time", "wellness"},
+            "stretch": {"track", "screen", "time", "wellness"},
+            "routine": {"manage", "app", "routines"},
+            "recap": {"compile", "end", "day", "recap"},
+            "quiet": {"evaluate", "quiet", "mode", "state"},
+            "phishing": {"scan", "attachment", "links", "safety"},
+            "attachment": {"scan", "attachment", "links", "safety"},
+            "template": {"manage", "message", "templates"},
+            "outreach": {"manage", "message", "templates"},
+            "meeting": {"manage", "live", "call", "session"},
+            "gaming": {"manage", "gaming", "performance", "mode"},
+            "subtitle": {"process", "local", "video", "clip"},
+            "srt": {"process", "local", "video", "clip"},
+            "thumbnail": {"batch", "process", "images"},
+            "aloud": {"read", "aloud", "tts"},
+            "tts": {"read", "aloud", "tts"},
+            "monitor": {"manage", "display", "profiles"},
+            "duck": {"manage", "audio", "ducking"},
+            "incognito": {"manage", "privacy", "incognito", "mode"},
+            "privacy": {"manage", "privacy", "incognito", "mode"},
+            "redact": {"redact", "sensitive", "payload"},
+            "pii": {"redact", "sensitive", "payload"},
+            "audit": {"manage", "tamper", "evident", "audit"},
+            "webcam": {"guard", "media", "egress", "capture"},
+        }
+
+        expanded_tokens = set(raw_tokens)
+        for tok in raw_tokens:
+            expanded_tokens.update(alias_map.get(tok, ()))
+
+        read_only_intent = PlanningEngine._is_read_only_request(goal.raw_request)
+        requested = (goal.requested_tool_name or "").lower()
+        lowered_req = goal.raw_request.lower()
+
+        scored: list[tuple[int, int, ToolSpec]] = []
+        for idx, spec in enumerate(specs):
+            score = 0
+            name_lower = spec.name.lower()
+            if requested and name_lower == requested:
+                score += 100
+            if name_lower in lowered_req:
+                score += 50
+
+            name_parts = set(name_lower.split("_"))
+            desc_tokens = set(re.findall(r"[a-z0-9]+", spec.description.lower()))
+            cat_tokens = set(re.findall(r"[a-z0-9]+", str(spec.category).lower()))
+            prop_tokens = {
+                str(k).lower() for k in (spec.input_schema.get("properties", {}) or {}).keys()
+            }
+
+            score += 6 * len(expanded_tokens & name_parts)
+            score += 3 * len(expanded_tokens & cat_tokens)
+            score += 2 * len(expanded_tokens & desc_tokens)
+            score += 2 * len(expanded_tokens & prop_tokens)
+
+            if score > 0 and read_only_intent:
+                if not spec.side_effects:
+                    score += 4
+                else:
+                    score = max(1, score - 3)
+
+            if score > 0:
+                scored.append((score, -idx, spec))
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        chosen = [spec for _, _, spec in scored[:max_tools]]
+
+        if len(chosen) < max_tools:
+            chosen_names = {s.name for s in chosen}
+            for spec in specs:
+                if spec.name not in chosen_names:
+                    chosen.append(spec)
+                    chosen_names.add(spec.name)
+                if len(chosen) >= max_tools:
+                    break
+        return tuple(chosen)
+
+    @staticmethod
+    def _compact_schema(schema: dict[str, Any]) -> dict[str, Any]:
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            return {"type": "object", "properties": {}}
+        compact_props: dict[str, Any] = {}
+        for k, v in props.items():
+            if isinstance(v, dict):
+                entry: dict[str, Any] = {}
+                for field_name in ("type", "enum", "default", "minimum", "maximum"):
+                    if field_name in v:
+                        entry[field_name] = v[field_name]
+                if "description" in v:
+                    entry["description"] = str(v["description"])[:100]
+                compact_props[k] = entry
+        out: dict[str, Any] = {"type": "object", "properties": compact_props}
+        if schema.get("required"):
+            out["required"] = list(schema["required"])
+        return out
+
+    @staticmethod
+    def _normalize_proposed_tool_step(
+        item: _ProposedStep,
+        candidate_specs: tuple[ToolSpec, ...],
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Repair common small-LLM structured-output quirks without inventing tools."""
+        import re
+
+        spec_by_name = {s.name: s for s in candidate_specs}
+        tool_name = (
+            item.tool_name.strip()
+            if isinstance(item.tool_name, str) and item.tool_name.strip()
+            else None
+        )
+        args: dict[str, Any] = dict(item.arguments) if isinstance(item.arguments, dict) else {}
+
+        # 1. Unwrap nested {"tool_name": "...", "tool_input": {...}} produced by small models
+        if tool_name is None:
+            for key in ("tool_name", "name", "tool"):
+                raw = args.get(key)
+                if isinstance(raw, str) and raw.strip() in spec_by_name:
+                    tool_name = raw.strip()
+                    for nested_key in ("tool_input", "arguments", "params", "input"):
+                        nested = args.get(nested_key)
+                        if isinstance(nested, dict):
+                            args = dict(nested)
+                            break
+                    else:
+                        args = {k: v for k, v in args.items() if k != key}
+                    break
+
+        # 2. Match unambiguously against top candidate schemas/descriptions if tool_name is still
+        # missing
+        if tool_name is None and candidate_specs:
+            desc_tokens = set(re.findall(r"[a-z0-9]+", item.description.lower()))
+            arg_keys = {str(k).lower() for k in args.keys()}
+            best_score = 0
+            best_name: str | None = None
+            for idx, spec in enumerate(candidate_specs):
+                name_parts = set(spec.name.lower().split("_"))
+                prop_keys = {
+                    str(k).lower() for k in (spec.input_schema.get("properties") or {}).keys()
+                }
+                score = 4 * len(desc_tokens & name_parts) + 3 * len(arg_keys & prop_keys)
+                if idx == 0 and score > 0:
+                    score += 1
+                if score > best_score:
+                    best_score = score
+                    best_name = spec.name
+            if best_score >= 4 and best_name is not None:
+                tool_name = best_name
+
+        if tool_name is None or tool_name not in spec_by_name:
+            return tool_name, args
+
+        # 3. Align argument names, strip invalid/placeholder optional paths, and clamp numeric
+        # bounds
+        schema = spec_by_name[tool_name].input_schema or {}
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        required = list(schema.get("required") or [])
+
+        # Map common small-LLM argument synonyms to exact schema keys before pruning
+        synonym_groups = (
+            (
+                "source_path",
+                "source",
+                "source_dir",
+                "directory",
+                "folder",
+                "path",
+                "file_path",
+                "input_path",
+            ),
+            (
+                "archive_path",
+                "output_path",
+                "destination_path",
+                "destination",
+                "target_path",
+                "zip_path",
+            ),
+            ("output_path", "destination_path", "destination", "target_path"),
+            ("pdf_path", "source_path", "file_path", "path"),
+            ("input_paths", "pdf_paths", "files", "source_paths", "paths"),
+            ("passphrase", "password", "secret"),
+        )
+        remapped = dict(args)
+        for group in synonym_groups:
+            target_key = next((k for k in group if k in props and k not in remapped), None)
+            if target_key is None:
+                continue
+            for alt in group:
+                if alt in remapped and alt not in props:
+                    remapped[target_key] = remapped.pop(alt)
+                    break
+        args = remapped
+
+        if len(required) == 1 and required[0] not in args and len(args) == 1:
+            only_key, only_val = next(iter(args.items()))
+            if only_key not in props:
+                args = {required[0]: only_val}
+
+        placeholder_re = re.compile(
+            r"^(?:/path/to|path/to|<[^>]+>|your[/_\s-]*(?:project|repo|dir|path))",
+            re.IGNORECASE,
+        )
+        dev_tools = {
+            "git_inspect_repo",
+            "git_workflow_action",
+            "git_destructive_action",
+            "run_validated_command",
+            "run_tests_and_lint",
+        }
+        cleaned: dict[str, Any] = {}
+        allow_extra = schema.get("additionalProperties", True) is not False
+        for k, v in args.items():
+            if k not in props:
+                if allow_extra:
+                    cleaned[k] = v
+                continue
+            if (
+                k in {"directory", "dir_path", "root", "root_dir", "path"}
+                and k not in required
+                and isinstance(v, str)
+            ):
+                sv = v.strip()
+                if (
+                    not sv
+                    or placeholder_re.search(sv)
+                    or (sv in {".", "./", ".\\"} and tool_name in dev_tools)
+                ):
+                    continue
+            prop_def = props[k] if isinstance(props[k], dict) else {}
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                min_v = prop_def.get("minimum")
+                max_v = prop_def.get("maximum")
+                if isinstance(min_v, (int, float)) and v < min_v:
+                    v = min_v
+                if isinstance(max_v, (int, float)) and v > max_v:
+                    v = max_v
+            cleaned[k] = v
+        return tool_name, cleaned
+
+    @staticmethod
+    def _prune_overplanned_steps(
+        steps: list[PlanStep],
+        goal: TaskGoal,
+        spec_by_name: dict[str, ToolSpec],
+    ) -> list[PlanStep]:
+        """Drop hallucinated steps missing required inputs, duplicates, or unrequested mutations."""
+        read_only_req = PlanningEngine._is_read_only_request(goal.raw_request)
+        lowered_req = goal.raw_request.lower()
+
+        kept_tool_steps: list[PlanStep] = []
+        seen_calls: set[tuple[str, str]] = set()
+        synth_steps: list[PlanStep] = []
+
+        for step in steps:
+            if step.kind is not PlanStepKind.TOOL_CALL:
+                synth_steps.append(step)
+                continue
+            spec = spec_by_name.get(step.tool_name or "")
+            if spec is not None:
+                required = list((spec.input_schema or {}).get("required") or [])
+                missing_req = [
+                    k for k in required if k not in step.arguments or step.arguments.get(k) is None
+                ]
+                if missing_req:
+                    logging.getLogger(__name__).debug(
+                        "Pruning incomplete LLM step '%s' (%s) missing required args: %s",
+                        step.step_id,
+                        spec.name,
+                        missing_req,
+                    )
+                    continue
+            call_sig = (
+                step.tool_name or "",
+                json.dumps(step.arguments, sort_keys=True, default=str),
+            )
+            if call_sig in seen_calls:
+                continue
+            seen_calls.add(call_sig)
+            kept_tool_steps.append(step)
+
+        # On purely read-only prompts, drop unrequested side-effect tools if read-only steps exist
+        if read_only_req and kept_tool_steps:
+            has_read_only_step = any(
+                (spec_by_name.get(s.tool_name or "") is not None)
+                and not spec_by_name[s.tool_name or ""].side_effects
+                for s in kept_tool_steps
+            )
+            if has_read_only_step:
+                kept_tool_steps = [
+                    s
+                    for s in kept_tool_steps
+                    if (
+                        spec_by_name.get(s.tool_name or "") is None
+                        or not spec_by_name[s.tool_name or ""].side_effects
+                        or (s.tool_name or "").lower() in lowered_req
+                    )
+                ]
+
+        if not kept_tool_steps:
+            return steps
+
+        # Rebuild clean depends_on references so no step depends on a pruned step_id
+        kept_ids = {s.step_id for s in kept_tool_steps}
+        cleaned_tools = [
+            s.model_copy(update={"depends_on": tuple(d for d in s.depends_on if d in kept_ids)})
+            for s in kept_tool_steps
+        ]
+        tool_ids = tuple(s.step_id for s in cleaned_tools)
+        if synth_steps:
+            last_synth = synth_steps[-1].model_copy(update={"depends_on": tool_ids})
+            return cleaned_tools + [last_synth]
+        return cleaned_tools
+
     async def _try_llm_plan(
         self,
         goal: TaskGoal,
@@ -607,26 +1255,49 @@ class PlanningEngine:
         if resolved_model is None:
             return None
 
+        candidate_specs = self._select_relevant_specs(goal, specs, max_tools=8)
+        spec_by_name = {s.name: s for s in specs}
         tools_json = json.dumps(
             [
                 {
                     "name": s.name,
-                    "description": s.description,
+                    "description": s.description[:140],
                     "risk_level": s.risk_level.value,
-                    "input_schema": s.input_schema,
+                    "input_schema": self._compact_schema(s.input_schema),
                 }
-                for s in specs
+                for s in candidate_specs
             ],
-            indent=2,
+            separators=(",", ":"),
         )
         system_msg = (
-            "You are AURA's planning module. Decompose the user's goal into a short, "
-            "ordered plan using ONLY the provided registered tools. End with a "
-            "'synthesize' step. Never invent tool names or claim execution happened."
+            "You are AURA's planning module. Build the SHORTEST ordered plan using ONLY the "
+            "provided tools.\n"
+            "Rules:\n"
+            "1. Include ONLY the minimum tool_call steps strictly needed to answer the "
+            "user's request. "
+            "Do NOT call extra, unrequested, or mutating (set_*/capture_*) tools when the "
+            "user only asks to check or read status.\n"
+            "2. For every tool_call step, set top-level 'tool_name' to the exact tool name "
+            "string and provide ALL required input_schema arguments.\n"
+            "2b. NEVER invent placeholder paths like '/path/to/your/project'; omit optional "
+            "directory arguments when the user refers to the current project.\n"
+            "3. NEVER leave tool_name as null on a tool_call step, NEVER nest tool_name "
+            "inside arguments, and NEVER emit a tool_call with missing required arguments.\n"
+            "4. End with one kind='synthesize' step with tool_name=null, arguments={}, and "
+            "depends_on listing prior step_ids.\n"
+            "Example output:\n"
+            '{"steps":['
+            '{"step_id":"step-1","description":"Check '
+            'battery","kind":"tool_call","tool_name":"get_battery_status","arguments":{},"dep'
+            'ends_on":[]},'
+            '{"step_id":"step-2","description":"Summarize '
+            'results","kind":"synthesize","tool_name":null,"arguments":{},"depends_on":["step'
+            '-1"]}'
+            "]}"
         )
         user_msg = (
-            f"User goal: {goal.raw_request}\n\n"
-            f"Max steps: {self._limits.max_steps_per_task}\n\n"
+            f"User goal: {goal.raw_request}\n"
+            f"Max steps: {self._limits.max_steps_per_task}\n"
             f"Available tools:\n{tools_json}"
         )
 
@@ -639,29 +1310,60 @@ class PlanningEngine:
                         Message(role=MessageRole.USER, content=user_msg),
                     ),
                     response_model=_StructuredPlanProposal,
-                    parameters=GenerationParameters(temperature=0.0, max_tokens=512),
+                    parameters=GenerationParameters(temperature=0.0, max_tokens=768),
                 ),
                 provider_id=resolved_provider,
             )
-        except AIProviderError:
+        except AIProviderError as exc:
+            logging.getLogger(__name__).debug("LLM planning skipped due to provider error: %s", exc)
             return None
 
         proposal = response.output
         if not isinstance(proposal, _StructuredPlanProposal):
             return None
         try:
-            steps = tuple(
-                PlanStep(
-                    step_id=item.step_id,
-                    description=item.description,
-                    kind=item.kind,
-                    tool_name=item.tool_name,
-                    arguments=item.arguments,
-                    depends_on=tuple(item.depends_on),
+            raw_steps: list[PlanStep] = []
+            for item in proposal.steps:
+                if item.kind is PlanStepKind.TOOL_CALL:
+                    norm_name, norm_args = self._normalize_proposed_tool_step(item, candidate_specs)
+                    raw_steps.append(
+                        PlanStep(
+                            step_id=item.step_id,
+                            description=item.description,
+                            kind=item.kind,
+                            tool_name=norm_name,
+                            arguments=norm_args,
+                            depends_on=tuple(item.depends_on),
+                        )
+                    )
+                else:
+                    raw_steps.append(
+                        PlanStep(
+                            step_id=item.step_id,
+                            description=item.description,
+                            kind=item.kind,
+                            tool_name=None,
+                            arguments={},
+                            depends_on=tuple(item.depends_on),
+                        )
+                    )
+            raw_steps = self._prune_overplanned_steps(raw_steps, goal, spec_by_name)
+            if (
+                raw_steps
+                and raw_steps[-1].kind is not PlanStepKind.SYNTHESIZE
+                and len(raw_steps) < self._limits.max_steps_per_task
+            ):
+                prior_ids = tuple(s.step_id for s in raw_steps)
+                raw_steps.append(
+                    PlanStep(
+                        step_id=f"step-{len(raw_steps) + 1}",
+                        description="Summarize verified tool results.",
+                        kind=PlanStepKind.SYNTHESIZE,
+                        depends_on=prior_ids,
+                    )
                 )
-                for item in proposal.steps
-            )
-            plan = ExecutionPlan(goal=goal, steps=steps)
+            plan = ExecutionPlan(goal=goal, steps=tuple(raw_steps))
             return self.validate_plan(plan)
-        except ValueError, PlanningError, ExecutionLimitExceededError:
+        except (ValueError, PlanningError, ExecutionLimitExceededError) as exc:
+            logging.getLogger(__name__).debug("LLM plan rejected during validation: %s", exc)
             return None

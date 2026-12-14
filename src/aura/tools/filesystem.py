@@ -1,10 +1,13 @@
 """Read-only filesystem tools strictly confined to approved directories."""
 
 import asyncio
+import fnmatch
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from aura.tools.base import BaseTool
 from aura.tools.contracts import (
@@ -52,13 +55,82 @@ def _resolve_approved_path(
     return resolve_approved_path(raw_path, roots, must_exist=True)
 
 
+def _parse_time_filter(raw: str) -> datetime:
+    """Parse ISO date/datetime or relative tokens ('today', 'yesterday', '7d', '24h')."""
+    text = raw.strip().lower()
+    now = datetime.now(UTC)
+    if text == "today":
+        return now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if text == "yesterday":
+        return (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if text.endswith("d") and text[:-1].isdigit():
+        return now - timedelta(days=int(text[:-1]))
+    if text.endswith("h") and text[:-1].isdigit():
+        return now - timedelta(hours=int(text[:-1]))
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ToolExecutionError(
+            f"Invalid time filter '{raw}'. Use YYYY-MM-DD, ISO datetime, 'today', 'yesterday', "
+            "'7d', or '24h'."
+        ) from exc
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
 class SearchFilesInput(StrictToolModel):
     """Strict input parameters for searching files inside approved directories."""
 
-    query: str = Field(min_length=1, max_length=200)
+    query: str = Field(default="", max_length=200)
     directory: str | None = Field(default=None, max_length=500)
     max_results: int = Field(default=10, ge=1, le=50)
     include_content_matches: bool = True
+    extension: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=20,
+        description="Optional file extension filter (e.g., '.pdf', 'py', '.docx').",
+    )
+    modified_after: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Include files modified on/after ISO date or relative ('today', '7d', '24h').",
+    )
+    modified_before: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Include files modified on/before ISO date or relative ('yesterday', '30d').",
+    )
+    accessed_after: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Include files last accessed on/after ISO date or relative ('7d').",
+    )
+    min_size_bytes: int | None = Field(default=None, ge=0)
+    max_size_bytes: int | None = Field(default=None, ge=0)
+    sort_by: Literal["relevance", "modified_desc", "accessed_desc", "size_desc"] = "relevance"
+
+    @model_validator(mode="after")
+    def require_query_or_filter(self) -> SearchFilesInput:
+        has_filter = any(
+            v is not None
+            for v in (
+                self.extension,
+                self.modified_after,
+                self.modified_before,
+                self.accessed_after,
+                self.min_size_bytes,
+                self.max_size_bytes,
+            )
+        )
+        if not self.query.strip() and not has_filter:
+            raise ValueError(
+                "Provide a non-empty 'query' or at least one filter "
+                "(extension, modified_after, accessed_after, size bounds)."
+            )
+        return self
 
 
 class FileSearchMatch(StrictToolModel):
@@ -69,6 +141,8 @@ class FileSearchMatch(StrictToolModel):
     size_bytes: int = Field(ge=0)
     matched_in: str
     snippet: str | None = None
+    modified_utc: str | None = None
+    accessed_utc: str | None = None
 
 
 class SearchFilesOutput(StrictToolModel):
@@ -81,13 +155,13 @@ class SearchFilesOutput(StrictToolModel):
 
 
 class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
-    """Search filenames and UTF-8 text contents inside approved directories."""
+    """Search filenames, contents, extensions, and modified/accessed dates in approved dirs."""
 
     def __init__(
         self,
         approved_directories: Sequence[Path] = (),
         *,
-        max_scanned_files: int = 500,
+        max_scanned_files: int = 1000,
         max_content_scan_bytes: int = 128 * 1024,
     ) -> None:
         self._roots = _normalize_roots(approved_directories)
@@ -96,15 +170,15 @@ class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
         self._metadata = ToolMetadata(
             name="search_files",
             description=(
-                "Search approved directories for text files matching a query by "
-                "filename or content."
+                "Search approved directories for files by filename, text content, extension, "
+                "file size, or modified/accessed date (e.g., PDFs modified last week)."
             ),
             category=ToolCategory.FILESYSTEM,
             risk_level=ToolRiskLevel.READ_ONLY,
             side_effects=False,
             idempotent=True,
             retryable=True,
-            timeout_seconds=10.0,
+            timeout_seconds=12.0,
             max_output_chars=16000,
         )
 
@@ -132,8 +206,17 @@ class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
         else:
             search_roots = self._roots
 
+        norm_ext = None
+        if params.extension is not None:
+            ext_clean = params.extension.strip().lower()
+            norm_ext = ext_clean if ext_clean.startswith(".") else f".{ext_clean}"
+
+        mod_after = _parse_time_filter(params.modified_after) if params.modified_after else None
+        mod_before = _parse_time_filter(params.modified_before) if params.modified_before else None
+        acc_after = _parse_time_filter(params.accessed_after) if params.accessed_after else None
+
         tokens = [tok for tok in params.query.lower().split() if tok]
-        matches: list[FileSearchMatch] = []
+        candidates: list[tuple[float, float, int, FileSearchMatch]] = []
         scanned_files = 0
         seen_paths: set[Path] = set()
 
@@ -148,58 +231,106 @@ class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
                 seen_paths.add(resolved)
                 scanned_files += 1
 
+                if norm_ext is not None and resolved.suffix.lower() != norm_ext:
+                    continue
+
                 try:
-                    size_bytes = resolved.stat().st_size
+                    st = resolved.stat()
                 except OSError:
                     continue
 
-                rel_lower = resolved.relative_to(root).as_posix().lower()
-                name_hit = all(tok in rel_lower for tok in tokens)
+                size_bytes = int(st.st_size)
+                if params.min_size_bytes is not None and size_bytes < params.min_size_bytes:
+                    continue
+                if params.max_size_bytes is not None and size_bytes > params.max_size_bytes:
+                    continue
+
+                mod_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+                acc_dt = datetime.fromtimestamp(st.st_atime, tz=UTC)
+                if mod_after is not None and mod_dt < mod_after:
+                    continue
+                if mod_before is not None and mod_dt > mod_before:
+                    continue
+                if acc_after is not None and acc_dt < acc_after:
+                    continue
+
                 content_snippet: str | None = None
-                content_hit = False
+                if not tokens:
+                    matched_in = "metadata"
+                else:
+                    rel_lower = resolved.relative_to(root).as_posix().lower()
+                    name_lower = resolved.name.lower()
+                    name_hit = all(
+                        (
+                            fnmatch.fnmatch(name_lower, tok) or fnmatch.fnmatch(rel_lower, tok)
+                            if ("*" in tok or "?" in tok)
+                            else tok in rel_lower
+                        )
+                        for tok in tokens
+                    )
+                    content_hit = False
 
-                if (
-                    params.include_content_matches
-                    and resolved.suffix.lower() in _DEFAULT_TEXT_EXTENSIONS
-                    and size_bytes <= self._max_content_scan_bytes
-                ):
-                    try:
-                        text = resolved.read_text(encoding="utf-8")
-                    except OSError, UnicodeDecodeError:
-                        text = ""
-                    lower_text = text.lower()
-                    if text and all(tok in lower_text for tok in tokens):
-                        content_hit = True
-                        pos = lower_text.find(tokens[0])
-                        start = max(0, pos - 40)
-                        end = min(len(text), pos + 120)
-                        content_snippet = " ".join(text[start:end].split())
+                    if (
+                        params.include_content_matches
+                        and resolved.suffix.lower() in _DEFAULT_TEXT_EXTENSIONS
+                        and size_bytes <= self._max_content_scan_bytes
+                    ):
+                        try:
+                            text = resolved.read_text(encoding="utf-8")
+                        except OSError, UnicodeDecodeError:
+                            text = ""
+                        lower_text = text.lower()
+                        if text and all(tok in lower_text for tok in tokens):
+                            content_hit = True
+                            pos = lower_text.find(tokens[0])
+                            start = max(0, pos - 40)
+                            end = min(len(text), pos + 120)
+                            content_snippet = " ".join(text[start:end].split())
 
-                if name_hit or content_hit:
+                    if not (name_hit or content_hit):
+                        continue
                     if name_hit and content_hit:
                         matched_in = "filename_and_content"
                     elif name_hit:
                         matched_in = "filename"
                     else:
                         matched_in = "content"
-                    matches.append(
+
+                candidates.append(
+                    (
+                        float(st.st_mtime),
+                        float(st.st_atime),
+                        size_bytes,
                         FileSearchMatch(
                             path=str(resolved),
                             name=resolved.name,
                             size_bytes=size_bytes,
                             matched_in=matched_in,
                             snippet=content_snippet,
-                        )
+                            modified_utc=mod_dt.isoformat(),
+                            accessed_utc=acc_dt.isoformat(),
+                        ),
                     )
-                    if len(matches) >= params.max_results:
-                        break
-            if len(matches) >= params.max_results or scanned_files >= self._max_scanned_files:
+                )
+                if params.sort_by == "relevance" and len(candidates) >= params.max_results:
+                    break
+            if (
+                params.sort_by == "relevance" and len(candidates) >= params.max_results
+            ) or scanned_files >= self._max_scanned_files:
                 break
 
+        if params.sort_by == "modified_desc":
+            candidates.sort(key=lambda item: item[0], reverse=True)
+        elif params.sort_by == "accessed_desc":
+            candidates.sort(key=lambda item: item[1], reverse=True)
+        elif params.sort_by == "size_desc":
+            candidates.sort(key=lambda item: item[2], reverse=True)
+
+        matches = tuple(item[3] for item in candidates[: params.max_results])
         return SearchFilesOutput(
             query=params.query,
             searched_roots=tuple(str(r) for r in search_roots),
-            matches=tuple(matches),
+            matches=matches,
             scanned_files=scanned_files,
         )
 

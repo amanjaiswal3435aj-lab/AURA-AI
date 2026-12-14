@@ -781,6 +781,16 @@ class MainWindow(QMainWindow):
         )
 
     def _on_model_selected(self, provider_id: str, model_id: str) -> None:
+        if not getattr(self, "_applying_mode_filter", False):
+            local_providers = {"ollama", "fake", "local"}
+            route_key = "offline" if provider_id in local_providers else "online"
+            user_models = getattr(self, "_user_selected_models", None)
+            if not isinstance(user_models, dict):
+                user_models = {}
+                self._user_selected_models = user_models
+            user_models[route_key] = (provider_id, model_id)
+            self._last_auto_selected_model = (provider_id, model_id)
+
         async def _select(_emit: ProgressEmitter) -> str:
             self._bridge.application.ai_manager.select_model(provider_id, model_id)
             return f"{provider_id} / {model_id}"
@@ -1268,24 +1278,41 @@ class MainWindow(QMainWindow):
             "llama3.1:8b",
         )
         preferred = preferred_online if is_online else preferred_offline
-        chosen = self._pick_preferred_model(visible_models, preferred)
+        route_key = "online" if is_online else "offline"
+        user_models = getattr(self, "_user_selected_models", None)
+        user_choice = user_models.get(route_key) if isinstance(user_models, dict) else None
+        chosen = None
+        if user_choice is not None:
+            for candidate in visible_models:
+                if (
+                    getattr(candidate, "provider_id", None),
+                    getattr(candidate, "model_id", None),
+                ) == user_choice:
+                    chosen = candidate
+                    break
+        if chosen is None:
+            chosen = self._pick_preferred_model(visible_models, preferred)
         chosen_id = getattr(chosen, "model_id", None) if chosen is not None else None
         chosen_pid = getattr(chosen, "provider_id", None) if chosen is not None else None
 
-        if hasattr(self, "_model_bar") and hasattr(self._model_bar, "set_models"):
-            self._model_bar.set_models(visible_models, selected=chosen)
+        self._applying_mode_filter = True
+        try:
+            if hasattr(self, "_model_bar") and hasattr(self._model_bar, "set_models"):
+                self._model_bar.set_models(visible_models, selected=chosen)
 
-        if chosen is not None and chosen_id and chosen_pid:
-            chosen_key = (chosen_pid, chosen_id)
-            if getattr(self, "_last_auto_selected_model", None) != chosen_key:
-                self._last_auto_selected_model = chosen_key
-                ai_manager = self._resolve_ai_manager()
-                if ai_manager is not None and hasattr(ai_manager, "select_model"):
-                    ai_manager.select_model(chosen_pid, chosen_id)
-                if getattr(self, "_bridge", None) is not None:
-                    on_selected = getattr(self, "_on_model_selected", None)
-                    if callable(on_selected):
-                        on_selected(chosen_pid, chosen_id)
+            if chosen is not None and chosen_id and chosen_pid:
+                chosen_key = (chosen_pid, chosen_id)
+                if getattr(self, "_last_auto_selected_model", None) != chosen_key:
+                    self._last_auto_selected_model = chosen_key
+                    ai_manager = self._resolve_ai_manager()
+                    if ai_manager is not None and hasattr(ai_manager, "select_model"):
+                        ai_manager.select_model(chosen_pid, chosen_id)
+                    if getattr(self, "_bridge", None) is not None:
+                        on_selected = getattr(self, "_on_model_selected", None)
+                        if callable(on_selected):
+                            on_selected(chosen_pid, chosen_id)
+        finally:
+            self._applying_mode_filter = False
 
         route_tag = "Online" if is_online else "Offline"
         mode_label = f"Auto ({route_tag})" if mode_str == "auto" else route_tag
@@ -1355,8 +1382,34 @@ class MainWindow(QMainWindow):
             "qwen2.5:7b",
             "llama3.1:8b",
         )
-        online_choice = self._pick_preferred_model(online_models, preferred_online)
-        offline_choice = self._pick_preferred_model(offline_models, preferred_offline)
+        user_models = getattr(self, "_user_selected_models", None)
+        online_choice = None
+        offline_choice = None
+        if isinstance(user_models, dict):
+            u_on = user_models.get("online")
+            if u_on is not None:
+                online_choice = next(
+                    (
+                        m
+                        for m in online_models
+                        if (getattr(m, "provider_id", None), getattr(m, "model_id", None)) == u_on
+                    ),
+                    None,
+                )
+            u_off = user_models.get("offline")
+            if u_off is not None:
+                offline_choice = next(
+                    (
+                        m
+                        for m in offline_models
+                        if (getattr(m, "provider_id", None), getattr(m, "model_id", None)) == u_off
+                    ),
+                    None,
+                )
+        if online_choice is None:
+            online_choice = self._pick_preferred_model(online_models, preferred_online)
+        if offline_choice is None:
+            offline_choice = self._pick_preferred_model(offline_models, preferred_offline)
         if online_choice is None or offline_choice is None:
             self._apply_mode_and_filter_models(models)
             return None
@@ -1845,6 +1898,7 @@ class MainWindow(QMainWindow):
         self._approval_bridge.close()
         if getattr(self, "_tray", None) is not None:
             self._tray.hide()
+        self.quit_requested.emit()
         super().closeEvent(event)
 
     def _connect_workflow_signals(self) -> None:

@@ -10,7 +10,11 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aura.browser.contracts import normalize_domain_pattern
-from aura.browser.url_security import is_sensitive_form_field, is_url_allowed
+from aura.browser.url_security import (
+    classify_sensitive_url,
+    is_sensitive_form_field,
+    is_url_allowed,
+)
 from aura.tools.contracts import (
     ToolCategory,
     ToolMetadata,
@@ -38,6 +42,8 @@ _PATH_ARGUMENT_KEYS = frozenset(
         "new_path",
         "screenshot_path",
         "pdf_path",
+        "input_paths",
+        "source_paths",
     }
 )
 
@@ -55,6 +61,8 @@ _DESKTOP_INPUT_TOOLS = frozenset(
     {
         "send_keyboard_shortcut",
         "perform_mouse_action",
+        "type_into_focused_field",
+        "run_verified_ui_macro",
         "interact_ui_control",
     }
 )
@@ -731,6 +739,15 @@ class PolicyEngine:
                         tool_name=name,
                         risk_level=risk,
                     )
+                for raw_url in url_candidates:
+                    is_sens, _cat, sens_reason = classify_sensitive_url(raw_url)
+                    if is_sens:
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                            reason=sens_reason,
+                            tool_name=name,
+                            risk_level=risk,
+                        )
 
         if name in self._config.approval_required_tools:
             return PolicyDecision(
