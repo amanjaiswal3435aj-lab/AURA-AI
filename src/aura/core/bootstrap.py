@@ -185,5 +185,10 @@ def bootstrap_mainwindow_section8(
             window.start_vault_sync_polling(
                 max(1, int(resolved.notes_vault_poll_interval_seconds * 1000))
             )
+        if bundle.mail_client is not None and resolved.mail_poll_interval_seconds > 0.0:
+            window.start_mail_triage_polling(
+                max(1, int(resolved.mail_poll_interval_seconds * 1000)),
+                limit=resolved.mail_triage_fetch_limit,
+            )
 
     return bundle

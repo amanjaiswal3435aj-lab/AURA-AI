@@ -159,6 +159,8 @@ class Settings(BaseSettings):
     mail_imap_port: int = Field(default=993, ge=1, le=65535)
     mail_smtp_port: int = Field(default=465, ge=1, le=65535)
     mail_use_ssl: bool = True
+    mail_poll_interval_seconds: float = Field(default=0.0, ge=0.0, le=86400.0)
+    mail_triage_fetch_limit: int = Field(default=10, ge=1, le=100)
     telegram_bot_token: str | None = None
     telegram_api_base: str = "https://api.telegram.org"
     telegram_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()

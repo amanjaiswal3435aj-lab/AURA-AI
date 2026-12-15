@@ -188,6 +188,10 @@ class MainWindow(QMainWindow):
         self._telegram_poll_task_handle: Any = None
         self._vault_sync_in_flight: bool = False
         self._vault_sync_task_handle: Any = None
+        self._mail_triage_in_flight: bool = False
+        self._mail_triage_task_handle: Any = None
+        self._mail_triage_fetch_limit: int = 10
+        self._notified_urgent_mail_ids: set[str] = set()
         self._section8_alert_sink: Callable[[str, str], None] | None = None
         self._preferences = DesktopPreferences(
             theme_mode=self._preferences.theme_mode,
@@ -2020,6 +2024,7 @@ class MainWindow(QMainWindow):
         self.stop_web_watcher_polling()
         self.stop_telegram_polling()
         self.stop_vault_sync_polling()
+        self.stop_mail_triage_polling()
         self._section7_runner = None
         self._follow_up_tracker = None
         self._hybrid_router = None
@@ -2198,6 +2203,7 @@ class MainWindow(QMainWindow):
             self._notes_vault_target = notes_vault_target
         if mail_client is not None:
             self._mail_client = mail_client
+        self._notified_urgent_mail_ids.clear()
         if telegram_transport is not None:
             self._telegram_transport = telegram_transport
         self._refresh_section8_integrations_view()
@@ -2232,6 +2238,7 @@ class MainWindow(QMainWindow):
         """Close active Section 8 external transports such as stdio MCP servers."""
         self.stop_telegram_polling()
         self.stop_vault_sync_polling()
+        self.stop_mail_triage_polling()
         if self._mcp_registry is not None:
             await self._mcp_registry.close_all()
 
@@ -2255,6 +2262,17 @@ class MainWindow(QMainWindow):
     def is_vault_sync_polling_active(self) -> bool:
         """Return True while periodic background vault sync polling is active."""
         timer = getattr(self, "_vault_sync_timer", None)
+        return bool(timer is not None and timer.isActive())
+
+    @property
+    def mail_triage_timer(self) -> QTimer:
+        """Return the QTimer driving periodic IMAP unread mail triage."""
+        return self._mail_triage_timer
+
+    @property
+    def is_mail_triage_polling_active(self) -> bool:
+        """Return True while periodic background IMAP mail triage polling is active."""
+        timer = getattr(self, "_mail_triage_timer", None)
         return bool(timer is not None and timer.isActive())
 
     def set_section8_alert_sink(
@@ -2462,6 +2480,122 @@ class MainWindow(QMainWindow):
         if self._force_closing:
             return
         self.trigger_vault_sync_check()
+
+    def start_mail_triage_polling(
+        self,
+        interval_ms: int | None = None,
+        *,
+        limit: int | None = None,
+    ) -> None:
+        """Start or restart periodic background IMAP unread mail triage."""
+        if limit is not None:
+            self._mail_triage_fetch_limit = max(1, int(limit))
+        resolved = self._section8_poll_interval_ms if interval_ms is None else int(interval_ms)
+        if resolved <= 0:
+            raise ValueError("interval_ms must be positive when starting mail triage polling.")
+        self._mail_triage_timer.setInterval(resolved)
+        self._mail_triage_timer.start()
+
+    def stop_mail_triage_polling(self) -> None:
+        """Stop periodic mail triage polling and cancel any in-flight triage handle."""
+        timer = getattr(self, "_mail_triage_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        handle = getattr(self, "_mail_triage_task_handle", None)
+        if handle is not None and hasattr(handle, "is_done") and not handle.is_done:
+            if hasattr(handle, "cancel"):
+                handle.cancel()
+        self._mail_triage_task_handle = None
+        self._mail_triage_in_flight = False
+
+    def trigger_mail_triage_check(self, *, limit: int | None = None) -> bool:
+        """Schedule a non-blocking IMAP mail triage poll; returns False if busy or unconfigured."""
+        if self._force_closing or self._mail_triage_in_flight:
+            return False
+        if self._mail_client is None:
+            return False
+        bridge = getattr(self, "_bridge", None)
+        bridge_running = bool(
+            getattr(bridge, "is_running", False) or getattr(bridge, "is_thread_alive", False)
+        )
+        if bridge is None or not bridge_running:
+            return False
+
+        resolved_limit = max(
+            1,
+            int(limit) if limit is not None else self._mail_triage_fetch_limit,
+        )
+        self._mail_triage_in_flight = True
+
+        def _on_done(triaged: Any) -> None:
+            if not isinstance(triaged, dict):
+                return
+            urgent_items = triaged.get("urgent")
+            if not isinstance(urgent_items, Sequence) or isinstance(urgent_items, (str, bytes)):
+                return
+
+            fresh_urgent: list[Any] = []
+            for item in urgent_items:
+                msg_id = str(getattr(item, "message_id", "")).strip()
+                if msg_id and msg_id in self._notified_urgent_mail_ids:
+                    continue
+                if msg_id:
+                    if len(self._notified_urgent_mail_ids) >= 500:
+                        self._notified_urgent_mail_ids.clear()
+                    self._notified_urgent_mail_ids.add(msg_id)
+                fresh_urgent.append(item)
+
+            if not fresh_urgent:
+                return
+
+            latest = fresh_urgent[-1]
+            sender = " ".join(str(getattr(latest, "sender", "unknown")).split()) or "unknown"
+            subject = (
+                " ".join(str(getattr(latest, "subject", "(no subject)")).split()) or "(no subject)"
+            )
+            if len(fresh_urgent) == 1:
+                summary = f"1 urgent email from {sender}: {subject}"[:180]
+            else:
+                summary = (f"{len(fresh_urgent)} urgent emails (latest from {sender}: {subject})")[
+                    :180
+                ]
+            self._notify_section8_tray("AURA Urgent Mail", summary)
+            self._on_automation_status_message(summary)
+
+        def _on_err(err_msg: str) -> None:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Mail triage background poll failed: %s",
+                err_msg,
+            )
+
+        def _on_finished() -> None:
+            self._mail_triage_in_flight = False
+            self._mail_triage_task_handle = None
+
+        coro = self.fetch_and_triage_unread_mail_async(limit=resolved_limit)
+        try:
+            handle = bridge.submit(
+                coro,
+                on_succeeded=_on_done,
+                on_failed=_on_err,
+                on_finished=_on_finished,
+            )
+        except Exception as exc:
+            coro.close()
+            self._mail_triage_in_flight = False
+            logging.getLogger("aura.ui.main_window").warning(
+                "Failed scheduling background mail triage: %s",
+                exc,
+            )
+            return False
+
+        self._mail_triage_task_handle = handle
+        return True
+
+    def _on_mail_triage_tick(self) -> None:
+        if self._force_closing:
+            return
+        self.trigger_mail_triage_check()
 
     def _refresh_section8_integrations_view(self) -> None:
         """Push current Section 8 router, MCP, and bridge state to IntegrationsView."""
@@ -2925,6 +3059,9 @@ class MainWindow(QMainWindow):
         self._vault_sync_timer = QTimer(self)
         self._vault_sync_timer.setSingleShot(False)
         self._vault_sync_timer.timeout.connect(self._on_vault_sync_tick)
+        self._mail_triage_timer = QTimer(self)
+        self._mail_triage_timer.setSingleShot(False)
+        self._mail_triage_timer.timeout.connect(self._on_mail_triage_tick)
         self._system_tray.toggle_theme_requested.connect(self._on_toggle_theme)
         self._system_tray.quit_requested.connect(self.close)
 
