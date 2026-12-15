@@ -43,3 +43,4 @@ htmlcov/
 Thumbs.db
 Desktop.ini
 .vscode/.ropeproject/
+!packaging/aura_ai.spec
