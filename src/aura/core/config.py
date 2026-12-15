@@ -144,6 +144,28 @@ class Settings(BaseSettings):
     proactive_quiet_hours_start: str | None = None
     proactive_quiet_hours_end: str | None = None
 
+    router_local_model: str = Field(default="qwen2.5-coder:7b", min_length=1, max_length=200)
+    router_cloud_model: str = Field(default="gpt-4o", min_length=1, max_length=200)
+    router_cloud_enabled: bool = True
+    router_complexity_char_threshold: int = Field(default=240, ge=40, le=10000)
+    notes_vault_dir: Path | None = None
+    notes_vault_target: str = Field(default="obsidian", min_length=1, max_length=64)
+    notes_vault_poll_interval_seconds: float = Field(default=0.0, ge=0.0, le=86400.0)
+    mcp_stdio_servers_json: str = ""
+    mail_imap_host: str | None = None
+    mail_smtp_host: str | None = None
+    mail_username: str | None = None
+    mail_password: str | None = None
+    mail_imap_port: int = Field(default=993, ge=1, le=65535)
+    mail_smtp_port: int = Field(default=465, ge=1, le=65535)
+    mail_use_ssl: bool = True
+    telegram_bot_token: str | None = None
+    telegram_api_base: str = "https://api.telegram.org"
+    telegram_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
+    discord_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
+    whatsapp_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
+    telegram_poll_interval_seconds: float = Field(default=0.0, ge=0.0, le=86400.0)
+
     @field_validator("data_dir")
     @classmethod
     def normalize_data_dir(cls, value: Path) -> Path:
@@ -223,6 +245,9 @@ class Settings(BaseSettings):
         "agent_protected_processes",
         "browser_allowed_domains",
         "browser_blocked_domains",
+        "telegram_allowed_senders",
+        "discord_allowed_senders",
+        "whatsapp_allowed_senders",
         mode="before",
     )
     @classmethod

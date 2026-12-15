@@ -66,10 +66,16 @@ class _ControlledAsyncBridge:
                 if on_finished is not None:
                     self._enqueue(on_finished)
 
+        def _cancel() -> bool:
+            cancelled = future.cancel()
+            if cancelled and getattr(coro, "cr_frame", None) is not None and not coro.cr_running:
+                coro.close()
+            return cancelled
+
         future.add_done_callback(_done_cb)
         return SimpleNamespace(
             is_done=False,
-            cancel=future.cancel,
+            cancel=_cancel,
         )
 
     def _enqueue(self, fn: Callable[[], None]) -> None:

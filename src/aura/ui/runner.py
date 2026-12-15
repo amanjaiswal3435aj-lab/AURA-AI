@@ -1,5 +1,8 @@
 """Desktop application launcher wiring QApplication, AsyncBackendBridge, and MainWindow."""
 
+from __future__ import annotations
+
+import asyncio
 import logging
 import sys
 
@@ -7,10 +10,44 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from aura.core.application import Application
+from aura.core.bootstrap import Section8EcosystemBundle, bootstrap_mainwindow_section8
 from aura.core.config import Settings, get_settings
 from aura.core.logging import configure_logging
 from aura.ui.bridge import AsyncBackendBridge
 from aura.ui.main_window import MainWindow
+
+
+def _close_section8_bundle(
+    bundle: Section8EcosystemBundle | None,
+    bridge: AsyncBackendBridge,
+    logger: logging.Logger,
+    timeout_seconds: float,
+) -> None:
+    """Close Section 8 external transports (such as stdio MCP processes) cleanly."""
+    if bundle is None:
+        return
+    try:
+        loop = getattr(bridge, "_loop", None)
+        if loop is not None and getattr(loop, "is_running", lambda: False)():
+            future = asyncio.run_coroutine_threadsafe(bundle.mcp_registry.close_all(), loop)
+            future.result(timeout=max(0.5, timeout_seconds))
+            return
+
+        has_running_loop = False
+        try:
+            asyncio.get_running_loop()
+            has_running_loop = True
+        except RuntimeError:
+            has_running_loop = False
+
+        if not has_running_loop:
+            asyncio.run(bundle.mcp_registry.close_all())
+        else:
+            logger.debug(
+                "Skipping synchronous Section 8 transport close while an event loop is active."
+            )
+    except Exception as exc:
+        logger.warning("Failed closing Section 8 transports during desktop shutdown: %s", exc)
 
 
 def run_desktop_app(
@@ -34,11 +71,15 @@ def run_desktop_app(
     bridge = AsyncBackendBridge(application)
     window: MainWindow | None = None
     login_window: object | None = None
+    section8_bundle: Section8EcosystemBundle | None = None
     exit_code = 0
 
     try:
         bridge.start()
         window = MainWindow(bridge, enable_tray=enable_tray)
+        if hasattr(window, "attach_section8_ecosystem"):
+            section8_bundle = bootstrap_mainwindow_section8(window, resolved_settings)
+
         tray_active = bool(
             enable_tray
             and getattr(window, "_tray", None) is not None
@@ -70,6 +111,12 @@ def run_desktop_app(
                 resolved_logger.debug("Ignoring login window close error during shutdown: %s", exc)
         if window is not None:
             window.force_quit()
+        _close_section8_bundle(
+            section8_bundle,
+            bridge,
+            resolved_logger,
+            min(5.0, shutdown_timeout_seconds),
+        )
         stopped_cleanly = bridge.stop(timeout_seconds=shutdown_timeout_seconds)
         managed_ollama = getattr(application, "_managed_ollama", None)
         if managed_ollama is not None:
