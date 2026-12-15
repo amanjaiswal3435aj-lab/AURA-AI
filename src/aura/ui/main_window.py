@@ -1,5 +1,6 @@
 """Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable, Sequence
@@ -180,6 +181,14 @@ class MainWindow(QMainWindow):
         self._notes_connector: Any = None
         self._mail_client: Any = None
         self._telegram_transport: Any = None
+        self._notes_vault_dir: Path | None = None
+        self._notes_vault_target: str = "obsidian"
+        self._section8_poll_interval_ms: int = 30_000
+        self._telegram_poll_in_flight: bool = False
+        self._telegram_poll_task_handle: Any = None
+        self._vault_sync_in_flight: bool = False
+        self._vault_sync_task_handle: Any = None
+        self._section8_alert_sink: Callable[[str, str], None] | None = None
         self._preferences = DesktopPreferences(
             theme_mode=self._preferences.theme_mode,
             default_workspace_mode=self._preferences.default_workspace_mode,
@@ -2009,6 +2018,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.stop_health_polling()
         self.stop_web_watcher_polling()
+        self.stop_telegram_polling()
+        self.stop_vault_sync_polling()
         self._section7_runner = None
         self._follow_up_tracker = None
         self._hybrid_router = None
@@ -2017,6 +2028,7 @@ class MainWindow(QMainWindow):
         self._notes_connector = None
         self._mail_client = None
         self._telegram_transport = None
+        self._notes_vault_dir = None
         tray = getattr(self, "_system_tray", None)
         if tray is not None:
             tray.cleanup()
@@ -2167,6 +2179,8 @@ class MainWindow(QMainWindow):
         mcp_registry: Any = None,
         messaging_bridge: Any = None,
         notes_connector: Any = None,
+        notes_vault_dir: Path | None = None,
+        notes_vault_target: str = "obsidian",
         mail_client: Any = None,
         telegram_transport: Any = None,
     ) -> None:
@@ -2179,6 +2193,9 @@ class MainWindow(QMainWindow):
             self._messaging_bridge = messaging_bridge
         if notes_connector is not None:
             self._notes_connector = notes_connector
+        if notes_vault_dir is not None:
+            self._notes_vault_dir = Path(notes_vault_dir)
+            self._notes_vault_target = notes_vault_target
         if mail_client is not None:
             self._mail_client = mail_client
         if telegram_transport is not None:
@@ -2209,15 +2226,242 @@ class MainWindow(QMainWindow):
         if self._telegram_transport is None or self._messaging_bridge is None:
             return []
         results = await self._telegram_transport.poll_once(self._messaging_bridge)
-        for item in results:
-            if item.authorized:
-                self._on_automation_status_message(item.response_text)
         return list(results)
 
     async def close_section8_transports_async(self) -> None:
         """Close active Section 8 external transports such as stdio MCP servers."""
+        self.stop_telegram_polling()
+        self.stop_vault_sync_polling()
         if self._mcp_registry is not None:
             await self._mcp_registry.close_all()
+
+    @property
+    def telegram_poll_timer(self) -> QTimer:
+        """Return the QTimer driving periodic TelegramBotTransport polling."""
+        return self._telegram_poll_timer
+
+    @property
+    def is_telegram_polling_active(self) -> bool:
+        """Return True while periodic background Telegram polling is active."""
+        timer = getattr(self, "_telegram_poll_timer", None)
+        return bool(timer is not None and timer.isActive())
+
+    @property
+    def vault_sync_timer(self) -> QTimer:
+        """Return the QTimer driving periodic Markdown/Obsidian vault sync."""
+        return self._vault_sync_timer
+
+    @property
+    def is_vault_sync_polling_active(self) -> bool:
+        """Return True while periodic background vault sync polling is active."""
+        timer = getattr(self, "_vault_sync_timer", None)
+        return bool(timer is not None and timer.isActive())
+
+    def set_section8_alert_sink(
+        self,
+        sink: Callable[[str, str], None] | None,
+    ) -> None:
+        """Set optional custom notification sink (title, message) for Section 8 alerts."""
+        self._section8_alert_sink = sink
+
+    def set_notes_vault_directory(
+        self,
+        vault_dir: Path | None,
+        *,
+        target: str = "obsidian",
+    ) -> None:
+        """Configure target local Markdown/Obsidian directory for background vault sync."""
+        self._notes_vault_dir = Path(vault_dir) if vault_dir is not None else None
+        self._notes_vault_target = target
+
+    def _notify_section8_tray(self, title: str, message: str) -> None:
+        if self._section8_alert_sink is not None:
+            self._section8_alert_sink(title, message)
+        tray = getattr(self, "_system_tray", None)
+        if tray is not None:
+            tray.notify(title, message)
+
+    def start_telegram_polling(self, interval_ms: int | None = None) -> None:
+        """Start or restart periodic background TelegramBotTransport polling."""
+        resolved = self._section8_poll_interval_ms if interval_ms is None else int(interval_ms)
+        if resolved <= 0:
+            raise ValueError("interval_ms must be positive when starting Telegram polling.")
+        self._telegram_poll_timer.setInterval(resolved)
+        self._telegram_poll_timer.start()
+
+    def stop_telegram_polling(self) -> None:
+        """Stop periodic Telegram polling and cancel any in-flight poll handle."""
+        timer = getattr(self, "_telegram_poll_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        handle = getattr(self, "_telegram_poll_task_handle", None)
+        if handle is not None and hasattr(handle, "is_done") and not handle.is_done:
+            if hasattr(handle, "cancel"):
+                handle.cancel()
+        self._telegram_poll_task_handle = None
+        self._telegram_poll_in_flight = False
+
+    def trigger_telegram_poll_check(self) -> bool:
+        """Schedule a non-blocking Telegram update poll; returns False if busy or unconfigured."""
+        if self._force_closing or self._telegram_poll_in_flight:
+            return False
+        if self._telegram_transport is None or self._messaging_bridge is None:
+            return False
+        bridge = getattr(self, "_bridge", None)
+        bridge_running = bool(
+            getattr(bridge, "is_running", False) or getattr(bridge, "is_thread_alive", False)
+        )
+        if bridge is None or not bridge_running:
+            return False
+
+        self._telegram_poll_in_flight = True
+
+        def _on_done(results: Any) -> None:
+            if not isinstance(results, Sequence):
+                return
+            authorized = [r for r in results if getattr(r, "authorized", False)]
+            if not authorized:
+                return
+            latest = str(getattr(authorized[-1], "response_text", "")).replace("\n", " ").strip()
+            preview = latest[:120]
+            summary = f"{len(authorized)} authorized Telegram command(s): {preview}"
+            self._notify_section8_tray("AURA Telegram", summary)
+            self._on_automation_status_message(summary)
+
+        def _on_err(err_msg: str) -> None:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Telegram background poll failed: %s",
+                err_msg,
+            )
+
+        def _on_finished() -> None:
+            self._telegram_poll_in_flight = False
+            self._telegram_poll_task_handle = None
+
+        coro = self.poll_telegram_updates_async()
+        try:
+            handle = bridge.submit(
+                coro,
+                on_succeeded=_on_done,
+                on_failed=_on_err,
+                on_finished=_on_finished,
+            )
+        except Exception as exc:
+            coro.close()
+            self._telegram_poll_in_flight = False
+            logging.getLogger("aura.ui.main_window").warning(
+                "Failed scheduling Telegram poll: %s",
+                exc,
+            )
+            return False
+
+        self._telegram_poll_task_handle = handle
+        return True
+
+    def _on_telegram_poll_tick(self) -> None:
+        if self._force_closing:
+            return
+        self.trigger_telegram_poll_check()
+
+    def start_vault_sync_polling(
+        self,
+        interval_ms: int | None = None,
+        *,
+        vault_dir: Path | None = None,
+        target: str = "obsidian",
+    ) -> None:
+        """Start or restart periodic background Markdown/Obsidian vault synchronization."""
+        if vault_dir is not None:
+            self.set_notes_vault_directory(vault_dir, target=target)
+        resolved = self._section8_poll_interval_ms if interval_ms is None else int(interval_ms)
+        if resolved <= 0:
+            raise ValueError("interval_ms must be positive when starting vault sync polling.")
+        self._vault_sync_timer.setInterval(resolved)
+        self._vault_sync_timer.start()
+
+    def stop_vault_sync_polling(self) -> None:
+        """Stop periodic vault sync polling and cancel any in-flight sync handle."""
+        timer = getattr(self, "_vault_sync_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        handle = getattr(self, "_vault_sync_task_handle", None)
+        if handle is not None and hasattr(handle, "is_done") and not handle.is_done:
+            if hasattr(handle, "cancel"):
+                handle.cancel()
+        self._vault_sync_task_handle = None
+        self._vault_sync_in_flight = False
+
+    async def _sync_notes_vault_async(
+        self,
+        vault_dir: Path,
+        *,
+        target: str = "obsidian",
+    ) -> list[Any]:
+        return await asyncio.to_thread(self.sync_notes_vault, vault_dir, target=target)
+
+    def trigger_vault_sync_check(
+        self,
+        *,
+        vault_dir: Path | None = None,
+        target: str | None = None,
+    ) -> bool:
+        """Schedule a non-blocking Markdown vault sync; returns False if busy or unconfigured."""
+        if self._force_closing or self._vault_sync_in_flight:
+            return False
+        resolved_dir = Path(vault_dir) if vault_dir is not None else self._notes_vault_dir
+        if self._notes_connector is None or resolved_dir is None:
+            return False
+        bridge = getattr(self, "_bridge", None)
+        bridge_running = bool(
+            getattr(bridge, "is_running", False) or getattr(bridge, "is_thread_alive", False)
+        )
+        if bridge is None or not bridge_running:
+            return False
+
+        resolved_target = target if target is not None else self._notes_vault_target
+        self._vault_sync_in_flight = True
+
+        def _on_done(records: Any) -> None:
+            if not isinstance(records, Sequence) or len(records) == 0:
+                return
+            summary = f"Synced {len(records)} note(s) with {resolved_dir.name}"
+            self._notify_section8_tray("AURA Notes Sync", summary)
+            self._on_automation_status_message(summary)
+
+        def _on_err(err_msg: str) -> None:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Background vault sync failed: %s",
+                err_msg,
+            )
+
+        def _on_finished() -> None:
+            self._vault_sync_in_flight = False
+            self._vault_sync_task_handle = None
+
+        coro = self._sync_notes_vault_async(resolved_dir, target=resolved_target)
+        try:
+            handle = bridge.submit(
+                coro,
+                on_succeeded=_on_done,
+                on_failed=_on_err,
+                on_finished=_on_finished,
+            )
+        except Exception as exc:
+            coro.close()
+            self._vault_sync_in_flight = False
+            logging.getLogger("aura.ui.main_window").warning(
+                "Failed scheduling background vault sync: %s",
+                exc,
+            )
+            return False
+
+        self._vault_sync_task_handle = handle
+        return True
+
+    def _on_vault_sync_tick(self) -> None:
+        if self._force_closing:
+            return
+        self.trigger_vault_sync_check()
 
     def _refresh_section8_integrations_view(self) -> None:
         """Push current Section 8 router, MCP, and bridge state to IntegrationsView."""
@@ -2675,6 +2919,12 @@ class MainWindow(QMainWindow):
             self._web_watcher_poll_timer.setInterval(self._web_watcher_poll_interval_ms)
             if self._enable_health_polling:
                 self._web_watcher_poll_timer.start()
+        self._telegram_poll_timer = QTimer(self)
+        self._telegram_poll_timer.setSingleShot(False)
+        self._telegram_poll_timer.timeout.connect(self._on_telegram_poll_tick)
+        self._vault_sync_timer = QTimer(self)
+        self._vault_sync_timer.setSingleShot(False)
+        self._vault_sync_timer.timeout.connect(self._on_vault_sync_tick)
         self._system_tray.toggle_theme_requested.connect(self._on_toggle_theme)
         self._system_tray.quit_requested.connect(self.close)
 
