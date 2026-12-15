@@ -90,6 +90,15 @@ _BROWSER_NETWORK_TOOLS = frozenset(
 
 _BROWSER_FORM_TOOLS = frozenset({"browser_fill_form"})
 _BROWSER_FILE_TRANSFER_TOOLS = frozenset({"browser_download_file", "browser_upload_file"})
+_SECTION6_NETWORK_TOOLS = frozenset(
+    {
+        "browser.deep_research",
+        "browser.persistent_workflow",
+        "browser.web_page_watcher",
+    }
+)
+_SECTION6_REPORT_EXPORT_TOOLS = frozenset({"browser.export_research_report"})
+_SECTION6_PROFILE_MANAGE_TOOLS = frozenset({"browser.persistent_profile_manage"})
 _KNOWLEDGE_PATH_KEYS = frozenset(
     {"directory", "file_path", "path", "pdf_path", "root_path", "path_prefix"}
 )
@@ -623,7 +632,152 @@ class PolicyEngine:
                 )
 
         if metadata.category is ToolCategory.WEB:
-            url_candidates = _extract_string_candidates(args, _URL_ARGUMENT_KEYS)
+            url_candidates = _extract_string_candidates(
+                args,
+                _URL_ARGUMENT_KEYS | frozenset({"seed_urls"}),
+            )
+            if name in _SECTION6_REPORT_EXPORT_TOOLS:
+                if not self._config.approved_directories:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Browser report export tool '{name}' denied because no approved "
+                            "directories are configured."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                for raw_path in path_candidates:
+                    if not self.is_path_approved(raw_path):
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=(
+                                f"Path '{raw_path}' for browser tool '{name}' "
+                                "is outside approved directories."
+                            ),
+                            tool_name=name,
+                            risk_level=risk,
+                        )
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                    reason=(
+                        f"Browser report export tool '{name}' writes a local file and "
+                        "requires explicit user approval."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+
+            if name in _SECTION6_PROFILE_MANAGE_TOOLS:
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                    reason=(
+                        f"Persistent profile tool '{name}' modifies browser profile state "
+                        "and requires explicit user approval."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
+
+            if name in _SECTION6_NETWORK_TOOLS:
+                if not self._config.browser_allowed_domains:
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Browser tool '{name}' denied because no "
+                            "browser_allowed_domains are configured."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+                for raw_url in url_candidates:
+                    url_ok, url_reason = is_url_allowed(
+                        raw_url,
+                        allowed_domains=self._config.browser_allowed_domains,
+                        blocked_domains=self._config.browser_blocked_domains,
+                        allow_http=self._config.browser_allow_http,
+                    )
+                    if not url_ok:
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=url_reason,
+                            tool_name=name,
+                            risk_level=risk,
+                        )
+                if name == "browser.persistent_workflow":
+                    wf_kind = str(args.get("workflow", ""))
+                    raw_fields = args.get("fields")
+                    if isinstance(raw_fields, list):
+                        for entry in raw_fields:
+                            if isinstance(entry, Mapping):
+                                sel = str(entry.get("selector", ""))
+                                fname = str(entry.get("field_name", ""))
+                                if is_sensitive_form_field(sel, fname):
+                                    return PolicyDecision(
+                                        decision=PolicyDecisionKind.DENY,
+                                        reason=(
+                                            f"Form field '{sel}' targets sensitive data "
+                                            "and is blocked by policy."
+                                        ),
+                                        tool_name=name,
+                                        risk_level=risk,
+                                    )
+                    if (
+                        wf_kind == "form_fill"
+                        and args.get("submit_selector")
+                        and not bool(args.get("dry_run", True))
+                        and not self._config.allow_browser_form_submission
+                    ):
+                        return PolicyDecision(
+                            decision=PolicyDecisionKind.DENY,
+                            reason=(
+                                "Persistent form submission is disabled by policy "
+                                "(allow_browser_form_submission=False)."
+                            ),
+                            tool_name=name,
+                            risk_level=risk,
+                        )
+                    if wf_kind == "dashboard_export":
+                        if not self._config.allow_browser_file_transfer:
+                            return PolicyDecision(
+                                decision=PolicyDecisionKind.DENY,
+                                reason=(
+                                    "Dashboard export is disabled by policy "
+                                    "(allow_browser_file_transfer=False)."
+                                ),
+                                tool_name=name,
+                                risk_level=risk,
+                            )
+                        if not self._config.approved_directories:
+                            return PolicyDecision(
+                                decision=PolicyDecisionKind.DENY,
+                                reason=(
+                                    "Dashboard export denied because no approved "
+                                    "directories are configured."
+                                ),
+                                tool_name=name,
+                                risk_level=risk,
+                            )
+                        for raw_path in path_candidates:
+                            if not self.is_path_approved(raw_path):
+                                return PolicyDecision(
+                                    decision=PolicyDecisionKind.DENY,
+                                    reason=(
+                                        f"Path '{raw_path}' for dashboard export "
+                                        "is outside approved directories."
+                                    ),
+                                    tool_name=name,
+                                    risk_level=risk,
+                                )
+                return PolicyDecision(
+                    decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                    reason=(
+                        f"Section 6 browser tool '{name}' accesses external web resources "
+                        "and requires explicit user approval."
+                    ),
+                    tool_name=name,
+                    risk_level=risk,
+                )
             if name in _BROWSER_FORM_TOOLS:
                 if not self._config.allow_browser_form_submission:
                     return PolicyDecision(

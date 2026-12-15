@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -23,6 +27,7 @@ from aura.integrations.contracts import (
     IntegrationProviderId,
     IntegrationScopePolicy,
 )
+from aura.integrations.messaging_bridge import MessagingPlatform
 from aura.integrations.service import ExternalIntegrationManager
 
 
@@ -32,6 +37,8 @@ class IntegrationsView(QWidget):
     connect_requested = Signal(str, str, str, str)
     disconnect_requested = Signal(str)
     refresh_requested = Signal()
+    router_cloud_toggled = Signal(bool)
+    allow_sender_requested = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -109,6 +116,41 @@ class IntegrationsView(QWidget):
         self._audit_list = QListWidget()
         layout.addWidget(self._audit_list, 1)
 
+        eco_group = QGroupBox("Hybrid Model Router, MCP Servers & Messaging Bridge")
+        eco_layout = QVBoxLayout(eco_group)
+
+        router_row = QHBoxLayout()
+        self._router_status_label = QLabel(
+            "Router: local=qwen2.5-coder:7b | cloud=gpt-4o (cloud=enabled)"
+        )
+        self._cloud_toggle = QCheckBox("Allow Cloud Escalation")
+        self._cloud_toggle.setChecked(True)
+        self._cloud_toggle.toggled.connect(self.router_cloud_toggled.emit)
+        router_row.addWidget(self._router_status_label, 1)
+        router_row.addWidget(self._cloud_toggle)
+        eco_layout.addLayout(router_row)
+
+        self._mcp_status_label = QLabel("MCP Servers: none | Tools: 0")
+        eco_layout.addWidget(self._mcp_status_label)
+
+        bridge_row = QHBoxLayout()
+        self._bridge_status_label = QLabel("Messaging Bridge: telegram=0, whatsapp=0, discord=0")
+        self._platform_combo = QComboBox()
+        for plat in MessagingPlatform:
+            self._platform_combo.addItem(plat.value)
+        self._sender_input = QLineEdit()
+        self._sender_input.setPlaceholderText("Authorized sender ID")
+        self._allow_sender_btn = QPushButton("Allow Sender")
+        self._allow_sender_btn.clicked.connect(self._on_allow_sender_clicked)
+
+        bridge_row.addWidget(self._bridge_status_label, 1)
+        bridge_row.addWidget(self._platform_combo)
+        bridge_row.addWidget(self._sender_input, 1)
+        bridge_row.addWidget(self._allow_sender_btn)
+        eco_layout.addLayout(bridge_row)
+
+        layout.addWidget(eco_group)
+
     @property
     def connection_row_count(self) -> int:
         return self._table.rowCount()
@@ -173,3 +215,59 @@ class IntegrationsView(QWidget):
             manager.list_policies(),
             manager.audit_entries(),
         )
+
+    def router_status_text(self) -> str:
+        """Return current HybridModelRouter status text."""
+        return self._router_status_label.text()
+
+    def mcp_status_text(self) -> str:
+        """Return current MCP server/tool status text."""
+        return self._mcp_status_label.text()
+
+    def bridge_status_text(self) -> str:
+        """Return current messaging bridge status text."""
+        return self._bridge_status_label.text()
+
+    def _on_allow_sender_clicked(self) -> None:
+        platform = self._platform_combo.currentText().strip()
+        sender = self._sender_input.text().strip()
+        if sender:
+            self.allow_sender_requested.emit(platform, sender)
+            self._sender_input.clear()
+
+    def set_section8_state(
+        self,
+        *,
+        router: Any = None,
+        mcp_registry: Any = None,
+        messaging_bridge: Any = None,
+    ) -> None:
+        """Refresh status labels and controls for HybridModelRouter, MCP, and messaging."""
+        if router is not None:
+            local_model = getattr(router, "local_model", "local")
+            cloud_model = getattr(router, "cloud_model", "cloud")
+            cloud_enabled = bool(getattr(router, "cloud_enabled", False))
+            self._cloud_toggle.blockSignals(True)
+            self._cloud_toggle.setChecked(cloud_enabled)
+            self._cloud_toggle.blockSignals(False)
+            state_str = "enabled" if cloud_enabled else "disabled"
+            self._router_status_label.setText(
+                f"Router: local={local_model} | cloud={cloud_model} (cloud={state_str})"
+            )
+
+        if mcp_registry is not None:
+            servers = list(mcp_registry.server_names())
+            tools = list(mcp_registry.discover_tools())
+            srv_str = ", ".join(servers) if servers else "none"
+            tool_names = ", ".join(t.name for t in tools) if tools else "none"
+            self._mcp_status_label.setText(
+                f"MCP Servers: {srv_str} | Tools ({len(tools)}): {tool_names}"
+            )
+
+        if messaging_bridge is not None:
+            allowed_map = getattr(messaging_bridge, "_allowed", {})
+            counts = []
+            for plat in MessagingPlatform:
+                count = len(allowed_map.get(plat, ()))
+                counts.append(f"{plat.value}={count}")
+            self._bridge_status_label.setText("Messaging Bridge: " + ", ".join(counts))

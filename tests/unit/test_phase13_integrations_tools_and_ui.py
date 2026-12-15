@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 from PySide6.QtWidgets import QApplication
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
 
 from aura.agent.policy import ApprovalDecision, ApprovalRequest
 from aura.core.application import Application
@@ -73,7 +74,7 @@ async def test_phase13c_application_registers_61_tools_and_enforces_policies(
     await app.start()
     try:
         names = {m.name for m in app.tool_registry.list_metadata()}
-        assert len(names) == 161
+        assert len(names) == EXPECTED_REGISTERED_TOOL_COUNT
         for expected in (
             "integration_search_email",
             "integration_draft_email",

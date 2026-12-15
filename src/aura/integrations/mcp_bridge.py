@@ -1,0 +1,294 @@
+"""Model Context Protocol (MCP) client and server bridge for AURA AI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+
+class McpBridgeError(RuntimeError):
+    """Raised when an MCP tool or server operation fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class McpToolDefinition:
+    """Schema and metadata for a tool exposed over MCP."""
+
+    name: str
+    description: str
+    server_name: str
+    requires_approval: bool = False
+    input_schema: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
+
+
+class McpServerProtocol(Protocol):
+    """Structural interface shared by in-process and stdio MCP servers."""
+
+    server_name: str
+
+    def list_tools(self) -> list[McpToolDefinition]: ...
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        approved: bool = False,
+    ) -> Any: ...
+
+
+class McpLocalServer:
+    """Expose registered callables as MCP tools with optional approval gating."""
+
+    def __init__(self, server_name: str = "aura-local-mcp") -> None:
+        self.server_name = server_name
+        self._handlers: dict[
+            str,
+            tuple[McpToolDefinition, Callable[[dict[str, Any]], Awaitable[Any] | Any]],
+        ] = {}
+
+    def register_tool(
+        self,
+        name: str,
+        description: str,
+        handler: Callable[[dict[str, Any]], Awaitable[Any] | Any],
+        *,
+        requires_approval: bool = False,
+        input_schema: dict[str, Any] | None = None,
+    ) -> McpToolDefinition:
+        """Register a callable tool on this MCP server."""
+        spec = McpToolDefinition(
+            name=name,
+            description=description,
+            server_name=self.server_name,
+            requires_approval=requires_approval,
+            input_schema=dict(input_schema or {"type": "object"}),
+        )
+        self._handlers[name] = (spec, handler)
+        return spec
+
+    def list_tools(self) -> list[McpToolDefinition]:
+        """Return all tools registered on this server."""
+        return [spec for spec, _ in self._handlers.values()]
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        approved: bool = False,
+    ) -> Any:
+        """Invoke a registered tool after checking approval requirements."""
+        if name not in self._handlers:
+            raise McpBridgeError(f"Unknown MCP tool '{name}' on server '{self.server_name}'.")
+        spec, handler = self._handlers[name]
+        if spec.requires_approval and not approved:
+            raise McpBridgeError(f"MCP tool '{name}' requires explicit approval before execution.")
+        result = handler(dict(arguments or {}))
+        if hasattr(result, "__await__"):
+            return await result
+        return result
+
+
+class McpStdioClient:
+    """JSON-RPC 2.0 stdio transport client for external MCP server processes."""
+
+    def __init__(
+        self,
+        server_name: str,
+        command: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        approval_required_tools: set[str] | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        if not command:
+            raise McpBridgeError("MCP stdio command must not be empty.")
+        self.server_name = server_name
+        self.command = list(command)
+        self.cwd = cwd
+        self.env = dict(env) if env is not None else None
+        self._approval_required = set(approval_required_tools or ())
+        self.timeout_seconds = max(0.5, timeout_seconds)
+        self._process: asyncio.subprocess.Process | None = None
+        self._next_id = 1
+        self._tools_cache: list[McpToolDefinition] = []
+        self._lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        """Spawn the underlying stdio MCP subprocess if not already running."""
+        if self._process is not None and self._process.returncode is None:
+            return
+        self._process = await asyncio.create_subprocess_exec(
+            *self.command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(self.cwd) if self.cwd is not None else None,
+            env=self.env,
+        )
+
+    async def _send_rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        await self.start()
+        proc = self._process
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            raise McpBridgeError(f"MCP stdio transport unavailable for '{self.server_name}'.")
+
+        async with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+            payload = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": dict(params or {}),
+            }
+            raw_line = (json.dumps(payload) + "\n").encode("utf-8")
+            proc.stdin.write(raw_line)
+            await proc.stdin.drain()
+
+            try:
+                line_bytes = await asyncio.wait_for(
+                    proc.stdout.readline(),
+                    timeout=self.timeout_seconds,
+                )
+            except TimeoutError as exc:
+                raise McpBridgeError(
+                    f"Timed out waiting for MCP response from '{self.server_name}'."
+                ) from exc
+
+            if not line_bytes:
+                raise McpBridgeError(f"MCP server '{self.server_name}' closed stdout unexpectedly.")
+
+            response = json.loads(line_bytes.decode("utf-8"))
+            if "error" in response and response["error"] is not None:
+                err = response["error"]
+                msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                raise McpBridgeError(f"MCP error from '{self.server_name}': {msg}")
+            return response.get("result")
+
+    async def initialize(self) -> dict[str, Any]:
+        """Perform MCP JSON-RPC initialize handshake."""
+        result = await self._send_rpc(
+            "initialize",
+            {"protocolVersion": "2024-11-05", "clientInfo": {"name": "aura-ai"}},
+        )
+        return dict(result) if isinstance(result, dict) else {"result": result}
+
+    async def refresh_tools(self) -> list[McpToolDefinition]:
+        """Query tools/list over stdio and cache McpToolDefinition records."""
+        result = await self._send_rpc("tools/list", {})
+        raw_tools = result.get("tools", []) if isinstance(result, dict) else []
+        parsed: list[McpToolDefinition] = []
+        for entry in raw_tools:
+            if not isinstance(entry, dict) or "name" not in entry:
+                continue
+            tool_name = str(entry["name"])
+            requires_approval = tool_name in self._approval_required or bool(
+                entry.get("requiresApproval", False)
+            )
+            schema = entry.get("inputSchema")
+            parsed.append(
+                McpToolDefinition(
+                    name=tool_name,
+                    description=str(entry.get("description", "")),
+                    server_name=self.server_name,
+                    requires_approval=requires_approval,
+                    input_schema=dict(schema) if isinstance(schema, dict) else {"type": "object"},
+                )
+            )
+        self._tools_cache = parsed
+        return list(parsed)
+
+    def list_tools(self) -> list[McpToolDefinition]:
+        """Return cached tools discovered from the stdio MCP server."""
+        return list(self._tools_cache)
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        approved: bool = False,
+    ) -> Any:
+        """Invoke a remote stdio MCP tool after enforcing approval rules."""
+        if not self._tools_cache:
+            await self.refresh_tools()
+        by_name = {t.name: t for t in self._tools_cache}
+        if name not in by_name:
+            raise McpBridgeError(f"Unknown MCP tool '{name}' on server '{self.server_name}'.")
+        spec = by_name[name]
+        if spec.requires_approval and not approved:
+            raise McpBridgeError(f"MCP tool '{name}' requires explicit approval before execution.")
+        return await self._send_rpc(
+            "tools/call",
+            {"name": name, "arguments": dict(arguments or {})},
+        )
+
+    async def close(self) -> None:
+        """Terminate the stdio MCP subprocess and close pipes cleanly."""
+        proc = self._process
+        self._process = None
+        if proc is None:
+            return
+        if proc.stdin is not None and not proc.stdin.is_closing():
+            proc.stdin.close()
+            await proc.stdin.wait_closed()
+        if proc.returncode is None:
+            proc.terminate()
+            await proc.wait()
+
+
+class McpClientRegistry:
+    """Manage connections to one or more local or remote MCP servers."""
+
+    def __init__(self) -> None:
+        self._servers: dict[str, McpServerProtocol] = {}
+
+    def attach_server(self, server: McpServerProtocol) -> None:
+        """Attach an MCP server instance by server name."""
+        self._servers[server.server_name] = server
+
+    def server_names(self) -> list[str]:
+        """List attached MCP server names."""
+        return list(self._servers.keys())
+
+    def discover_tools(self, server_name: str | None = None) -> list[McpToolDefinition]:
+        """Discover tools across all attached servers or a single named server."""
+        if server_name is not None:
+            srv = self._servers.get(server_name)
+            if srv is None:
+                raise McpBridgeError(f"MCP server '{server_name}' is not attached.")
+            return srv.list_tools()
+        discovered: list[McpToolDefinition] = []
+        for srv in self._servers.values():
+            discovered.extend(srv.list_tools())
+        return discovered
+
+    async def invoke(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        approved: bool = False,
+    ) -> Any:
+        """Invoke a tool on a named MCP server."""
+        srv = self._servers.get(server_name)
+        if srv is None:
+            raise McpBridgeError(f"MCP server '{server_name}' is not attached.")
+        return await srv.call_tool(tool_name, arguments, approved=approved)
+
+    async def close_all(self) -> None:
+        """Close any attached MCP servers that manage external transports."""
+        for srv in self._servers.values():
+            close_fn = getattr(srv, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if hasattr(res, "__await__"):
+                    await res

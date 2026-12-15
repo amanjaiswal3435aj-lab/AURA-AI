@@ -133,6 +133,9 @@ class Settings(BaseSettings):
     proactive_enabled: bool = True
     proactive_start_background_loop: bool = False
     proactive_poll_interval_seconds: float = Field(default=1.0, ge=0.05, le=3600.0)
+    health_poll_interval_seconds: float = Field(default=60.0, ge=0.0, le=3600.0)
+    health_alert_cooldown_seconds: float = Field(default=300.0, ge=0.0, le=86400.0)
+    web_watcher_poll_interval_seconds: float = Field(default=60.0, ge=0.0, le=86400.0)
     proactive_max_concurrent_runs: int = Field(default=3, ge=1, le=20)
     proactive_default_timezone: str = Field(default="UTC", min_length=1, max_length=64)
     proactive_max_notifications_retained: int = Field(default=500, ge=10, le=10000)

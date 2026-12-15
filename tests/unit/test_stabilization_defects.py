@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import Field
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
 
 from aura.agent import (
     AgentEngine,
@@ -616,7 +617,7 @@ async def test_application_wires_all_services_and_drains_cleanly(tmp_path: Path)
     app = Application(settings, logging.getLogger("test.aura.defect_app"))
     await app.start()
     try:
-        assert len(app.tool_registry.list_metadata()) == 161
+        assert len(app.tool_registry.list_metadata()) == EXPECTED_REGISTERED_TOOL_COUNT
         assert app.tool_executor.is_shutting_down is False
     finally:
         await app.shutdown()

@@ -1,6 +1,7 @@
 """Desktop Settings page for runtime UI preferences and read-only runtime info."""
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -32,9 +34,31 @@ class DesktopPreferences:
     default_workspace_mode: str = "chat"
     notifications_enabled: bool = True
     minimize_to_tray: bool = False
+    health_poll_interval_seconds: float = 60.0
+    health_alert_cooldown_seconds: float = 300.0
 
 
 DESKTOP_PREFERENCES_FILENAME = "desktop_preferences.json"
+
+
+def _parse_bounded_float(
+    raw: dict[str, object],
+    key: str,
+    default: float,
+    *,
+    minimum: float,
+    maximum: float,
+) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        parsed = float(value)
+    except ValueError:
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return min(maximum, max(minimum, parsed))
 
 
 def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
@@ -57,11 +81,20 @@ def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
     notifications_enabled = bool(raw.get("notifications_enabled", True))
     minimize_to_tray = bool(raw.get("minimize_to_tray", True))
 
+    health_poll_interval_seconds = _parse_bounded_float(
+        raw, "health_poll_interval_seconds", 60.0, minimum=0.0, maximum=3600.0
+    )
+    health_alert_cooldown_seconds = _parse_bounded_float(
+        raw, "health_alert_cooldown_seconds", 300.0, minimum=0.0, maximum=86400.0
+    )
+
     return DesktopPreferences(
         theme_mode=theme_mode,
         default_workspace_mode=workspace_mode,
         notifications_enabled=notifications_enabled,
         minimize_to_tray=minimize_to_tray,
+        health_poll_interval_seconds=health_poll_interval_seconds,
+        health_alert_cooldown_seconds=health_alert_cooldown_seconds,
     )
 
 
@@ -72,6 +105,8 @@ def save_desktop_preferences(path: Path, preferences: DesktopPreferences) -> Non
         "default_workspace_mode": preferences.default_workspace_mode,
         "notifications_enabled": bool(preferences.notifications_enabled),
         "minimize_to_tray": bool(preferences.minimize_to_tray),
+        "health_poll_interval_seconds": float(preferences.health_poll_interval_seconds),
+        "health_alert_cooldown_seconds": float(preferences.health_alert_cooldown_seconds),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".aura_prefs_", dir=str(path.parent))
@@ -139,6 +174,30 @@ class SettingsPage(QWidget):
         self._tray_checkbox.setChecked(prefs.minimize_to_tray)
         prefs_form.addRow("System Tray:", self._tray_checkbox)
 
+        self._health_poll_spin = QDoubleSpinBox()
+        self._health_poll_spin.setRange(0.0, 3600.0)
+        self._health_poll_spin.setDecimals(1)
+        self._health_poll_spin.setSingleStep(5.0)
+        self._health_poll_spin.setSuffix(" s")
+        self._health_poll_spin.setSpecialValueText("Disabled (0 s)")
+        self._health_poll_spin.setToolTip(
+            "Interval between automatic SystemHealthGuard checks (0 disables polling)."
+        )
+        self._health_poll_spin.setValue(prefs.health_poll_interval_seconds)
+        prefs_form.addRow("Health Poll Interval:", self._health_poll_spin)
+
+        self._health_cooldown_spin = QDoubleSpinBox()
+        self._health_cooldown_spin.setRange(0.0, 86400.0)
+        self._health_cooldown_spin.setDecimals(1)
+        self._health_cooldown_spin.setSingleStep(30.0)
+        self._health_cooldown_spin.setSuffix(" s")
+        self._health_cooldown_spin.setToolTip(
+            "Minimum cooldown before repeating identical health alerts "
+            "(severity escalations notify immediately)."
+        )
+        self._health_cooldown_spin.setValue(prefs.health_alert_cooldown_seconds)
+        prefs_form.addRow("Health Alert Cooldown:", self._health_cooldown_spin)
+
         apply_row = QHBoxLayout()
         apply_row.addStretch(1)
         self._apply_button = QPushButton("Apply Preferences")
@@ -163,6 +222,7 @@ class SettingsPage(QWidget):
         self._desktop_input_label = QLabel("—")
         self._clipboard_read_label = QLabel("-")
         self._cloud_sensitive_label = QLabel("-")
+        self._health_defaults_label = QLabel("-")
         self._approved_dirs_list = QListWidget()
         self._approved_dirs_list.setMaximumHeight(96)
 
@@ -174,10 +234,29 @@ class SettingsPage(QWidget):
         runtime_form.addRow("Desktop Input Policy:", self._desktop_input_label)
         runtime_form.addRow("Clipboard Read Policy:", self._clipboard_read_label)
         runtime_form.addRow("Cloud Sensitive Data:", self._cloud_sensitive_label)
+        runtime_form.addRow("Health Monitor Defaults:", self._health_defaults_label)
         runtime_form.addRow("Approved Directories:", self._approved_dirs_list)
 
         layout.addWidget(runtime_card)
         layout.addStretch(1)
+
+    @property
+    def health_poll_interval_seconds(self) -> float:
+        """Return the currently selected health polling interval in seconds."""
+        return float(self._health_poll_spin.value())
+
+    @property
+    def health_alert_cooldown_seconds(self) -> float:
+        """Return the currently selected health alert cooldown in seconds."""
+        return float(self._health_cooldown_spin.value())
+
+    def set_health_poll_interval_seconds(self, seconds: float) -> None:
+        """Set the health polling interval spinbox value without emitting signals."""
+        self._health_poll_spin.setValue(min(3600.0, max(0.0, float(seconds))))
+
+    def set_health_alert_cooldown_seconds(self, seconds: float) -> None:
+        """Set the health alert cooldown spinbox value without emitting signals."""
+        self._health_cooldown_spin.setValue(min(86400.0, max(0.0, float(seconds))))
 
     def current_preferences(self) -> DesktopPreferences:
         """Build a DesktopPreferences snapshot from current form controls."""
@@ -186,6 +265,8 @@ class SettingsPage(QWidget):
             default_workspace_mode=str(self._mode_combo.currentData()),
             notifications_enabled=self._notifications_checkbox.isChecked(),
             minimize_to_tray=self._tray_checkbox.isChecked(),
+            health_poll_interval_seconds=float(self._health_poll_spin.value()),
+            health_alert_cooldown_seconds=float(self._health_cooldown_spin.value()),
         )
 
     def set_preferences(self, prefs: DesktopPreferences) -> None:
@@ -198,6 +279,8 @@ class SettingsPage(QWidget):
             self._mode_combo.setCurrentIndex(mode_idx)
         self._notifications_checkbox.setChecked(prefs.notifications_enabled)
         self._tray_checkbox.setChecked(prefs.minimize_to_tray)
+        self.set_health_poll_interval_seconds(prefs.health_poll_interval_seconds)
+        self.set_health_alert_cooldown_seconds(prefs.health_alert_cooldown_seconds)
 
     def sync_theme_mode(self, mode: ThemeMode) -> None:
         """Sync the theme selector without re-emitting preferences_applied."""
@@ -233,6 +316,10 @@ class SettingsPage(QWidget):
             "Allowed (explicit opt-in)"
             if settings.agent_allow_cloud_sensitive_data
             else "Blocked for cloud providers (local-only)"
+        )
+        self._health_defaults_label.setText(
+            f"Poll: {settings.health_poll_interval_seconds:.1f} s | "
+            f"Cooldown: {settings.health_alert_cooldown_seconds:.1f} s"
         )
         self._approved_dirs_list.clear()
         if not settings.agent_approved_directories:

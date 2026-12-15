@@ -6,12 +6,14 @@ native Qt widgets—no background image or glossy sweep overlays required.
 
 from __future__ import annotations
 
+import math
 import sys
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -29,11 +31,12 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from aura.core.auth import LocalAuthService
+from aura.core.auth import AuthResult, LocalAuthService
 
 
 class EyeToggleButton(QPushButton):
@@ -138,25 +141,50 @@ class CaptionButton(QPushButton):
 
 
 class RememberCheckBox(QCheckBox):
-    """Checkbox with a custom vector check mark instead of a solid filled square."""
+    """Checkbox with a custom vector check mark and DPI-safe width calculation."""
+
+    _BOX_X = 1.0
+    _BOX_SIZE = 18.0
+    _SPACING = 9.0
+    _RIGHT_PADDING = 16.0
 
     def __init__(self, text: str, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        font = QFont("Segoe UI")
+        font.setPixelSize(13)
+        self.setFont(font)
+        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.setStyleSheet(
             "QCheckBox {"
             " color: #CBD5E1; font-family: 'Segoe UI'; font-size: 13px;"
             " spacing: 9px; background: transparent;"
             "}"
         )
+        self.setMinimumSize(self.sizeHint())
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        fm = QFontMetrics(self.font())
+        label = self.text()
+        text_width = fm.horizontalAdvance(label) if label else 0
+        width = int(
+            math.ceil(
+                self._BOX_X + self._BOX_SIZE + self._SPACING + text_width + self._RIGHT_PADDING
+            )
+        )
+        height = max(24, fm.height() + 6)
+        return QSize(width, height)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return self.sizeHint()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        box_size = 18.0
-        box_x = 1.0
+        box_size = self._BOX_SIZE
+        box_x = self._BOX_X
         box_y = (self.height() - box_size) / 2.0
         box_rect = QRectF(box_x, box_y, box_size, box_size)
 
@@ -196,8 +224,13 @@ class RememberCheckBox(QCheckBox):
 
         label_text = self.text()
         if label_text:
-            text_left = box_x + box_size + 9.0
-            text_rect = QRectF(text_left, 0.0, max(0.0, self.width() - text_left), self.height())
+            text_left = box_x + box_size + self._SPACING
+            text_rect = QRectF(
+                text_left,
+                0.0,
+                max(0.0, self.width() - text_left),
+                float(self.height()),
+            )
             painter.setPen(QColor("#F8FAFC" if checked or hovered else "#CBD5E1"))
             painter.setFont(self.font())
             painter.drawText(
@@ -246,14 +279,117 @@ class AuraEmblemWidget(QWidget):
         painter.fillPath(prism, grad)
 
 
-class CreateAccountDialog(QDialog):
-    """Modal dialog for registering a local AURA AI account."""
+class RecoveryKeyDialog(QDialog):
+    """Modal dialog displaying a one-time Recovery Key with copy confirmation."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        email: str,
+        recovery_key: str,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._recovery_key = recovery_key
+        self.setWindowTitle("AURA AI — Save Your Recovery Key")
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.setStyleSheet(
+            "QDialog { background-color: #0D1424; color: #F8FAFC; }"
+            "QLabel { color: #CBD5E1; font-family: 'Segoe UI'; font-size: 13px; }"
+            "QLineEdit {"
+            " background-color: #121B2E; color: #38BDF8;"
+            " border: 1.5px solid #38BDF8; border-radius: 8px;"
+            " padding: 10px 12px; font-family: 'Consolas'; font-size: 15px; font-weight: 700;"
+            "}"
+            "QPushButton {"
+            " min-height: 36px; border-radius: 8px; padding: 0 14px;"
+            " font-family: 'Segoe UI'; font-size: 13px; font-weight: 600;"
+            "}"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("Save your one-time Recovery Key")
+        title.setStyleSheet("color: #F8FAFC; font-size: 18px; font-weight: 700;")
+        subtitle = QLabel(
+            f"Account: {email}\n"
+            "This Recovery Key is shown only once and is required if you ever need to reset "
+            "your password. Store it safely offline."
+        )
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color: #94A3B8; font-size: 12.5px;")
+
+        self.key_edit = QLineEdit(recovery_key, self)
+        self.key_edit.setReadOnly(True)
+
+        self.saved_check = RememberCheckBox("I have saved this recovery key securely", self)
+
+        btn_row = QHBoxLayout()
+        copy_btn = QPushButton("Copy Key", self)
+        copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_btn.setStyleSheet("background: #131D33; color: #CBD5E1; border: 1px solid #263554;")
+        copy_btn.clicked.connect(self._copy_key)
+
+        self.done_btn = QPushButton("Done", self)
+        self.done_btn.setEnabled(False)
+        self.done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.done_btn.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            " stop:0 #38BDF8, stop:1 #818CF8);"
+            " color: #05101F; border: none;"
+        )
+        self.done_btn.clicked.connect(self.accept)
+        self.saved_check.toggled.connect(self.done_btn.setEnabled)
+
+        btn_row.addWidget(copy_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.done_btn)
+
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addWidget(self.key_edit)
+        layout.addWidget(self.saved_check)
+        layout.addLayout(btn_row)
+
+    def _copy_key(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._recovery_key)
+
+
+class _GoogleOAuthWorker(QThread):
+    """Run Desktop Google OAuth 2.0 loopback flow off the GUI thread."""
+
+    finished_auth = Signal(object)
+
+    def __init__(self, auth_service: LocalAuthService, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._auth_service = auth_service
+
+    def run(self) -> None:
+        result = self._auth_service.authenticate_google()
+        self.finished_auth.emit(result)
+
+
+class CreateAccountDialog(QDialog):
+    """Modal dialog for creating a verified local AURA AI account."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        auth_service: LocalAuthService | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._auth_service = auth_service or LocalAuthService()
+        self._requires_owner = self._auth_service.has_accounts()
+        self._requires_otp = self._auth_service.smtp_configured()
+
         self.setWindowTitle("AURA AI — Create Local Account")
         self.setModal(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(430)
         self.setStyleSheet(
             "QDialog { background-color: #0D1424; color: #F8FAFC; }"
             "QLabel { color: #CBD5E1; font-family: 'Segoe UI'; font-size: 13px; }"
@@ -273,9 +409,22 @@ class CreateAccountDialog(QDialog):
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
 
-        title = QLabel("Create local account")
+        title = QLabel(
+            "Authorize additional account" if self._requires_owner else "Create owner account"
+        )
         title.setStyleSheet("color: #F8FAFC; font-size: 18px; font-weight: 700;")
-        subtitle = QLabel("Credentials are hashed locally with scrypt (min. 8 chars).")
+
+        if self._requires_owner:
+            sub_text = (
+                "Single-Owner protection is active. Enter the existing owner's password to "
+                "authorize another account. Email domain and MX records are verified."
+            )
+        else:
+            sub_text = (
+                "This first account becomes the device Owner. Your email domain (including MX "
+                "records) is validated and a one-time Recovery Key will be generated."
+            )
+        subtitle = QLabel(sub_text)
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet("color: #94A3B8; font-size: 12px;")
 
@@ -286,7 +435,7 @@ class CreateAccountDialog(QDialog):
         form.setSpacing(10)
 
         self.identifier_edit = QLineEdit(self)
-        self.identifier_edit.setPlaceholderText("Username or email")
+        self.identifier_edit.setPlaceholderText("name@gmail.com")
 
         self.password_edit = QLineEdit(self)
         self.password_edit.setPlaceholderText("At least 8 characters")
@@ -296,9 +445,32 @@ class CreateAccountDialog(QDialog):
         self.confirm_edit.setPlaceholderText("Repeat password")
         self.confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
 
-        form.addRow("Account", self.identifier_edit)
+        self.owner_password_edit = QLineEdit(self)
+        self.owner_password_edit.setPlaceholderText("Existing owner password")
+        self.owner_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+
+        self.otp_edit = QLineEdit(self)
+        self.otp_edit.setPlaceholderText("6-digit email verification code")
+
+        form.addRow("Email", self.identifier_edit)
         form.addRow("Password", self.password_edit)
         form.addRow("Confirm", self.confirm_edit)
+
+        if self._requires_owner:
+            form.addRow("Owner Password", self.owner_password_edit)
+
+        if self._requires_otp:
+            otp_row = QHBoxLayout()
+            otp_row.addWidget(self.otp_edit, stretch=1)
+            send_code_btn = QPushButton("Send Code", self)
+            send_code_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            send_code_btn.setStyleSheet(
+                "background: #131D33; color: #38BDF8; border: 1px solid #263554;"
+            )
+            send_code_btn.clicked.connect(self._send_otp)
+            otp_row.addWidget(send_code_btn)
+            form.addRow("Email OTP", otp_row)
+
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
@@ -322,16 +494,24 @@ class CreateAccountDialog(QDialog):
         btn_row.addWidget(create_btn)
         layout.addLayout(btn_row)
 
+    def _send_otp(self) -> None:
+        res = self._auth_service.send_email_otp(self.identifier_edit.text().strip(), "register")
+        if res.ok:
+            QMessageBox.information(self, "Verification code sent", res.message)
+        else:
+            QMessageBox.warning(self, "Email verification error", res.message)
+
     def _accept_if_valid(self) -> None:
         identifier = self.identifier_edit.text().strip()
         password = self.password_edit.text()
         confirm = self.confirm_edit.text()
 
-        if not identifier:
-            QMessageBox.warning(self, "Missing account", "Enter a username or email.")
+        valid_email, msg = self._auth_service.validate_email_address(identifier)
+        if not valid_email:
+            QMessageBox.warning(self, "Invalid email", msg)
             self.identifier_edit.setFocus()
             return
-        if len(password) < 8:
+        if len(password) < 8 or not password.strip():
             QMessageBox.warning(self, "Weak password", "Password must be at least 8 characters.")
             self.password_edit.setFocus()
             return
@@ -340,20 +520,50 @@ class CreateAccountDialog(QDialog):
             self.confirm_edit.clear()
             self.confirm_edit.setFocus()
             return
+        if self._requires_owner and not self.owner_password_edit.text():
+            QMessageBox.warning(
+                self,
+                "Owner authorization required",
+                "Enter the existing owner's password to create an additional account.",
+            )
+            self.owner_password_edit.setFocus()
+            return
+        if self._requires_otp and not self.otp_edit.text().strip():
+            QMessageBox.warning(
+                self,
+                "Verification required",
+                "Click 'Send Code' and enter the 6-digit code sent to your email.",
+            )
+            self.otp_edit.setFocus()
+            return
         self.accept()
 
-    def values(self) -> tuple[str, str]:
-        return self.identifier_edit.text().strip(), self.password_edit.text()
+    def values(self) -> tuple[str, str, str, str]:
+        return (
+            self.identifier_edit.text().strip(),
+            self.password_edit.text(),
+            self.owner_password_edit.text(),
+            self.otp_edit.text().strip(),
+        )
 
 
 class ResetPasswordDialog(QDialog):
-    """Modal dialog for resetting a local AURA AI account password."""
+    """Modal dialog requiring Recovery Key or Email OTP verification before password reset."""
 
-    def __init__(self, initial_identifier: str = "", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        initial_identifier: str = "",
+        parent: QWidget | None = None,
+        *,
+        auth_service: LocalAuthService | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("AURA AI — Reset Local Password")
+        self._auth_service = auth_service or LocalAuthService()
+        self._has_smtp = self._auth_service.smtp_configured()
+
+        self.setWindowTitle("AURA AI — Verified Password Reset")
         self.setModal(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(440)
         self.setStyleSheet(
             "QDialog { background-color: #0D1424; color: #F8FAFC; }"
             "QLabel { color: #CBD5E1; font-family: 'Segoe UI'; font-size: 13px; }"
@@ -373,9 +583,12 @@ class ResetPasswordDialog(QDialog):
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
 
-        title = QLabel("Reset local password")
+        title = QLabel("Verified password reset")
         title.setStyleSheet("color: #F8FAFC; font-size: 18px; font-weight: 700;")
-        subtitle = QLabel("Enter an existing account and a new password (min. 8 chars).")
+        subtitle = QLabel(
+            "Verification is mandatory. Enter your saved Recovery Key"
+            + (" or request a 6-digit Email OTP code." if self._has_smtp else ".")
+        )
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet("color: #94A3B8; font-size: 12px;")
 
@@ -386,9 +599,15 @@ class ResetPasswordDialog(QDialog):
         form.setSpacing(10)
 
         self.identifier_edit = QLineEdit(self)
-        self.identifier_edit.setPlaceholderText("Username or email")
+        self.identifier_edit.setPlaceholderText("Registered account email")
         if initial_identifier:
             self.identifier_edit.setText(initial_identifier)
+
+        self.recovery_key_edit = QLineEdit(self)
+        self.recovery_key_edit.setPlaceholderText("AURA-XXXX-XXXX-XXXX-XXXX")
+
+        self.otp_edit = QLineEdit(self)
+        self.otp_edit.setPlaceholderText("6-digit email OTP (optional if using key)")
 
         self.password_edit = QLineEdit(self)
         self.password_edit.setPlaceholderText("New password (at least 8 chars)")
@@ -398,7 +617,20 @@ class ResetPasswordDialog(QDialog):
         self.confirm_edit.setPlaceholderText("Confirm new password")
         self.confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
 
-        form.addRow("Account", self.identifier_edit)
+        form.addRow("Account Email", self.identifier_edit)
+        form.addRow("Recovery Key", self.recovery_key_edit)
+        if self._has_smtp:
+            otp_row = QHBoxLayout()
+            otp_row.addWidget(self.otp_edit, stretch=1)
+            send_btn = QPushButton("Send Code", self)
+            send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            send_btn.setStyleSheet(
+                "background: #131D33; color: #38BDF8; border: 1px solid #263554;"
+            )
+            send_btn.clicked.connect(self._send_reset_otp)
+            otp_row.addWidget(send_btn)
+            form.addRow("Email OTP", otp_row)
+
         form.addRow("New Password", self.password_edit)
         form.addRow("Confirm", self.confirm_edit)
         layout.addLayout(form)
@@ -411,7 +643,7 @@ class ResetPasswordDialog(QDialog):
         cancel_btn.setStyleSheet("background: #131D33; color: #CBD5E1; border: 1px solid #263554;")
         cancel_btn.clicked.connect(self.reject)
 
-        save_btn = QPushButton("Update Password", self)
+        save_btn = QPushButton("Verify & Reset Password", self)
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.setStyleSheet(
             "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
@@ -424,16 +656,35 @@ class ResetPasswordDialog(QDialog):
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
 
+    def _send_reset_otp(self) -> None:
+        res = self._auth_service.send_email_otp(self.identifier_edit.text().strip(), "reset")
+        if res.ok:
+            QMessageBox.information(self, "Verification code sent", res.message)
+        else:
+            QMessageBox.warning(self, "Reset verification error", res.message)
+
     def _accept_if_valid(self) -> None:
         identifier = self.identifier_edit.text().strip()
+        recovery_key = self.recovery_key_edit.text().strip()
+        otp_code = self.otp_edit.text().strip()
         password = self.password_edit.text()
         confirm = self.confirm_edit.text()
 
         if not identifier:
-            QMessageBox.warning(self, "Missing account", "Enter your username or email.")
+            QMessageBox.warning(self, "Missing account", "Enter your registered account email.")
             self.identifier_edit.setFocus()
             return
-        if len(password) < 8:
+        if not recovery_key and not otp_code:
+            QMessageBox.warning(
+                self,
+                "Verification required",
+                "Enter your Recovery Key"
+                + (" or Email OTP code" if self._has_smtp else "")
+                + " before resetting the password.",
+            )
+            self.recovery_key_edit.setFocus()
+            return
+        if len(password) < 8 or not password.strip():
             QMessageBox.warning(
                 self, "Weak password", "New password must be at least 8 characters."
             )
@@ -446,8 +697,13 @@ class ResetPasswordDialog(QDialog):
             return
         self.accept()
 
-    def values(self) -> tuple[str, str]:
-        return self.identifier_edit.text().strip(), self.password_edit.text()
+    def values(self) -> tuple[str, str, str, str]:
+        return (
+            self.identifier_edit.text().strip(),
+            self.password_edit.text(),
+            self.recovery_key_edit.text().strip(),
+            self.otp_edit.text().strip(),
+        )
 
 
 class LoginCanvas(QWidget):
@@ -814,30 +1070,73 @@ class LoginCanvas(QWidget):
 
         self.login_requested.emit(email, password, self.remember_checkbox.isChecked())
 
+    def _resolve_auth_service(self) -> LocalAuthService:
+        window = self.window()
+        auth_service = getattr(window, "auth_service", None)
+        if isinstance(auth_service, LocalAuthService):
+            return auth_service
+        return LocalAuthService()
+
     def _google_sign_in(self) -> None:
-        QMessageBox.information(
-            self,
-            "Google sign-in",
-            "Google OAuth is not configured in this standalone UI. Add your OAuth client "
-            "and callback flow to enable it.",
-        )
+        auth_service = self._resolve_auth_service()
+        if not auth_service.google_oauth_configured():
+            QMessageBox.information(
+                self,
+                "Google Sign-In Setup Required",
+                "Real Google Sign-In uses OAuth 2.0 (PKCE) with your own Desktop Client ID.\n\n"
+                "To enable it:\n"
+                "1. Create a 'Desktop app' OAuth Client ID in Google Cloud Console.\n"
+                "2. Add AURA_GOOGLE_CLIENT_ID=<your-client-id> to your .env file.\n"
+                "3. Restart AURA AI and click 'Continue with Google' again.",
+            )
+            return
+
+        self.google_button.setEnabled(False)
+        self.google_button.setText("Waiting for Google in browser...")
+        worker = _GoogleOAuthWorker(auth_service, self)
+        self._google_worker = worker
+
+        def _on_google_done(result: object) -> None:
+            self.google_button.setEnabled(True)
+            self.google_button.setText("Continue with Google")
+            if not isinstance(result, AuthResult) or not result.ok:
+                msg = result.message if isinstance(result, AuthResult) else "Google Sign-In failed."
+                QMessageBox.warning(self, "Google Sign-In failed", msg)
+                return
+
+            if result.recovery_key:
+                parent_win = self.window() if isinstance(self.window(), QWidget) else self
+                RecoveryKeyDialog(result.username, result.recovery_key, parent=parent_win).exec()
+
+            if self.remember_checkbox.isChecked():
+                self.settings.setValue("remembered_email", result.username)
+            self.login_requested.emit(result.username, "", self.remember_checkbox.isChecked())
+
+        worker.finished_auth.connect(_on_google_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _forgot_password(self) -> None:
         window = self.window()
-        auth_service = getattr(window, "auth_service", None)
-        if not isinstance(auth_service, LocalAuthService):
-            auth_service = LocalAuthService()
+        auth_service = self._resolve_auth_service()
+        parent_win = window if isinstance(window, QWidget) else self
 
         current_id = self.email_edit.text().strip()
         dialog = ResetPasswordDialog(
             initial_identifier=current_id,
-            parent=window if isinstance(window, QWidget) else self,
+            parent=parent_win,
+            auth_service=auth_service,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        identifier, new_password = dialog.values()
-        result = auth_service.reset_password(identifier, new_password)
+        identifier, new_password, recovery_key, otp_code = dialog.values()
+        result = auth_service.reset_password(
+            identifier,
+            new_password,
+            recovery_key=recovery_key,
+            otp_code=otp_code,
+        )
         if not result.ok:
             QMessageBox.warning(self, "Reset failed", result.message)
             return
@@ -845,6 +1144,12 @@ class LoginCanvas(QWidget):
         self.email_edit.setText(result.username or identifier)
         self.password_edit.clear()
         self.password_edit.setFocus()
+        if result.recovery_key:
+            RecoveryKeyDialog(
+                result.username or identifier,
+                result.recovery_key,
+                parent=parent_win,
+            ).exec()
         QMessageBox.information(
             self,
             "Password updated",
@@ -854,16 +1159,20 @@ class LoginCanvas(QWidget):
 
     def _create_account(self) -> None:
         window = self.window()
-        auth_service = getattr(window, "auth_service", None)
-        if not isinstance(auth_service, LocalAuthService):
-            auth_service = LocalAuthService()
+        auth_service = self._resolve_auth_service()
+        parent_win = window if isinstance(window, QWidget) else self
 
-        dialog = CreateAccountDialog(window if isinstance(window, QWidget) else self)
+        dialog = CreateAccountDialog(parent=parent_win, auth_service=auth_service)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        identifier, password = dialog.values()
-        result = auth_service.register_user(identifier, password)
+        identifier, password, owner_password, otp_code = dialog.values()
+        result = auth_service.register_user(
+            identifier,
+            password,
+            owner_password=owner_password,
+            otp_code=otp_code,
+        )
         if not result.ok:
             QMessageBox.warning(self, "Registration failed", result.message)
             return
@@ -871,6 +1180,12 @@ class LoginCanvas(QWidget):
         self.email_edit.setText(result.username or identifier)
         self.password_edit.clear()
         self.password_edit.setFocus()
+        if result.recovery_key:
+            RecoveryKeyDialog(
+                result.username or identifier,
+                result.recovery_key,
+                parent=parent_win,
+            ).exec()
         QMessageBox.information(
             self,
             "Account created",

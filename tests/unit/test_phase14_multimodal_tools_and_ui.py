@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtWidgets import QApplication
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
 
 from aura.agent.policy import ApprovalDecision, ApprovalRequest
 from aura.core.application import Application
@@ -68,7 +69,7 @@ async def test_phase14c_application_registers_66_tools_and_executes_multimodal_t
     await app.start()
     try:
         names = {m.name for m in app.tool_registry.list_metadata()}
-        assert len(names) == 161
+        assert len(names) == EXPECTED_REGISTERED_TOOL_COUNT
         for expected in (
             "multimodal_analyze_image",
             "multimodal_analyze_screenshot",

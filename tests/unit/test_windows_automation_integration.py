@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
 
 from aura.agent import ApprovalDecision, ApprovalRequest, PolicyDecisionKind
 from aura.core.application import Application
@@ -69,7 +70,7 @@ async def test_application_registers_all_30_tools_with_policy_and_audit_trails(
 
     try:
         names = {meta.name for meta in app.tool_registry.list_metadata()}
-        assert len(names) == 161
+        assert len(names) == EXPECTED_REGISTERED_TOOL_COUNT
         assert {
             "search_files",
             "read_text_file",

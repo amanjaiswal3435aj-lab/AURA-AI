@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
 
 from aura.agent.policy import PolicyDecisionKind
 from aura.core.application import Application
@@ -111,7 +112,7 @@ async def test_test001_all_72_tools_enforce_strict_schemas_and_fail_closed_polic
     await app.start()
     try:
         specs = app.tool_registry.list_specs()
-        assert len(specs) == 161
+        assert len(specs) == EXPECTED_REGISTERED_TOOL_COUNT
 
         for spec in specs:
             schema = spec.input_schema

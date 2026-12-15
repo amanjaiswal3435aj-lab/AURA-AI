@@ -6,6 +6,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
@@ -88,10 +90,8 @@ def test_dashboards_populate_from_agent_runs_audit_history_and_conversation_memo
         assert _pump_until(qt_app, lambda: init_handle.is_done)
 
         # Automation dashboard reflects all 51 registered tools and approved directory.
-        assert window.automation_dashboard.tool_row_count == 161
+        assert window.automation_dashboard.tool_row_count == EXPECTED_REGISTERED_TOOL_COUNT
         assert window.automation_dashboard.approved_directory_count == 1
-        # Automation dashboard reflects all 51 registered tools and approved directory.
-        assert window.automation_dashboard.tool_row_count == 161
         assert window.automation_dashboard.approved_directory_count == 1
 
         # Memory dashboard shows seeded conversation and supports live search.

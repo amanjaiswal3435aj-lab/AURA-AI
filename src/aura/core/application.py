@@ -14,6 +14,12 @@ from aura.agent.policy import PolicyEngine
 from aura.ai.capabilities import ModelMetadata, ProviderCapabilities
 from aura.ai.manager import AIProviderManager
 from aura.ai.providers.ollama import OllamaProvider
+from aura.browser.deep_research import DeepWebResearchEngine
+from aura.browser.page_watcher import WebPageWatcherService
+from aura.browser.persistent_workflows import (
+    PersistentBrowserWorkflowEngine,
+    PersistentProfileStore,
+)
 from aura.browser.session_manager import BrowserSessionManager
 from aura.conversation.engine import ConversationEngine
 from aura.core.config import Settings, get_settings
@@ -57,6 +63,8 @@ from aura.tools.privacy_security import create_privacy_security_tools
 from aura.tools.proactive import create_proactive_tools
 from aura.tools.productivity import create_productivity_tools
 from aura.tools.registry import ToolRegistry
+from aura.tools.section5_automation_tools import create_section5_automation_tools
+from aura.tools.section6_browser_tools import create_section6_browser_tools
 from aura.tools.self_healing import (
     create_self_healing_pass1_tools,
     create_self_healing_pass2_tools,
@@ -230,6 +238,26 @@ class Application:
         # Isolated Browser Session Manager stays lazy until an authorized web tool runs.
         self._browser_manager = BrowserSessionManager(settings.to_browser_config())
         self._services.register_instance(BrowserSessionManager, self._browser_manager)
+        browser_cfg = settings.to_browser_config()
+        self._deep_research_engine = DeepWebResearchEngine(browser_cfg)
+        self._services.register_instance(DeepWebResearchEngine, self._deep_research_engine)
+        self._persistent_profile_store = PersistentProfileStore(
+            settings.data_dir / "browser_profiles"
+        )
+        self._persistent_workflow_engine = PersistentBrowserWorkflowEngine(
+            browser_cfg,
+            self._persistent_profile_store,
+            allowed_export_roots=settings.agent_approved_directories,
+        )
+        self._services.register_instance(
+            PersistentBrowserWorkflowEngine,
+            self._persistent_workflow_engine,
+        )
+        self._web_page_watcher = WebPageWatcherService(
+            browser_cfg,
+            settings.data_dir / "web_watchers.db",
+        )
+        self._services.register_instance(WebPageWatcherService, self._web_page_watcher)
         self._component_service_keys.add(BrowserSessionManager)
 
         self._lifecycle.register(self._browser_manager)
@@ -368,9 +396,24 @@ class Application:
             approved_directories=settings.agent_approved_directories,
         ):
             self._tool_registry.register(tool)
+        for tool in create_section6_browser_tools(
+            browser_cfg,
+            approved_directories=settings.agent_approved_directories,
+            profiles_root=settings.data_dir / "browser_profiles",
+            watcher_db_path=settings.data_dir / "web_watchers.db",
+            research_engine=self._deep_research_engine,
+            workflow_engine=self._persistent_workflow_engine,
+            watcher_service=self._web_page_watcher,
+        ):
+            self._tool_registry.register(tool)
         for tool in create_knowledge_tools(self._knowledge_service):
             self._tool_registry.register(tool)
         for tool in create_memory_tools(self._memory_service):
+            self._tool_registry.register(tool)
+        for tool in create_section5_automation_tools(
+            settings.agent_approved_directories,
+            chart_output_dir=settings.data_dir / "sandbox_charts",
+        ):
             self._tool_registry.register(tool)
         self._services.register_instance(ToolRegistry, self._tool_registry)
 

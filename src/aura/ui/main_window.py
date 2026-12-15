@@ -1,17 +1,22 @@
 """Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
 
+import json
+import logging
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -22,6 +27,10 @@ from PySide6.QtWidgets import (
 from aura.agent.audit import AuditRecord
 from aura.agent.engine import AgentExecutionResult, AgentProgressEvent
 from aura.agent.policy import ApprovalRequest, ExecutionLimits
+from aura.automation.health_guard import HealthReport, SystemMetricsSnapshot
+from aura.automation.os_control import ClipboardTransformMode
+from aura.automation.ui_bridge import AutomationUiCoordinator
+from aura.browser.page_watcher import WatchCheckResult, WebPageWatcherService
 from aura.conversation.contracts import (
     ConversationMessage,
     ConversationRecord,
@@ -29,6 +38,8 @@ from aura.conversation.contracts import (
 )
 from aura.conversation.engine import ConversationStreamEvent
 from aura.core.config import Settings
+from aura.multimodal.ui_bridge import MultimodalUiCoordinator, MultimodalUiState
+from aura.multimodal.voice_vision import CaptureMode, RegionBox, ScreenContextSnapshot
 from aura.tools.contracts import ToolExecutionStatus, ToolMetadata
 from aura.ui.approval_bridge import DesktopApprovalBridge
 from aura.ui.bridge import AsyncBackendBridge, AsyncTaskHandle, ProgressEmitter
@@ -39,10 +50,13 @@ from aura.ui.controllers import (
     WorkflowController,
 )
 from aura.ui.theme import ThemeManager, ThemeMode
+from aura.ui.theme_palette import build_unified_qss
 from aura.ui.tray import SystemTrayController, create_default_aura_icon
 from aura.ui.widgets.approval_dialog import ApprovalDialog
 from aura.ui.widgets.automation_dashboard import AutomationDashboardView
 from aura.ui.widgets.chat_workspace import ChatWorkspace
+from aura.ui.widgets.command_palette import CommandEntry, CommandPaletteDialog
+from aura.ui.widgets.conversation_branches import ConversationBranchStore
 from aura.ui.widgets.integrations_view import IntegrationsView
 from aura.ui.widgets.knowledge_dashboard import KnowledgeDashboardView
 from aura.ui.widgets.memory_dashboard import MemoryDashboardView
@@ -65,6 +79,8 @@ from aura.ui.widgets.settings_page import (
     save_desktop_preferences,
 )
 from aura.ui.widgets.sidebar import ConversationSidebar
+from aura.ui.widgets.slash_commands import PromptTemplateStore
+from aura.ui.widgets.system_tray import AuraSystemTrayController, QuickAskOverlay
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
 from aura.ui.widgets.vision_view import VisionView
@@ -103,6 +119,9 @@ class MainWindow(QMainWindow):
         theme_manager: ThemeManager | None = None,
         approval_bridge: DesktopApprovalBridge | None = None,
         enable_tray: bool = False,
+        health_poll_interval_ms: int | None = None,
+        health_alert_cooldown_seconds: float | None = None,
+        enable_health_polling: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -115,6 +134,60 @@ class MainWindow(QMainWindow):
         )
         self._preferences_path: Path | None = None
         self._enable_tray = enable_tray
+        app_obj = getattr(bridge, "application", None)
+        app_settings = getattr(app_obj, "settings", None)
+        if health_poll_interval_ms is not None:
+            if health_poll_interval_ms < 0:
+                raise ValueError("health_poll_interval_ms must be non-negative.")
+            self._health_poll_interval_ms = int(health_poll_interval_ms)
+        elif app_settings is not None and hasattr(app_settings, "health_poll_interval_seconds"):
+            self._health_poll_interval_ms = int(
+                float(app_settings.health_poll_interval_seconds) * 1000
+            )
+        else:
+            self._health_poll_interval_ms = 60_000
+        if health_alert_cooldown_seconds is not None:
+            if health_alert_cooldown_seconds < 0.0:
+                raise ValueError("health_alert_cooldown_seconds must be non-negative.")
+            self._health_alert_cooldown_seconds = float(health_alert_cooldown_seconds)
+        elif app_settings is not None and hasattr(app_settings, "health_alert_cooldown_seconds"):
+            self._health_alert_cooldown_seconds = float(app_settings.health_alert_cooldown_seconds)
+        else:
+            self._health_alert_cooldown_seconds = 300.0
+        if enable_health_polling is not None:
+            self._enable_health_polling = bool(enable_health_polling)
+        else:
+            env_name = getattr(app_settings, "environment", None)
+            self._enable_health_polling = (
+                self._health_poll_interval_ms > 0 and env_name != "testing"
+            )
+        raw_watcher_interval = getattr(app_settings, "web_watcher_poll_interval_seconds", 60.0)
+        try:
+            watcher_interval_sec = max(0.0, float(raw_watcher_interval))
+        except TypeError, ValueError:
+            watcher_interval_sec = 60.0
+        self._web_watcher_poll_interval_ms = int(watcher_interval_sec * 1000)
+        self._web_watcher_paused = False
+        self._web_watcher_in_flight = False
+        self._web_watcher_task_handle: Any = None
+        self._web_watcher_alert_sink: Callable[[str, str, bool], None] | None = None
+        self._web_watcher_last_results: tuple[WatchCheckResult, ...] = ()
+        self._section7_runner: Any = None
+        self._follow_up_tracker: Any = None
+        self._hybrid_router: Any = None
+        self._mcp_registry: Any = None
+        self._messaging_bridge: Any = None
+        self._notes_connector: Any = None
+        self._mail_client: Any = None
+        self._telegram_transport: Any = None
+        self._preferences = DesktopPreferences(
+            theme_mode=self._preferences.theme_mode,
+            default_workspace_mode=self._preferences.default_workspace_mode,
+            notifications_enabled=self._preferences.notifications_enabled,
+            minimize_to_tray=self._preferences.minimize_to_tray,
+            health_poll_interval_seconds=self._health_poll_interval_ms / 1000.0,
+            health_alert_cooldown_seconds=self._health_alert_cooldown_seconds,
+        )
         self._force_closing = False
 
         self._active_conversation_id: UUID | None = None
@@ -363,6 +436,8 @@ class MainWindow(QMainWindow):
         self._sidebar.new_conversation_requested.connect(self.create_new_conversation)
         self._sidebar.conversation_selected.connect(self.load_conversation)
         self._sidebar.delete_conversation_requested.connect(self.delete_conversation)
+        self._sidebar.conversation_renamed.connect(self._on_sidebar_conversation_renamed)
+        self._sidebar.conversation_meta_changed.connect(self._on_sidebar_conversation_meta_changed)
         self._sidebar.search_requested.connect(self.search_conversations)
 
         self._chat_workspace.send_requested.connect(self._on_send_requested)
@@ -398,6 +473,10 @@ class MainWindow(QMainWindow):
         self._knowledge_dashboard.refresh_requested.connect(self.refresh_knowledge_dashboard)
         self._connect_workflow_signals()
         self._integrations_view.refresh_requested.connect(self.refresh_integrations_view)
+        self._integrations_view.router_cloud_toggled.connect(self._on_section8_router_cloud_toggled)
+        self._integrations_view.allow_sender_requested.connect(
+            self._on_section8_allow_sender_requested
+        )
         self._integrations_view.connect_requested.connect(self.connect_integration)
         self._integrations_view.disconnect_requested.connect(self.disconnect_integration)
         self._vision_view.refresh_requested.connect(self.refresh_vision_view)
@@ -432,6 +511,18 @@ class MainWindow(QMainWindow):
         self._tray.new_chat_requested.connect(self._tray_new_chat)
         self._tray.toggle_theme_requested.connect(self._on_toggle_theme)
         self._tray.quit_requested.connect(self.force_quit)
+
+        self._init_prompt_templates()
+        self._init_conversation_branches()
+        self._init_system_tray_and_quick_ask()
+        self._setup_command_palette_shortcut()
+        self._sync_theme_to_widgets()
+        if hasattr(self._sidebar, "attach_file_requested"):
+            self._sidebar.attach_file_requested.connect(self._chat_workspace.open_attachment_dialog)
+        if hasattr(self._chat_workspace, "run_in_sandbox_requested"):
+            self._chat_workspace.run_in_sandbox_requested.connect(
+                self._on_run_code_in_sandbox_requested
+            )
 
     def set_page(self, page_key: str, widget: QWidget) -> None:
         """Replace a navigation page widget cleanly by key."""
@@ -483,9 +574,12 @@ class MainWindow(QMainWindow):
             default_workspace_mode=self._preferences.default_workspace_mode,
             notifications_enabled=self._preferences.notifications_enabled,
             minimize_to_tray=self._preferences.minimize_to_tray,
+            health_poll_interval_seconds=self._preferences.health_poll_interval_seconds,
+            health_alert_cooldown_seconds=self._preferences.health_alert_cooldown_seconds,
         )
         self._persist_preferences(self._preferences)
         self.statusBar().showMessage(f"Switched to {new_mode.value} theme", 3000)
+        self._sync_theme_to_widgets()
 
     def _persist_preferences(self, prefs: DesktopPreferences) -> None:
         if self._preferences_path is None:
@@ -501,7 +595,19 @@ class MainWindow(QMainWindow):
         self._model_bar.set_theme_label(prefs.theme_mode.value)
         self._chat_workspace.set_mode(prefs.default_workspace_mode)
         self._notification_manager.set_enabled(prefs.notifications_enabled)
+        if hasattr(self, "_automation_coordinator"):
+            self.set_health_alert_cooldown(prefs.health_alert_cooldown_seconds)
+        if hasattr(self, "_health_poll_timer"):
+            interval_ms = int(round(max(0.0, prefs.health_poll_interval_seconds) * 1000.0))
+            self.set_health_poll_interval(interval_ms)
+            if (
+                interval_ms > 0
+                and self._enable_health_polling
+                and not self._health_poll_timer.isActive()
+            ):
+                self.start_health_polling(interval_ms)
         self._settings_page.set_preferences(prefs)
+        self._sync_theme_to_widgets()
 
     def _apply_preferences(self, prefs: object) -> None:
         if not isinstance(prefs, DesktopPreferences):
@@ -1134,6 +1240,15 @@ class MainWindow(QMainWindow):
         self._chat_workspace.set_conversation_title(conv.title or "Untitled conversation")
         self._chat_workspace.set_messages(history)
 
+    def _on_sidebar_conversation_renamed(self, conversation_id: object, new_title: str) -> None:
+        if isinstance(conversation_id, UUID) and conversation_id == self._active_conversation_id:
+            self._chat_workspace.set_conversation_title(new_title)
+        self.statusBar().showMessage(f"Renamed conversation to '{new_title}'", 3000)
+
+    def _on_sidebar_conversation_meta_changed(self, conversation_id: object) -> None:
+        del conversation_id
+        self.statusBar().showMessage("Updated conversation settings", 2500)
+
     def delete_conversation(self, conversation_id: UUID) -> AsyncTaskHandle:
         """Delete a persisted conversation and refresh the sidebar."""
 
@@ -1658,6 +1773,7 @@ class MainWindow(QMainWindow):
             )
 
         def _on_progress_event(event: object) -> None:
+            self._record_agent_tool_card(event)
             if isinstance(event, AgentProgressEvent):
                 self.statusBar().showMessage(f"Agent [{event.status.value}]: {event.message}")
                 self.agent_progress_received.emit(event)
@@ -1891,6 +2007,19 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.stop_health_polling()
+        self.stop_web_watcher_polling()
+        self._section7_runner = None
+        self._follow_up_tracker = None
+        self._hybrid_router = None
+        self._mcp_registry = None
+        self._messaging_bridge = None
+        self._notes_connector = None
+        self._mail_client = None
+        self._telegram_transport = None
+        tray = getattr(self, "_system_tray", None)
+        if tray is not None:
+            tray.cleanup()
         """Shut down cleanly whenever the main window is closed."""
 
         self.cancel_active_task()
@@ -1984,3 +2113,1013 @@ class MainWindow(QMainWindow):
         return self._proactive_controller.update_notification(
             notification_id, operation, snooze_minutes
         )
+
+    def attach_section7_runner(self, runner: Any, tracker: Any | None = None) -> None:
+        """Attach a Section 7 runner and optional follow-up tracker to MainWindow."""
+        self._section7_runner = runner
+        if tracker is not None:
+            self._follow_up_tracker = tracker
+
+    def ingest_follow_up_commitments(self, text: str, *, source: str = "chat") -> list[Any]:
+        """Extract and persist follow-up commitments when a tracker is attached."""
+        if self._follow_up_tracker is None:
+            return []
+        return list(self._follow_up_tracker.ingest_text(text, source=source))
+
+    def collect_follow_up_nudges(self, *, lead_hours: int = 24) -> list[Any]:
+        """Collect due follow-up nudges and surface them via status/notifications."""
+        if self._follow_up_tracker is None:
+            return []
+        from datetime import timedelta
+
+        nudges = list(
+            self._follow_up_tracker.collect_due_nudges(lead_window=timedelta(hours=lead_hours))
+        )
+        for nudge in nudges:
+            self._on_automation_status_message(nudge.message)
+        return nudges
+
+    async def dispatch_section7_event_async(
+        self,
+        event: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+        ingest_text: str | None = None,
+        ingest_source: str = "chat",
+    ) -> Any:
+        """Dispatch an event through the attached ProactiveSection7Runner."""
+        if self._section7_runner is None:
+            return None
+        report = await self._section7_runner.dispatch_event(
+            event,
+            context=context,
+            ingest_text=ingest_text,
+            ingest_source=ingest_source,
+        )
+        for nudge in report.nudges:
+            self._on_automation_status_message(nudge.message)
+        return report
+
+    def attach_section8_ecosystem(
+        self,
+        *,
+        router: Any = None,
+        mcp_registry: Any = None,
+        messaging_bridge: Any = None,
+        notes_connector: Any = None,
+        mail_client: Any = None,
+        telegram_transport: Any = None,
+    ) -> None:
+        """Attach Section 8 router, MCP registry, bridges, and transports to MainWindow."""
+        if router is not None:
+            self._hybrid_router = router
+        if mcp_registry is not None:
+            self._mcp_registry = mcp_registry
+        if messaging_bridge is not None:
+            self._messaging_bridge = messaging_bridge
+        if notes_connector is not None:
+            self._notes_connector = notes_connector
+        if mail_client is not None:
+            self._mail_client = mail_client
+        if telegram_transport is not None:
+            self._telegram_transport = telegram_transport
+        self._refresh_section8_integrations_view()
+
+    def sync_notes_vault(self, vault_dir: Path, *, target: str = "obsidian") -> list[Any]:
+        """Synchronize a local Markdown/Obsidian directory via NotesKnowledgeSyncConnector."""
+        if self._notes_connector is None:
+            return []
+        return list(self._notes_connector.sync_vault_directory(vault_dir, target=target))
+
+    async def fetch_and_triage_unread_mail_async(
+        self,
+        *,
+        limit: int = 10,
+    ) -> dict[str, list[Any]]:
+        """Fetch unread IMAP messages and triage them into urgent and normal lists."""
+        if self._mail_client is None:
+            return {"urgent": [], "normal": []}
+        from aura.integrations.calendar_email import ProductivityMailCalendarBridge
+
+        messages = await self._mail_client.fetch_unread_messages(limit=limit)
+        return ProductivityMailCalendarBridge().triage_inbox(messages)
+
+    async def poll_telegram_updates_async(self) -> list[Any]:
+        """Poll Telegram Bot updates and route authorized messages through the bridge."""
+        if self._telegram_transport is None or self._messaging_bridge is None:
+            return []
+        results = await self._telegram_transport.poll_once(self._messaging_bridge)
+        for item in results:
+            if item.authorized:
+                self._on_automation_status_message(item.response_text)
+        return list(results)
+
+    async def close_section8_transports_async(self) -> None:
+        """Close active Section 8 external transports such as stdio MCP servers."""
+        if self._mcp_registry is not None:
+            await self._mcp_registry.close_all()
+
+    def _refresh_section8_integrations_view(self) -> None:
+        """Push current Section 8 router, MCP, and bridge state to IntegrationsView."""
+        self._integrations_view.set_section8_state(
+            router=self._hybrid_router,
+            mcp_registry=self._mcp_registry,
+            messaging_bridge=self._messaging_bridge,
+        )
+
+    def _on_section8_router_cloud_toggled(self, enabled: bool) -> None:
+        """Update HybridModelRouter cloud escalation setting from IntegrationsView."""
+        if self._hybrid_router is not None:
+            self._hybrid_router.cloud_enabled = bool(enabled)
+        self._refresh_section8_integrations_view()
+
+    def _on_section8_allow_sender_requested(self, platform: str, sender_id: str) -> None:
+        """Authorize a remote messaging sender from IntegrationsView controls."""
+        sender = sender_id.strip()
+        if self._messaging_bridge is None or not sender:
+            return
+        from aura.integrations.messaging_bridge import MessagingPlatform
+
+        try:
+            plat = MessagingPlatform(platform.strip().lower())
+        except ValueError:
+            return
+        self._messaging_bridge.allow_sender(plat, sender)
+        self._refresh_section8_integrations_view()
+
+    def route_model_prompt(
+        self,
+        prompt: str,
+        *,
+        is_online: bool = True,
+        require_local_only: bool = False,
+        force_cloud: bool = False,
+        context: dict[str, Any] | None = None,
+    ) -> Any:
+        """Evaluate local vs. cloud routing for a prompt via HybridModelRouter."""
+        if self._hybrid_router is None:
+            return None
+        return self._hybrid_router.decide(
+            prompt,
+            is_online=is_online,
+            require_local_only=require_local_only,
+            force_cloud=force_cloud,
+            context=context,
+        )
+
+    def discover_mcp_tools(self, server_name: str | None = None) -> list[Any]:
+        """Discover MCP tools across attached servers."""
+        if self._mcp_registry is None:
+            return []
+        return list(self._mcp_registry.discover_tools(server_name))
+
+    async def handle_remote_bot_message_async(self, message: Any) -> Any:
+        """Dispatch an incoming bot message through RemoteMessagingBridge."""
+        if self._messaging_bridge is None:
+            return None
+        result = await self._messaging_bridge.handle_message(message)
+        if result.authorized:
+            self._on_automation_status_message(result.response_text)
+        return result
+
+    def _setup_command_palette_shortcut(self) -> None:
+        self._command_palette_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._command_palette_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._command_palette_shortcut.activated.connect(self.open_command_palette)
+        self._canvas_toggle_shortcut = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
+        self._canvas_toggle_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._canvas_toggle_shortcut.activated.connect(self.toggle_canvas_pane)
+        self._quick_ask_shortcut = QShortcut(QKeySequence("Alt+Space"), self)
+        self._quick_ask_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._quick_ask_shortcut.activated.connect(self.toggle_quick_ask_overlay)
+
+    def _collect_command_palette_entries(self) -> list[CommandEntry]:
+        entries: list[CommandEntry] = [
+            CommandEntry(
+                entry_id="action:new_chat",
+                title="New Conversation",
+                category="Action",
+                subtitle="Start a fresh chat thread",
+                keywords="create chat new thread",
+                callback=lambda: (self.select_page("chat"), self.create_new_conversation()),
+            ),
+            CommandEntry(
+                entry_id="action:toggle_theme",
+                title="Toggle Light / Dark Theme",
+                category="Action",
+                subtitle="Switch desktop appearance",
+                keywords="dark light theme appearance color",
+                callback=self._on_toggle_theme,
+            ),
+            CommandEntry(
+                entry_id="action:refresh_models",
+                title="Refresh AI Models",
+                category="Action",
+                subtitle="Reload available local and online providers",
+                keywords="models ollama provider reload",
+                callback=lambda: self.refresh_models(refresh=True),
+            ),
+            CommandEntry(
+                entry_id="action:quick_ask",
+                title="Open Quick-Ask Overlay (Alt+Space)",
+                category="Action",
+                subtitle="Launch the floating quick-ask prompt bar",
+                keywords="quick ask overlay alt space spotlight floating prompt",
+                callback=self.open_quick_ask_overlay,
+            ),
+            CommandEntry(
+                entry_id="action:minimize_to_tray",
+                title="Minimize AURA to System Tray",
+                category="Action",
+                subtitle="Hide main window to the Windows system tray",
+                keywords="system tray minimize hide background",
+                callback=self.minimize_to_tray,
+            ),
+            CommandEntry(
+                entry_id="action:edit_last_message",
+                title="Edit & Branch Last Message",
+                category="Action",
+                subtitle="Edit the latest prompt in-place and fork a new branch",
+                keywords="edit branch fork message prompt history",
+                callback=self.edit_last_user_message,
+            ),
+            CommandEntry(
+                entry_id="action:cycle_branch",
+                title="Switch Conversation Branch",
+                category="Action",
+                subtitle="Switch between alternate branches on the active conversation",
+                keywords="branch switch alternate fork history 1/2",
+                callback=self.switch_active_conversation_branch,
+            ),
+            CommandEntry(
+                entry_id="action:toggle_canvas",
+                title="Toggle Canvas Split-Pane Editor",
+                category="Action",
+                subtitle="Open or hide the side-by-side Markdown/code editor (Ctrl+Shift+E)",
+                keywords="canvas split pane editor markdown code preview draft",
+                callback=self.toggle_canvas_pane,
+            ),
+            CommandEntry(
+                entry_id="action:prompt_templates",
+                title="Prompt Templates & Slash Commands",
+                category="Action",
+                subtitle="Browse, insert, or create /summarize, /code, /plan prompts",
+                keywords="slash command prompt template library summarize code plan research",
+                callback=lambda: (
+                    self.select_page("chat"),
+                    self._chat_workspace.open_prompt_template_library(),
+                ),
+            ),
+            CommandEntry(
+                entry_id="action:focus_search",
+                title="Search Conversations",
+                category="Action",
+                subtitle="Jump to sidebar message search",
+                keywords="find search filter messages",
+                callback=self._focus_sidebar_search,
+            ),
+            CommandEntry(
+                entry_id="action:cancel_task",
+                title="Cancel Active Generation / Task",
+                category="Action",
+                subtitle="Stop currently running response or agent run",
+                keywords="stop abort cancel stream",
+                callback=self.cancel_active_task,
+            ),
+        ]
+
+        # Dynamically list registered workspace pages
+        nav_list = getattr(self, "_nav_list", None)
+        page_keys = getattr(self, "_page_keys", None)
+        if nav_list is not None and isinstance(page_keys, (list, tuple)):
+            for idx, page_key in enumerate(page_keys):
+                item = nav_list.item(idx) if idx < nav_list.count() else None
+                label = item.text() if item is not None else str(page_key).title()
+                entries.append(
+                    CommandEntry(
+                        entry_id=f"page:{page_key}",
+                        title=f"Go to {label}",
+                        category="Page",
+                        subtitle=f"Open {label} workspace",
+                        keywords=f"navigate open view {page_key} {label}",
+                        callback=lambda key=str(page_key): self.select_page(key),
+                    )
+                )
+        else:
+            pages = getattr(self, "_pages", {})
+            if isinstance(pages, dict):
+                for page_key in pages:
+                    label = str(page_key).replace("_", " ").title()
+                    entries.append(
+                        CommandEntry(
+                            entry_id=f"page:{page_key}",
+                            title=f"Go to {label}",
+                            category="Page",
+                            subtitle=f"Open {label} workspace",
+                            keywords=f"navigate open view {page_key} {label}",
+                            callback=lambda key=str(page_key): self.select_page(key),
+                        )
+                    )
+
+        # List projects from sidebar
+        projects = getattr(self._sidebar, "_projects", [])
+        if isinstance(projects, list) and projects:
+            entries.append(
+                CommandEntry(
+                    entry_id="project:__all__",
+                    title="Filter: All Projects",
+                    category="Project",
+                    subtitle="Show conversations across every project",
+                    keywords="project filter reset all",
+                    callback=lambda: self._select_sidebar_project(""),
+                )
+            )
+            for proj in projects:
+                entries.append(
+                    CommandEntry(
+                        entry_id=f"project:{proj}",
+                        title=f"Filter Project: {proj}",
+                        category="Project",
+                        subtitle="Scope sidebar to this project",
+                        keywords=f"project folder {proj}",
+                        callback=lambda name=str(proj): self._select_sidebar_project(name),
+                    )
+                )
+
+        # List conversations from sidebar
+        ordered_ids = getattr(self._sidebar, "_ordered_ids", [])
+        conversations = getattr(self._sidebar, "_conversations", {})
+        meta_by_id = getattr(self._sidebar, "_meta_by_id", {})
+        if isinstance(ordered_ids, list) and isinstance(conversations, dict):
+            for cid in ordered_ids:
+                conv = conversations.get(cid)
+                if conv is None:
+                    continue
+                title = (getattr(conv, "title", None) or "Untitled conversation").strip()
+                meta = meta_by_id.get(cid) if isinstance(meta_by_id, dict) else None
+                project_name = getattr(meta, "project", "") if meta is not None else ""
+                subtitle = f"Project: {project_name}" if project_name else "Open conversation"
+                entries.append(
+                    CommandEntry(
+                        entry_id=f"conv:{cid}",
+                        title=title,
+                        category="Chat",
+                        subtitle=subtitle,
+                        keywords=f"chat conversation thread {title} {project_name}",
+                        callback=lambda target=cid: (
+                            self.select_page("chat"),
+                            self.load_conversation(target),
+                        ),
+                    )
+                )
+
+        return entries
+
+    def _focus_sidebar_search(self) -> None:
+        self.select_page("chat")
+        search_input = getattr(self._sidebar, "_search_input", None)
+        if search_input is not None:
+            search_input.setFocus()
+            search_input.selectAll()
+
+    def _select_sidebar_project(self, project_name: str) -> None:
+        self.select_page("chat")
+        if hasattr(self._sidebar, "select_project"):
+            self._sidebar.select_project(project_name)
+
+    def build_command_palette(self) -> CommandPaletteDialog:
+        """Build a populated Command Palette dialog without blocking on exec()."""
+        return CommandPaletteDialog(
+            self._collect_command_palette_entries(),
+            parent=self,
+            is_dark=self._is_dark_theme_active(),
+        )
+
+    def open_command_palette(self) -> int:
+        """Open the Ctrl+K Command Palette modal dialog."""
+        dialog = self.build_command_palette()
+        return dialog.exec()
+
+    def _record_agent_tool_card(self, event: object) -> None:
+        tool_name = getattr(event, "tool_name", None)
+        if not tool_name:
+            return
+        status = str(getattr(event, "status", None) or getattr(event, "stage", "RUNNING"))
+        inputs = getattr(event, "arguments", None) or getattr(event, "inputs", None)
+        output = getattr(event, "output", None) or getattr(event, "message", None)
+        latency_ms = getattr(event, "latency_ms", None) or getattr(event, "duration_ms", None)
+        permission_tier = str(getattr(event, "permission_tier", "[Auto]"))
+        self._chat_workspace.add_tool_card(
+            str(tool_name),
+            inputs=inputs,
+            output=output,
+            latency_ms=float(latency_ms) if isinstance(latency_ms, (int, float)) else None,
+            status=status,
+            permission_tier=permission_tier,
+        )
+
+    def _on_run_code_in_sandbox_requested(self, language: str, code: str) -> None:
+        reply = QMessageBox.question(
+            self,
+            "[Ask First] Run Code in Sandbox",
+            f"Run this {language} snippet through Agent (Tools) mode?\n\n"
+            "Review the code carefully before approving execution.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.confirm_and_run_in_sandbox(language, code, approved=True)
+
+    def confirm_and_run_in_sandbox(
+        self,
+        language: str,
+        code: str,
+        *,
+        approved: bool = False,
+    ) -> bool:
+        """Execute a code snippet via Agent mode only when explicitly approved."""
+        if not approved:
+            return False
+        self.select_page("chat")
+        self._chat_workspace.set_mode("agent")
+        prompt = (
+            f"Run this {language} snippet in a sandboxed environment and report the output:\n"
+            f"```{language}\n{code}\n```"
+        )
+        self._chat_workspace.set_input_text(prompt)
+        return True
+
+    def _is_dark_theme_active(self) -> bool:
+        tm = getattr(self, "_theme_manager", None)
+        if tm is not None:
+            for attr in ("is_dark", "dark_mode"):
+                val = getattr(tm, attr, None)
+                if isinstance(val, bool):
+                    return val
+            for attr in ("current_theme", "theme", "mode", "_current_theme", "_theme"):
+                val = getattr(tm, attr, None)
+                if val is not None:
+                    label = str(getattr(val, "value", val)).lower()
+                    if "dark" in label:
+                        return True
+                    if "light" in label:
+                        return False
+        return False
+
+    def _sync_theme_to_widgets(self) -> None:
+        """Apply unified Dark/Light QSS and restyle custom widgets in sync."""
+        is_dark = self._is_dark_theme_active()
+        qss = build_unified_qss(is_dark)
+        self.setStyleSheet(qss)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qss)
+        if hasattr(self._sidebar, "apply_theme"):
+            self._sidebar.apply_theme(is_dark)
+        if hasattr(self._chat_workspace, "apply_theme"):
+            self._chat_workspace.apply_theme(is_dark)
+        overlay = getattr(self, "_quick_ask_overlay", None)
+        if overlay is not None:
+            overlay.apply_theme(is_dark)
+
+    def _init_prompt_templates(self) -> None:
+        data_dir = None
+        bridge = getattr(self, "_bridge", None)
+        app = getattr(bridge, "_application", None) or getattr(bridge, "application", None)
+        settings = getattr(app, "settings", None)
+        if settings is not None:
+            data_dir = getattr(settings, "data_dir", None)
+        storage_path = Path(data_dir) / "prompt_templates.json" if data_dir else None
+        self._chat_workspace.set_prompt_template_store(PromptTemplateStore(storage_path))
+
+    def toggle_canvas_pane(self) -> bool:
+        """Focus Chat workspace and toggle the side-by-side Canvas editor."""
+        self.select_page("chat")
+        return self._chat_workspace.toggle_canvas()
+
+    def _init_conversation_branches(self) -> None:
+        data_dir = None
+        bridge = getattr(self, "_bridge", None)
+        app = getattr(bridge, "_application", None) or getattr(bridge, "application", None)
+        settings = getattr(app, "settings", None)
+        if settings is not None:
+            data_dir = getattr(settings, "data_dir", None)
+        storage_path = Path(data_dir) / "conversation_branches.json" if data_dir else None
+        self._chat_workspace.set_branch_store(ConversationBranchStore(storage_path))
+        self._chat_workspace.branch_rerun_requested.connect(self._on_branch_rerun_requested)
+
+    def _on_branch_rerun_requested(
+        self,
+        prompt: str,
+        mode: str,
+        attached_paths: object,
+    ) -> None:
+        self._chat_workspace.send_requested.emit(prompt, mode, attached_paths)
+
+    def edit_last_user_message(self) -> bool:
+        """Focus Chat workspace and open inline edit on the latest user message."""
+        self.select_page("chat")
+        return self._chat_workspace.begin_edit_last_user_message()
+
+    def switch_active_conversation_branch(self) -> bool:
+        """Focus Chat workspace and cycle branches on the active conversation."""
+        self.select_page("chat")
+        return self._chat_workspace.cycle_active_branch(1)
+
+    def _init_system_tray_and_quick_ask(self) -> None:
+        is_dark = self._is_dark_theme_active()
+        self._quick_ask_overlay = QuickAskOverlay(is_dark=is_dark, parent=self)
+        self._quick_ask_overlay.prompt_submitted.connect(self._on_quick_ask_submitted)
+        self._quick_ask_overlay.open_main_requested.connect(self.restore_from_tray)
+
+        enable_hotkey = True
+        bridge = getattr(self, "_bridge", None)
+        app = getattr(bridge, "_application", None) or getattr(bridge, "application", None)
+        settings = getattr(app, "settings", None)
+        if settings is not None and getattr(settings, "environment", "") == "testing":
+            enable_hotkey = False
+
+        self._system_tray = AuraSystemTrayController(
+            self,
+            enable_global_hotkey=enable_hotkey,
+        )
+        self._system_tray.show_window_requested.connect(self.restore_from_tray)
+        self._multimodal_coordinator = MultimodalUiCoordinator(
+            on_prompt_ready=self._on_multimodal_prompt_ready,
+            on_state_changed=self._on_multimodal_state_changed,
+        )
+        self._system_tray.quick_ask_requested.connect(self.toggle_quick_ask_overlay)
+        self._system_tray.voice_listen_requested.connect(self.trigger_voice_listening)
+        self._system_tray.ask_screen_requested.connect(self._on_tray_ask_about_screen)
+        self._automation_coordinator = AutomationUiCoordinator(
+            alert_cooldown_seconds=self._health_alert_cooldown_seconds,
+            on_alert_notify=self._on_health_alert_notify,
+            on_status_message=self._on_automation_status_message,
+        )
+        self._system_tray.health_check_requested.connect(self._on_tray_health_check)
+        self._system_tray.clipboard_transform_requested.connect(self._on_tray_clipboard_transform)
+        self._health_poll_timer = QTimer(self)
+        self._health_poll_timer.setSingleShot(False)
+        self._health_poll_timer.timeout.connect(self._on_health_poll_tick)
+        if self._health_poll_interval_ms > 0:
+            self._health_poll_timer.setInterval(self._health_poll_interval_ms)
+            if self._enable_health_polling:
+                self._health_poll_timer.start()
+        self._system_tray.web_watcher_check_requested.connect(self._on_tray_web_watcher_check)
+        self._system_tray.web_watcher_toggle_requested.connect(self._on_tray_web_watcher_toggle)
+        self._web_watcher_poll_timer = QTimer(self)
+        self._web_watcher_poll_timer.setSingleShot(False)
+        self._web_watcher_poll_timer.timeout.connect(self._on_web_watcher_poll_tick)
+        if self._web_watcher_poll_interval_ms > 0:
+            self._web_watcher_poll_timer.setInterval(self._web_watcher_poll_interval_ms)
+            if self._enable_health_polling:
+                self._web_watcher_poll_timer.start()
+        self._system_tray.toggle_theme_requested.connect(self._on_toggle_theme)
+        self._system_tray.quit_requested.connect(self.close)
+
+    @property
+    def quick_ask_overlay(self) -> QuickAskOverlay:
+        """Return the floating Alt+Space Quick-Ask overlay widget."""
+        return self._quick_ask_overlay
+
+    @property
+    def system_tray(self) -> AuraSystemTrayController:
+        """Return the system tray controller."""
+        return self._system_tray
+
+    def open_quick_ask_overlay(self) -> None:
+        """Display and focus the floating Quick-Ask overlay."""
+        self._quick_ask_overlay.apply_theme(self._is_dark_theme_active())
+        self._quick_ask_overlay.show_overlay()
+
+    def toggle_quick_ask_overlay(self) -> bool:
+        """Toggle visibility of the floating Quick-Ask overlay."""
+        if not self._quick_ask_overlay.isHidden():
+            self._quick_ask_overlay.hide()
+            return False
+        self.open_quick_ask_overlay()
+        return True
+
+    def minimize_to_tray(self) -> bool:
+        """Hide the main window into the system tray."""
+        self.hide()
+        self._system_tray.notify(
+            "AURA AI",
+            "Running in the system tray. Press Alt+Space for Quick Ask.",
+        )
+        return True
+
+    def _on_quick_ask_submitted(self, prompt: str, mode: str) -> None:
+        self.restore_from_tray()
+        self.select_page("chat")
+        self._chat_workspace.set_mode(mode)
+        self._chat_workspace.send_requested.emit(prompt, mode, ())
+
+    @property
+    def multimodal_coordinator(self) -> MultimodalUiCoordinator:
+        """Return the Section 4 full-duplex voice and screen vision coordinator."""
+        return self._multimodal_coordinator
+
+    def trigger_voice_listening(self, *, wake_word: bool = False) -> MultimodalUiState:
+        """Start hands-free full-duplex voice listening from tray or UI action."""
+        state = self._multimodal_coordinator.toggle_voice_listening(wake_word=wake_word)
+        self._system_tray.notify("AURA Voice", f"Voice mode: {state.voice_state.value}")
+        return state
+
+    def trigger_ask_about_screen(
+        self,
+        question: str = "Explain what is on my screen and highlight key issues.",
+        *,
+        mode: CaptureMode = CaptureMode.FULL_SCREEN,
+        region: RegionBox | None = None,
+        window_title: str | None = None,
+        process_name: str = "aura.exe",
+        ocr_text: str = "",
+        image_path: str | None = None,
+    ) -> ScreenContextSnapshot:
+        """Capture screen/region context via ScreenVisionCopilot and dispatch prompt."""
+        resolved_title = (
+            window_title if window_title is not None else (self.windowTitle() or "Desktop")
+        )
+        return self._multimodal_coordinator.ask_about_screen(
+            question,
+            mode=mode,
+            region=region,
+            window_title=resolved_title,
+            process_name=process_name,
+            ocr_text=ocr_text,
+            image_path=image_path,
+        )
+
+    def _on_tray_ask_about_screen(self) -> None:
+        self.trigger_ask_about_screen()
+
+    def _on_multimodal_state_changed(self, state: MultimodalUiState) -> None:
+        status_bar = self.statusBar()
+        if status_bar is not None:
+            status_bar.showMessage(f"Voice: {state.voice_state.value}", 3000)
+
+    def _on_multimodal_prompt_ready(self, prompt: str) -> None:
+        cleaned = prompt.strip()
+        if not cleaned:
+            return
+        mode = self._quick_ask_overlay.current_mode
+        self.restore_from_tray()
+        self.select_page("chat")
+        self._chat_workspace.set_mode(mode)
+        self._chat_workspace.send_requested.emit(cleaned, mode, ())
+
+    @property
+    def automation_coordinator(self) -> AutomationUiCoordinator:
+        """Return the Section 5 system health and clipboard UI coordinator."""
+        return self._automation_coordinator
+
+    @property
+    def health_poll_timer(self) -> QTimer:
+        """Return the background QTimer driving periodic SystemHealthGuard checks."""
+        return self._health_poll_timer
+
+    @property
+    def is_health_polling_active(self) -> bool:
+        """Return True while periodic background health polling is active."""
+        timer = getattr(self, "_health_poll_timer", None)
+        return bool(timer is not None and timer.isActive())
+
+    @property
+    def health_poll_interval_ms(self) -> int:
+        """Return the configured background health polling interval in milliseconds."""
+        return self._health_poll_interval_ms
+
+    def start_health_polling(self, interval_ms: int | None = None) -> None:
+        """Start or restart periodic background SystemHealthGuard checks."""
+        if interval_ms is not None:
+            if interval_ms <= 0:
+                raise ValueError("interval_ms must be positive when starting health polling.")
+            self._health_poll_interval_ms = int(interval_ms)
+        if self._health_poll_interval_ms <= 0:
+            raise ValueError("Configure a positive health_poll_interval_ms before starting.")
+        self._health_poll_timer.setInterval(self._health_poll_interval_ms)
+        self._health_poll_timer.start()
+
+    def stop_health_polling(self) -> None:
+        """Stop periodic background SystemHealthGuard checks safely."""
+        timer = getattr(self, "_health_poll_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+    def set_health_poll_interval(self, interval_ms: int) -> None:
+        """Update health polling interval; 0 disables and stops the timer."""
+        if interval_ms < 0:
+            raise ValueError("interval_ms must be non-negative.")
+        self._health_poll_interval_ms = int(interval_ms)
+        if self._health_poll_interval_ms == 0:
+            self.stop_health_polling()
+            return
+        was_active = self._health_poll_timer.isActive()
+        self._health_poll_timer.setInterval(self._health_poll_interval_ms)
+        if was_active:
+            self._health_poll_timer.start()
+
+    def set_health_alert_cooldown(self, cooldown_seconds: float) -> None:
+        """Update duplicate-alert cooldown throttling duration in seconds."""
+        self._automation_coordinator.set_alert_cooldown(cooldown_seconds)
+        self._health_alert_cooldown_seconds = float(cooldown_seconds)
+
+    def run_system_health_check(
+        self,
+        snapshot: SystemMetricsSnapshot | None = None,
+        *,
+        temp_dirs: Sequence[Path] = (),
+        notify_on_healthy: bool = False,
+        bypass_cooldown: bool = False,
+    ) -> HealthReport:
+        """Run SystemHealthGuard check and surface alerts via tray and status bar."""
+        return self._automation_coordinator.run_health_check(
+            snapshot,
+            temp_dirs=temp_dirs,
+            notify_on_healthy=notify_on_healthy,
+            bypass_cooldown=bypass_cooldown,
+        )
+
+    def trigger_clipboard_transform(
+        self,
+        mode: ClipboardTransformMode | str,
+        *,
+        text: str | None = None,
+        entry_id: str | None = None,
+        target_language: str = "English",
+        write_to_clipboard: bool = True,
+    ) -> str:
+        """Transform clipboard text via ClipboardHistoryManager and sync Qt clipboard."""
+        resolved_mode = (
+            mode if isinstance(mode, ClipboardTransformMode) else ClipboardTransformMode(mode)
+        )
+        source_text = text
+        if source_text is None and entry_id is None:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                sys_text = clipboard.text()
+                if sys_text.strip():
+                    source_text = sys_text
+        result = self._automation_coordinator.quick_transform_clipboard(
+            resolved_mode,
+            text=source_text,
+            entry_id=entry_id,
+            target_language=target_language,
+        )
+        if write_to_clipboard:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(result)
+        return result
+
+    def _on_tray_health_check(self) -> None:
+        self.run_system_health_check(notify_on_healthy=True, bypass_cooldown=True)
+
+    def _on_health_poll_tick(self) -> None:
+        if self._force_closing:
+            return
+        try:
+            self.run_system_health_check(notify_on_healthy=False, bypass_cooldown=False)
+        except Exception as exc:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Background health poll failed: %s",
+                exc,
+            )
+
+    def _on_tray_clipboard_transform(self, mode_value: str) -> None:
+        try:
+            transformed = self.trigger_clipboard_transform(mode_value)
+        except (ValueError, json.JSONDecodeError) as exc:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Clipboard transform %s failed: %s",
+                mode_value,
+                exc,
+            )
+            self._on_automation_status_message(f"Clipboard transform skipped: {exc}")
+            return
+        preview = transformed.replace("\n", " ").strip()[:80]
+        self._system_tray.notify(
+            "AURA Clipboard",
+            f"Applied {mode_value}: {preview}",
+        )
+
+    def _on_health_alert_notify(
+        self,
+        title: str,
+        message: str,
+        critical: bool,
+    ) -> None:
+        self._system_tray.notify_health_alert(title, message, critical=critical)
+
+    def _on_automation_status_message(self, message: str) -> None:
+        status_bar = self.statusBar()
+        if status_bar is not None:
+            status_bar.showMessage(message, 4000)
+
+    @property
+    def web_watcher_poll_timer(self) -> QTimer:
+        """Return the QTimer driving periodic WebPageWatcherService due checks."""
+        return self._web_watcher_poll_timer
+
+    @property
+    def is_web_watcher_polling_active(self) -> bool:
+        """Return True while periodic background web watcher polling is active."""
+        timer = getattr(self, "_web_watcher_poll_timer", None)
+        return bool(timer is not None and timer.isActive())
+
+    @property
+    def web_watcher_poll_interval_ms(self) -> int:
+        """Return configured background web watcher poll interval in milliseconds."""
+        return self._web_watcher_poll_interval_ms
+
+    @property
+    def is_web_watcher_paused(self) -> bool:
+        """Return whether watcher polling and alerts are currently paused."""
+        return bool(self._web_watcher_paused)
+
+    def set_web_watcher_alert_sink(
+        self,
+        sink: Callable[[str, str, bool], None] | None,
+    ) -> None:
+        """Set optional custom alert sink (title, message, critical) for testing/hooks."""
+        self._web_watcher_alert_sink = sink
+
+    def start_web_watcher_polling(self, interval_ms: int | None = None) -> None:
+        """Start or restart periodic background WebPageWatcherService due checks."""
+        if interval_ms is not None:
+            if interval_ms <= 0:
+                raise ValueError("interval_ms must be positive when starting web watcher polling.")
+            self._web_watcher_poll_interval_ms = int(interval_ms)
+        if self._web_watcher_poll_interval_ms <= 0:
+            raise ValueError("Configure a positive web_watcher_poll_interval_ms before starting.")
+        self._web_watcher_paused = False
+        self._system_tray.set_web_watcher_paused(False)
+        self._web_watcher_poll_timer.setInterval(self._web_watcher_poll_interval_ms)
+        self._web_watcher_poll_timer.start()
+
+    def stop_web_watcher_polling(self) -> None:
+        """Stop periodic web watcher polling and cancel any in-flight poll handle."""
+        timer = getattr(self, "_web_watcher_poll_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        handle = getattr(self, "_web_watcher_task_handle", None)
+        if handle is not None and hasattr(handle, "is_done") and not handle.is_done:
+            if hasattr(handle, "cancel"):
+                handle.cancel()
+        self._web_watcher_task_handle = None
+        self._web_watcher_in_flight = False
+
+    def set_web_watcher_poll_interval(self, interval_ms: int) -> None:
+        """Update web watcher poll interval; 0 stops timer polling."""
+        if interval_ms < 0:
+            raise ValueError("interval_ms must be non-negative.")
+        self._web_watcher_poll_interval_ms = int(interval_ms)
+        if self._web_watcher_poll_interval_ms == 0:
+            self.stop_web_watcher_polling()
+            return
+        was_active = self._web_watcher_poll_timer.isActive()
+        self._web_watcher_poll_timer.setInterval(self._web_watcher_poll_interval_ms)
+        if was_active:
+            self._web_watcher_poll_timer.start()
+
+    def set_web_watcher_paused(self, paused: bool) -> None:
+        """Pause or resume web watcher polling and cooldown-gated tray alerts."""
+        self._web_watcher_paused = bool(paused)
+        self._system_tray.set_web_watcher_paused(self._web_watcher_paused)
+        if self._web_watcher_paused:
+            timer = getattr(self, "_web_watcher_poll_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+        elif self._web_watcher_poll_interval_ms > 0:
+            self._web_watcher_poll_timer.setInterval(self._web_watcher_poll_interval_ms)
+            self._web_watcher_poll_timer.start()
+
+    def _resolve_web_watcher_service(self) -> Any | None:
+        bridge = getattr(self, "_bridge", None)
+        if bridge is None:
+            return None
+        app = getattr(bridge, "application", None) or getattr(bridge, "_application", None)
+        if app is None:
+            return None
+        svc = getattr(app, "web_page_watcher", None)
+        if svc is not None and callable(getattr(svc, "check_due_watches", None)):
+            return svc
+        services = getattr(app, "services", None) or getattr(app, "_services", None)
+        resolver = getattr(services, "resolve", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(WebPageWatcherService)
+            except Exception:
+                resolved = None
+            if resolved is not None and callable(getattr(resolved, "check_due_watches", None)):
+                return resolved
+        return None
+
+    def dispatch_web_watch_results(
+        self,
+        results: Sequence[WatchCheckResult],
+    ) -> list[WatchCheckResult]:
+        """Process WatchCheckResult items: emit alerts only when should_alert is True."""
+        self._web_watcher_last_results = tuple(results)
+        alerted: list[WatchCheckResult] = []
+        changed_count = 0
+        suppressed_count = 0
+
+        for item in results:
+            if item.changed:
+                changed_count += 1
+            if item.alert_suppressed_by_cooldown:
+                suppressed_count += 1
+            if not item.should_alert:
+                continue
+            alerted.append(item)
+            first_line = (item.change_summary or "Content changed").splitlines()[0]
+            title = f"AURA Watch: {item.name}"
+            msg = f"{first_line}"[:240]
+            if self._web_watcher_alert_sink is not None:
+                self._web_watcher_alert_sink(title, msg, False)
+            else:
+                self._system_tray.notify_web_watch_alert(title, msg, critical=False)
+
+        if changed_count > 0:
+            status_msg = (
+                f"Web watcher: {len(alerted)} alert(s) emitted across "
+                f"{changed_count} changed watch(es)"
+            )
+            if suppressed_count > 0:
+                status_msg += f" ({suppressed_count} throttled by cooldown)"
+            self._on_automation_status_message(status_msg)
+        return alerted
+
+    def trigger_web_watcher_check(
+        self,
+        *,
+        force_all: bool = False,
+        watcher_service: WebPageWatcherService | None = None,
+    ) -> bool:
+        """Schedule a non-blocking web watch poll; returns False if busy or unavailable."""
+        if self._force_closing or self._web_watcher_paused:
+            return False
+        if self._web_watcher_in_flight:
+            return False
+
+        service = watcher_service or self._resolve_web_watcher_service()
+        bridge = getattr(self, "_bridge", None)
+        bridge_running = bool(
+            getattr(bridge, "is_running", False) or getattr(bridge, "is_thread_alive", False)
+        )
+        if service is None or bridge is None or not bridge_running:
+            return False
+
+        self._web_watcher_in_flight = True
+
+        def _on_done(results: Any) -> None:
+            if isinstance(results, Sequence):
+                self.dispatch_web_watch_results(list(results))
+
+        def _on_err(err_msg: str) -> None:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Web watcher poll failed: %s",
+                err_msg,
+            )
+
+        def _on_finished() -> None:
+            self._web_watcher_in_flight = False
+            self._web_watcher_task_handle = None
+
+        try:
+            handle = bridge.submit(
+                service.check_due_watches(force_all=force_all),
+                on_succeeded=_on_done,
+                on_failed=_on_err,
+                on_finished=_on_finished,
+            )
+        except Exception as exc:
+            self._web_watcher_in_flight = False
+            logging.getLogger("aura.ui.main_window").warning(
+                "Failed scheduling web watcher poll: %s",
+                exc,
+            )
+            return False
+
+        self._web_watcher_task_handle = handle
+        return True
+
+    def _on_web_watcher_poll_tick(self) -> None:
+        if self._force_closing or self._web_watcher_paused:
+            return
+        self.trigger_web_watcher_check(force_all=False)
+
+    def _on_tray_web_watcher_check(self) -> None:
+        if self._web_watcher_paused:
+            self.set_web_watcher_paused(False)
+        scheduled = self.trigger_web_watcher_check(force_all=True)
+        if not scheduled and self._resolve_web_watcher_service() is None:
+            self._on_automation_status_message("Web watcher service unavailable.")
+
+    def _on_tray_web_watcher_toggle(self) -> None:
+        self.set_web_watcher_paused(not self._web_watcher_paused)
+        state_label = "paused" if self._web_watcher_paused else "resumed"
+        self._on_automation_status_message(f"Web watcher {state_label}.")

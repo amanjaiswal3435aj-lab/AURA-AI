@@ -338,6 +338,76 @@ _DETERMINISTIC_TOOL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+_KNOWN_WEBSITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "reddit": "https://www.reddit.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "stackoverflow": "https://stackoverflow.com",
+    "linkedin": "https://www.linkedin.com",
+    "netflix": "https://www.netflix.com",
+    "spotify": "https://open.spotify.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "amazon": "https://www.amazon.com",
+}
+
+_WEBSITE_OPEN_VERBS_RE = re.compile(
+    r"\b(?:open|launch|visit|go\s+to|navigate\s+to|browse\s+to|load)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_URL_RE = re.compile(r"(https?://[^\s\x22'<>]+)", re.IGNORECASE)
+_BARE_DOMAIN_RE = re.compile(
+    r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\."
+    r"(?:com|org|net|io|dev|ai|edu|gov|in|app))\b",
+    re.IGNORECASE,
+)
+_FILE_EXT_RE = re.compile(
+    r"\.(?:py|md|txt|json|pdf|docx|xlsx|csv|log|yml|yaml|toml)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_website_open_target(text: str) -> tuple[str, str, str | None] | None:
+    """Resolve website-open prompts into (tool_name, https_url, optional_browser_exe)."""
+    if not _WEBSITE_OPEN_VERBS_RE.search(text) or _FILE_EXT_RE.search(text):
+        return None
+
+    lowered = text.lower()
+    url: str | None = None
+
+    url_match = _EXPLICIT_URL_RE.search(text)
+    if url_match:
+        url = url_match.group(1).rstrip(".,;!?")
+    else:
+        domain_match = _BARE_DOMAIN_RE.search(lowered)
+        if domain_match:
+            url = f"https://{domain_match.group(1)}"
+        else:
+            for site_key, site_url in _KNOWN_WEBSITES.items():
+                if re.search(rf"\b{re.escape(site_key)}\b", lowered):
+                    url = site_url
+                    break
+
+    if url is None:
+        return None
+
+    if re.search(r"\b(?:in|on|with|using)\s+chrome\b", lowered):
+        return ("launch_application", url, "chrome.exe")
+    if re.search(r"\b(?:in|on|with|using)\s+(?:edge|msedge)\b", lowered):
+        return ("launch_application", url, "msedge.exe")
+    return ("browser_open_tab", url, None)
+
+
+def _is_direct_website_open(goal: TaskGoal) -> bool:
+    """Return True when the goal is a deterministic website-open action."""
+    if goal.requested_tool_name not in {"browser_open_tab", "launch_application"}:
+        return False
+    return _extract_website_open_target(goal.raw_request) is not None
+
+
 def _infer_system_tool_name(lowered: str, tool_names: set[str]) -> str | None:
     """Infer a high-frequency read-only tool from natural-language user queries."""
     for tool_name, keywords in _DETERMINISTIC_TOOL_RULES:
@@ -368,7 +438,13 @@ class TaskInterpreter:
             None,
         )
         inferred_tool = _infer_system_tool_name(lowered, tool_names)
-        matched_tool = explicit_tool or inferred_tool
+        website_target = _extract_website_open_target(cleaned)
+        website_tool = (
+            website_target[0]
+            if website_target is not None and website_target[0] in tool_names
+            else None
+        )
+        matched_tool = explicit_tool or inferred_tool or website_tool
         wants_search = any(trigger in lowered for trigger in _SEARCH_TRIGGERS)
         wants_summary = any(trigger in lowered for trigger in _SUMMARY_TRIGGERS)
         query = self._extract_search_query(cleaned)
@@ -473,7 +549,7 @@ class PlanningEngine:
     ) -> ExecutionPlan:
         """Build a validated ExecutionPlan using deterministic or LLM-structured planning."""
         specs = self._registry.list_specs()
-        if use_llm and self._ai_manager is not None and specs:
+        if use_llm and self._ai_manager is not None and specs and not _is_direct_website_open(goal):
             llm_plan = await self._try_llm_plan(
                 goal,
                 specs,
@@ -501,9 +577,17 @@ class PlanningEngine:
                 "properties",
                 {},
             )
-            if "query" in schema_props:
+            website_target = _extract_website_open_target(goal.raw_request)
+            if website_target is not None:
+                _w_tool, w_url, w_app = website_target
+                if goal.requested_tool_name == "browser_open_tab" and "url" in schema_props:
+                    args["url"] = w_url
+                elif goal.requested_tool_name == "launch_application" and w_app is not None:
+                    args["app_name"] = w_app
+                    args["arguments"] = [w_url]
+            if not args and "query" in schema_props:
                 args["query"] = goal.search_query or goal.raw_request
-            if "question" in schema_props:
+            if not args and "question" in schema_props:
                 args["question"] = goal.raw_request
             steps.append(
                 PlanStep(

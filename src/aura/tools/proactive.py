@@ -520,3 +520,237 @@ def create_proactive_tools(service: ProactiveService) -> tuple[_ProactiveToolBas
         ProactiveListNotificationsTool(service),
         ProactiveUpdateNotificationTool(service),
     )
+
+
+class CompileYamlWorkflowInput(StrictToolModel):
+    """Input parameters for compiling a YAML workflow into a validated DAG."""
+
+    yaml_text: str = Field(min_length=1, max_length=20000)
+    register_workflow: bool = False
+
+
+class DispatchSection7EventInput(StrictToolModel):
+    """Input parameters for dispatching an event through ProactiveSection7Runner."""
+
+    event_type: str = Field(default="manual", min_length=1, max_length=64)
+    timestamp: str | None = Field(default=None, max_length=64)
+    file_path: str | None = Field(default=None, max_length=1000)
+    text: str | None = Field(default=None, max_length=10000)
+    hotkey: str | None = Field(default=None, max_length=64)
+    mode: str | None = Field(default=None, max_length=64)
+    context: dict[str, Any] = Field(default_factory=dict)
+    ingest_text: str | None = Field(default=None, max_length=10000)
+    ingest_source: str = Field(default="chat", min_length=1, max_length=64)
+
+
+class IngestFollowUpCommitmentsInput(StrictToolModel):
+    """Input parameters for extracting and tracking commitments from text."""
+
+    text: str = Field(min_length=1, max_length=10000)
+    source: str = Field(default="chat", min_length=1, max_length=64)
+
+
+class ListFollowUpNudgesInput(StrictToolModel):
+    """Input parameters for collecting due or approaching follow-up nudges."""
+
+    lead_hours: int = Field(default=24, ge=0, le=720)
+
+
+class CompileYamlWorkflowTool(_ProactiveToolBase):
+    """Compile and validate a Section 7 YAML workflow definition."""
+
+    def __init__(self, runner: Any) -> None:
+        super().__init__(
+            runner,
+            ToolMetadata(
+                name="compile_yaml_workflow",
+                description="Parse and compile a YAML workflow DAG and optionally register it.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.LOCAL_WRITE,
+                side_effects=False,
+                idempotent=True,
+                retryable=True,
+            ),
+            CompileYamlWorkflowInput,
+        )
+
+    async def execute(self, params: CompileYamlWorkflowInput) -> ProactiveToolOutput:
+        from aura.workflows.yaml_builder import YamlWorkflowError, compile_workflow_yaml
+
+        try:
+            compiled = compile_workflow_yaml(params.yaml_text)
+        except YamlWorkflowError as exc:
+            return ProactiveToolOutput(
+                action="compile_yaml_workflow",
+                allowed=False,
+                status="invalid_yaml",
+                summary=str(exc),
+            )
+        should_reg = bool(params.register_workflow and self._service is not None)
+        if should_reg:
+            self._service.register_workflow(compiled)
+        wf_name = compiled.definition.name
+        wf_id = compiled.definition.workflow_id
+        return ProactiveToolOutput(
+            action="compile_yaml_workflow",
+            allowed=True,
+            status="compiled",
+            summary=f"Compiled workflow '{wf_name}' ({wf_id}).",
+            data={
+                "workflow_id": wf_id,
+                "name": wf_name,
+                "step_ids": [s.step_id for s in compiled.definition.topological_order()],
+                "registered": should_reg,
+            },
+        )
+
+
+class DispatchSection7EventTool(_ProactiveToolBase):
+    """Dispatch an event through ProactiveSection7Runner."""
+
+    def __init__(self, runner: Any) -> None:
+        super().__init__(
+            runner,
+            ToolMetadata(
+                name="dispatch_section7_event",
+                description="Evaluate triggers, run YAML workflows, and collect nudges.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.LOCAL_WRITE,
+                side_effects=True,
+                idempotent=False,
+                retryable=False,
+            ),
+            DispatchSection7EventInput,
+        )
+
+    async def execute(self, params: DispatchSection7EventInput) -> ProactiveToolOutput:
+        from datetime import UTC, datetime
+
+        ts = datetime.fromisoformat(params.timestamp) if params.timestamp else datetime.now(UTC)
+        event: dict[str, Any] = {
+            "event_type": params.event_type,
+            "timestamp": ts,
+        }
+        if params.file_path is not None:
+            event["file_path"] = params.file_path
+        if params.text is not None:
+            event["text"] = params.text
+        if params.hotkey is not None:
+            event["hotkey"] = params.hotkey
+        if params.mode is not None:
+            event["mode"] = params.mode
+
+        report = await self._service.dispatch_event(
+            event,
+            context=dict(params.context),
+            ingest_text=params.ingest_text,
+            ingest_source=params.ingest_source,
+        )
+        return ProactiveToolOutput(
+            action="dispatch_section7_event",
+            allowed=True,
+            status="dispatched",
+            summary=(
+                f"Matched {len(report.matched_triggers)} trigger(s), "
+                f"ran {len(report.workflow_outcomes)} workflow(s), "
+                f"surfaced {len(report.nudges)} nudge(s)."
+            ),
+            data={
+                "matched_triggers": [m.trigger_id for m in report.matched_triggers],
+                "workflow_statuses": [
+                    {"workflow_id": w.workflow_id, "status": w.status}
+                    for w in report.workflow_outcomes
+                ],
+                "nudge_count": len(report.nudges),
+            },
+        )
+
+
+class IngestFollowUpCommitmentsTool(_ProactiveToolBase):
+    """Extract and persist follow-up commitments from chat or note text."""
+
+    def __init__(self, tracker: Any) -> None:
+        super().__init__(
+            tracker,
+            ToolMetadata(
+                name="ingest_follow_up_commitments",
+                description="Extract commitments with deadlines and store them in FollowUpTracker.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.LOCAL_WRITE,
+                side_effects=True,
+                idempotent=False,
+                retryable=False,
+            ),
+            IngestFollowUpCommitmentsInput,
+        )
+
+    async def execute(self, params: IngestFollowUpCommitmentsInput) -> ProactiveToolOutput:
+        created = self._service.ingest_text(params.text, source=params.source)
+        return ProactiveToolOutput(
+            action="ingest_follow_up_commitments",
+            allowed=True,
+            status="ingested",
+            summary=f"Tracked {len(created)} follow-up commitment(s).",
+            data={
+                "commitments": [
+                    {
+                        "commitment_id": c.commitment_id,
+                        "text": c.text,
+                        "due_at": c.due_at.isoformat(),
+                    }
+                    for c in created
+                ]
+            },
+        )
+
+
+class ListFollowUpNudgesTool(_ProactiveToolBase):
+    """Collect due or approaching follow-up nudges from FollowUpTracker."""
+
+    def __init__(self, tracker: Any) -> None:
+        super().__init__(
+            tracker,
+            ToolMetadata(
+                name="list_follow_up_nudges",
+                description="List due or approaching follow-up nudges.",
+                category=ToolCategory.PRODUCTIVITY,
+                risk_level=ToolRiskLevel.LOCAL_WRITE,
+                side_effects=False,
+                idempotent=True,
+                retryable=True,
+            ),
+            ListFollowUpNudgesInput,
+        )
+
+    async def execute(self, params: ListFollowUpNudgesInput) -> ProactiveToolOutput:
+        from datetime import timedelta
+
+        nudges = self._service.collect_due_nudges(lead_window=timedelta(hours=params.lead_hours))
+        return ProactiveToolOutput(
+            action="list_follow_up_nudges",
+            allowed=True,
+            status="ok",
+            summary=f"Found {len(nudges)} active follow-up nudge(s).",
+            data={
+                "nudges": [
+                    {
+                        "commitment_id": n.commitment_id,
+                        "text": n.text,
+                        "minutes_remaining": n.minutes_remaining,
+                        "overdue": n.overdue,
+                        "message": n.message,
+                    }
+                    for n in nudges
+                ]
+            },
+        )
+
+
+def create_section7_proactive_tools(runner: Any, tracker: Any) -> tuple[_ProactiveToolBase, ...]:
+    """Build Section 7 tools for YAML workflows, event dispatch, and follow-up nudges."""
+    return (
+        CompileYamlWorkflowTool(runner),
+        DispatchSection7EventTool(runner),
+        IngestFollowUpCommitmentsTool(tracker),
+        ListFollowUpNudgesTool(tracker),
+    )

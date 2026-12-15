@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from tests.unit.tool_registry_constants import EXPECTED_REGISTERED_TOOL_COUNT
 
 from aura.agent import ApprovalDecision, ApprovalRequest, PolicyDecisionKind
 from aura.core.application import Application
@@ -72,7 +73,7 @@ async def test_application_wires_browser_service_12_web_tools_and_default_deny_a
 
     try:
         names = {meta.name for meta in app.tool_registry.list_metadata()}
-        assert len(names) == 161
+        assert len(names) == EXPECTED_REGISTERED_TOOL_COUNT
         expected_browser_tools = {
             "browser_list_tabs",
             "browser_open_tab",
