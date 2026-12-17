@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import os
 from types import SimpleNamespace
+from typing import Any
+from uuid import UUID, uuid4
+
+from PySide6.QtWidgets import QApplication
 
 from aura.conversation.context import ContextWindowBuilder
 from aura.conversation.engine import ConversationEngine, ConversationEngineConfig
 from aura.conversation.preferences import ResponseFormat, ResponsePreferences, ResponseVerbosity
+from aura.ui.main_window import MainWindow
 from aura.voice.sanitizer import AURA_MULTILINGUAL_VOICE_PROMPT
 
 
@@ -86,3 +93,76 @@ def test_engine_message_apis_expose_spoken_kwarg() -> None:
         assert "spoken" in sig.parameters
         assert sig.parameters["spoken"].kind is inspect.Parameter.KEYWORD_ONLY
         assert sig.parameters["spoken"].default is False
+
+
+def _get_qapp() -> QApplication:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def test_mainwindow_send_chat_message_forwards_spoken_flag() -> None:
+    _get_qapp()
+    captured_tasks: list[Any] = []
+    stream_calls: list[tuple[UUID, str, bool]] = []
+    conv_id = uuid4()
+    tts_state = {"enabled": False}
+
+    class _FakeEngine:
+        async def create_conversation(self, *, session_id: UUID | None = None) -> Any:
+            return SimpleNamespace(conversation_id=conv_id, title="Test")
+
+        async def get_conversation(self, cid: UUID) -> Any:
+            return SimpleNamespace(conversation_id=cid, title="Test")
+
+        async def stream_message(
+            self,
+            cid: UUID,
+            message: str,
+            *,
+            spoken: bool = False,
+        ) -> Any:
+            stream_calls.append((cid, message, spoken))
+            if False:
+                yield None
+
+    def _capture_task(*args: Any, **kwargs: Any) -> Any:
+        captured_tasks.append(args[0])
+        return SimpleNamespace()
+
+    window = MainWindow.__new__(MainWindow)
+    window._active_conversation_id = conv_id
+    window._active_session_id = uuid4()
+    window.statusBar = lambda: SimpleNamespace(showMessage=lambda _msg: None)
+    window._chat_workspace = SimpleNamespace(
+        voice_controls=SimpleNamespace(
+            is_tts_enabled=lambda: tts_state["enabled"],
+            speak_if_enabled=lambda _text: False,
+        ),
+        set_busy=lambda _busy: None,
+        append_message=lambda _role, _text: None,
+        begin_assistant_stream=lambda _role: None,
+        append_stream_delta=lambda _delta: None,
+        finish_assistant_stream=lambda _text: None,
+        set_conversation_title=lambda _title: None,
+    )
+    window._bridge = SimpleNamespace(
+        application=SimpleNamespace(conversation_engine=_FakeEngine()),
+        submit=_capture_task,
+    )
+
+    # Muted: forwards spoken=False
+    window.send_chat_message("Show a Python example")
+    assert len(captured_tasks) == 1
+    asyncio.run(captured_tasks.pop(0)(lambda _event: None))
+    assert stream_calls[-1] == (conv_id, "Show a Python example", False)
+
+    # TTS enabled: snapshots spoken=True before async turn starts
+    tts_state["enabled"] = True
+    window.send_chat_message("Bhai Python samjha de")
+    tts_state["enabled"] = False
+    assert len(captured_tasks) == 1
+    asyncio.run(captured_tasks.pop(0)(lambda _event: None))
+    assert stream_calls[-1] == (conv_id, "Bhai Python samjha de", True)
