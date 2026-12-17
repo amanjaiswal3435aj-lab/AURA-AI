@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import time
 from collections.abc import Callable
@@ -12,6 +13,27 @@ from aura.voice.sanitizer import clean_text_for_tts
 logger = logging.getLogger(__name__)
 
 VoiceMode = Literal["auto", "offline", "online"]
+
+VALID_VOICE_MODES: tuple[VoiceMode, ...] = ("auto", "offline", "online")
+
+
+def resolve_voice_mode(raw: str | None = None) -> VoiceMode:
+    """Resolve AURA_VOICE_MODE ('auto', 'offline', 'online'), defaulting safely to 'auto'."""
+    value = (os.environ.get("AURA_VOICE_MODE", "") if raw is None else raw).strip().lower()
+    if not value:
+        return "auto"
+    if value == "offline":
+        return "offline"
+    if value == "online":
+        return "online"
+    if value == "auto":
+        return "auto"
+    logger.warning(
+        "Invalid AURA_VOICE_MODE=%r; expected one of %s. Falling back to 'auto'.",
+        value,
+        ", ".join(VALID_VOICE_MODES),
+    )
+    return "auto"
 
 
 def default_connectivity_probe(host: str = "1.1.1.1", port: int = 443, timeout_s: float = 1.5) -> bool:

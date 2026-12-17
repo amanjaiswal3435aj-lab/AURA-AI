@@ -84,6 +84,7 @@ from aura.voice.providers import (
     SoundDeviceCaptureAdapter,
 )
 from aura.voice.supertonic_tts_provider import SupertonicOfflineTtsProvider
+from aura.voice.router import resolve_voice_mode
 from aura.workflows.contracts import WorkflowDefinition
 from aura.workflows.engine import WorkflowEngine
 
@@ -299,6 +300,7 @@ class Application:
                     fallback_provider=LocalTtsAdapter(),
                 ),
                 online_provider=EdgeTtsOnlineProvider(),
+                mode=resolve_voice_mode(),
             ),
         )
         self._services.register_instance(VoiceService, self._voice_service)
@@ -840,3 +842,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception:
         _report_startup_failure(logger)
         return 1
+
+

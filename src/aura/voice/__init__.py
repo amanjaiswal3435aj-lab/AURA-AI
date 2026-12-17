@@ -30,10 +30,12 @@ from aura.voice.providers import (
     is_package_available,
 )
 from aura.voice.router import (
+    VALID_VOICE_MODES,
     HybridVoiceRouter,
     VoiceMode,
     VoiceRouteDecision,
     default_connectivity_probe,
+    resolve_voice_mode,
 )
 from aura.voice.sanitizer import (
     AURA_MULTILINGUAL_VOICE_PROMPT,
@@ -77,6 +79,7 @@ __all__ = [
     "VoiceActivityState",
     "VoiceConfig",
     "VoiceMode",
+    "VALID_VOICE_MODES",
     "VoiceRouteDecision",
     "VoiceService",
     "VoiceSessionSnapshot",
@@ -87,5 +90,6 @@ __all__ = [
     "is_package_available",
     "select_edge_voice",
     "select_supertonic_lang",
+    "resolve_voice_mode",
     "select_supertonic_voice",
 ]
