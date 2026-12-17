@@ -44,3 +44,6 @@ Thumbs.db
 Desktop.ini
 .vscode/.ropeproject/
 !packaging/aura_ai.spec
+
+# Local offline TTS / ONNX model assets
+/models/

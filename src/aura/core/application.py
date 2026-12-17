@@ -75,12 +75,15 @@ from aura.tools.vault_ops import create_vault_ops_tools
 from aura.tools.web_research import create_web_research_tools
 from aura.tools.windows_apps import create_windows_app_tools
 from aura.tools.workspace_ops import create_workspace_ops_tools
+from aura.voice.edge_tts_provider import EdgeTtsOnlineProvider
 from aura.voice.engine import VoiceService
+from aura.voice.hybrid_tts import HybridTtsProvider
 from aura.voice.providers import (
     FasterWhisperSttAdapter,
     LocalTtsAdapter,
     SoundDeviceCaptureAdapter,
 )
+from aura.voice.supertonic_tts_provider import SupertonicOfflineTtsProvider
 from aura.workflows.contracts import WorkflowDefinition
 from aura.workflows.engine import WorkflowEngine
 
@@ -291,7 +294,12 @@ class Application:
         self._voice_service = VoiceService(
             capture_provider=SoundDeviceCaptureAdapter(),
             stt_provider=FasterWhisperSttAdapter(),
-            tts_provider=LocalTtsAdapter(),
+            tts_provider=HybridTtsProvider(
+                offline_provider=SupertonicOfflineTtsProvider(
+                    fallback_provider=LocalTtsAdapter(),
+                ),
+                online_provider=EdgeTtsOnlineProvider(),
+            ),
         )
         self._services.register_instance(VoiceService, self._voice_service)
         self._component_service_keys.add(VoiceService)

@@ -1,17 +1,45 @@
-"""Unit tests for DesktopVoiceBackend fallback, barge-in, and MainWindow TTS routing."""
+"""Unit tests for DesktopVoiceBackend Hybrid TTS routing, barge-in, and MainWindow TTS gating."""
 
 from __future__ import annotations
 
 import os
-import sys
-import types
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from PySide6.QtWidgets import QApplication
 
 from aura.ui.main_window import MainWindow
 from aura.voice.desktop_backend import DesktopVoiceBackend
+from aura.voice.edge_tts_provider import DEFAULT_EDGE_VOICE
+from aura.voice.hybrid_tts import HybridTtsProvider
+
+
+class _StubTts:
+    def __init__(self, label: str, fail: bool = False) -> None:
+        self.label = label
+        self.fail = fail
+        self.spoken: list[str] = []
+        self.voices_used: list[str] = []
+        self.stop_calls = 0
+
+    def list_voices(self) -> list[str]:
+        return [f"{self.label}-default"]
+
+    async def speak(
+        self,
+        text: str,
+        *,
+        voice: str = "default",
+        rate: int = 175,
+        volume: float = 1.0,
+    ) -> None:
+        if self.fail:
+            raise RuntimeError("network offline")
+        self.spoken.append(text)
+        self.voices_used.append(voice)
+
+    def stop_speaking(self) -> None:
+        self.stop_calls += 1
 
 
 def _get_qapp() -> QApplication:
@@ -22,36 +50,59 @@ def _get_qapp() -> QApplication:
     return app
 
 
-def test_desktop_voice_backend_offline_fallback_on_edge_tts_failure() -> None:
-    spoken_texts: list[str] = []
+def test_desktop_voice_backend_offline_fallback_on_online_failure() -> None:
+    offline = _StubTts("offline")
+    online = _StubTts("online", fail=True)
+    hybrid = HybridTtsProvider(
+        offline_provider=offline,
+        online_provider=online,
+        connectivity_probe=lambda: True,
+    )
 
-    class _FakeEngine:
-        def say(self, text: str) -> None:
-            spoken_texts.append(text)
+    backend = DesktopVoiceBackend(tts_provider=hybrid)
+    assert backend._voice == DEFAULT_EDGE_VOICE
 
-        def runAndWait(self) -> None:
-            return None
+    backend.speak("**Offline** fallback check 4 GB")
+    assert backend._speech_thread is not None
+    backend._speech_thread.join(timeout=3.0)
 
-        def stop(self) -> None:
-            return None
+    assert backend.last_decision is not None
+    assert backend.last_decision.backend == "offline"
+    assert backend.last_decision.reason == "online_failed_fallback"
+    assert offline.spoken == ["Offline fallback check 4 gigabytes"]
 
-    fake_pyttsx3 = types.ModuleType("pyttsx3")
-    fake_pyttsx3.init = lambda: _FakeEngine()
 
-    backend = DesktopVoiceBackend(default_voice="en-US-AriaNeural")
-    with (
-        patch.object(backend, "_synth_edge_tts", side_effect=RuntimeError("network offline")),
-        patch.dict(sys.modules, {"pyttsx3": fake_pyttsx3}),
-    ):
-        backend.speak("Offline fallback check")
-        assert backend._speech_thread is not None
-        backend._speech_thread.join(timeout=3.0)
+def test_desktop_voice_backend_privacy_gate_and_supertonic_voice_guard() -> None:
+    offline = _StubTts("offline")
+    online = _StubTts("online")
+    hybrid = HybridTtsProvider(
+        offline_provider=offline,
+        online_provider=online,
+        connectivity_probe=lambda: True,
+    )
 
-    assert spoken_texts == ["Offline fallback check"]
+    backend = DesktopVoiceBackend(tts_provider=hybrid)
+    backend.set_voice("M1")
+    backend.speak("Private check", is_private=True)
+    assert backend._speech_thread is not None
+    backend._speech_thread.join(timeout=3.0)
+
+    assert backend.last_decision is not None
+    assert backend.last_decision.backend == "offline"
+    assert backend.last_decision.reason == "privacy_gate"
+    assert offline.voices_used == ["M1"]
+
+    backend.speak("Public check", is_private=False)
+    assert backend._speech_thread is not None
+    backend._speech_thread.join(timeout=3.0)
+
+    assert backend.last_decision.backend == "online"
+    assert online.voices_used == [DEFAULT_EDGE_VOICE]
 
 
 def test_desktop_voice_backend_barge_in_interrupts_active_playback() -> None:
-    backend = DesktopVoiceBackend()
+    stub = _StubTts("tts")
+    backend = DesktopVoiceBackend(tts_provider=stub)
     fake_proc = MagicMock()
     fake_proc.poll.return_value = None
 
@@ -61,22 +112,13 @@ def test_desktop_voice_backend_barge_in_interrupts_active_playback() -> None:
     backend.interrupt_speech()
 
     assert backend._stop_event.is_set()
+    assert stub.stop_calls == 1
     fake_proc.terminate.assert_called_once()
 
 
 def test_mainwindow_assistant_reply_speaks_only_when_tts_enabled() -> None:
     _get_qapp()
     spoken: list[str] = []
-
-    class _SpyBackend:
-        def start_listening(self) -> None:
-            return None
-
-        def stop_listening(self) -> None:
-            return None
-
-        def speak(self, text: str) -> None:
-            spoken.append(text)
 
     window = MainWindow.__new__(MainWindow)
     vc = SimpleNamespace(
