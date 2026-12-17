@@ -55,7 +55,7 @@ class ResponsePreferences(BaseModel):
     ask_clarifying_questions_when_ambiguous: bool = True
     custom_instructions: OptionalNote = None
 
-    def to_system_instructions(self) -> str:
+    def to_system_instructions(self, *, spoken: bool = False) -> str:
         """Compile preferences into concise, deterministic prompt guidance."""
         verbosity_rules = {
             ResponseVerbosity.CONCISE: "Keep responses brief and to the point.",
@@ -75,15 +75,23 @@ class ResponsePreferences(BaseModel):
             ResponseFormat.MARKDOWN: "Use clean Markdown formatting when helpful.",
         }
 
-        lines = [
-            "Response preferences:",
-            f"- Language: Respond in {self.language}.",
-            f"- Verbosity: {verbosity_rules[self.verbosity]}",
-            f"- Tone: {tone_rules[self.tone]}",
-            f"- Format: {format_rules[self.output_format]}",
-        ]
-        if self.include_code_examples:
-            lines.append("- Examples: Include runnable code examples when relevant.")
+        if spoken:
+            lines = [
+                "Response preferences (spoken voice turn):",
+                f"- Tone: {tone_rules[self.tone]}",
+            ]
+            if self.language.strip().lower() != "english":
+                lines.append(f"- Language override: Respond in {self.language}.")
+        else:
+            lines = [
+                "Response preferences:",
+                f"- Language: Respond in {self.language}.",
+                f"- Verbosity: {verbosity_rules[self.verbosity]}",
+                f"- Tone: {tone_rules[self.tone]}",
+                f"- Format: {format_rules[self.output_format]}",
+            ]
+            if self.include_code_examples:
+                lines.append("- Examples: Include runnable code examples when relevant.")
         if self.ask_clarifying_questions_when_ambiguous:
             lines.append(
                 "- Clarification: If a request is ambiguous or missing critical details, "

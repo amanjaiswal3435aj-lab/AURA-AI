@@ -282,8 +282,17 @@ class ConversationEngine:
         analysis: TurnAnalysis,
         preferences: ResponsePreferences,
         current_user_message: str,
+        spoken: bool = False,
     ) -> ContextWindowResult:
-        extra_notes: list[str] = [preferences.to_system_instructions()]
+        if spoken:
+            from aura.voice.sanitizer import AURA_MULTILINGUAL_VOICE_PROMPT
+
+            extra_notes: list[str] = [
+                AURA_MULTILINGUAL_VOICE_PROMPT,
+                preferences.to_system_instructions(spoken=True),
+            ]
+        else:
+            extra_notes = [preferences.to_system_instructions()]
         if analysis.context_note:
             extra_notes.append(analysis.context_note)
 
@@ -346,6 +355,7 @@ class ConversationEngine:
         retry_policy: RetryPolicy | None = None,
         fallback_policy: FallbackPolicy | None = None,
         timeout_seconds: float | None = None,
+        spoken: bool = False,
     ) -> ConversationTurnResult:
         """Process one non-streamed conversation turn with bounded context and persistence."""
         validated_message = self._validate_user_message(user_message)
@@ -400,6 +410,7 @@ class ConversationEngine:
                 analysis=analysis,
                 preferences=active_preferences,
                 current_user_message=validated_message,
+                spoken=spoken,
             )
             request = GenerationRequest(
                 model_id=resolved_model_id,
@@ -457,6 +468,7 @@ class ConversationEngine:
         retry_policy: RetryPolicy | None = None,
         fallback_policy: FallbackPolicy | None = None,
         timeout_seconds: float | None = None,
+        spoken: bool = False,
     ) -> AsyncIterator[ConversationStreamEvent]:
         """Stream ordered response chunks and persist the completed assistant message."""
         validated_message = self._validate_user_message(user_message)
@@ -471,6 +483,7 @@ class ConversationEngine:
             retry_policy=retry_policy,
             fallback_policy=fallback_policy,
             timeout_seconds=timeout_seconds,
+            spoken=spoken,
         )
 
     async def _stream_message_impl(
@@ -485,6 +498,7 @@ class ConversationEngine:
         retry_policy: RetryPolicy | None,
         fallback_policy: FallbackPolicy | None,
         timeout_seconds: float | None,
+        spoken: bool = False,
     ) -> AsyncIterator[ConversationStreamEvent]:
         lock = self._get_lock(conversation_id)
 
@@ -545,6 +559,7 @@ class ConversationEngine:
                 analysis=analysis,
                 preferences=preferences,
                 current_user_message=user_message,
+                spoken=spoken,
             )
             request = GenerationRequest(
                 model_id=resolved_model_id,

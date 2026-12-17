@@ -1697,6 +1697,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Streaming response...")
 
         target_conv_id = self._active_conversation_id
+        voice_controls = getattr(self._chat_workspace, "voice_controls", None)
+        tts_checker = getattr(voice_controls, "is_tts_enabled", None)
+        is_spoken = (
+            bool(tts_checker())
+            if callable(tts_checker)
+            else bool(getattr(voice_controls, "_tts_enabled", False))
+        )
 
         async def _stream_turn(emit: ProgressEmitter) -> tuple[UUID, ConversationRecord]:
             engine = self._bridge.application.conversation_engine
@@ -1706,7 +1713,7 @@ class MainWindow(QMainWindow):
                 conv_id = created.conversation_id
 
             final_conv: ConversationRecord | None = None
-            async for event in engine.stream_message(conv_id, user_message):
+            async for event in engine.stream_message(conv_id, user_message, spoken=is_spoken):
                 emit(event)
                 if event.is_final and event.turn_result is not None:
                     final_conv = event.turn_result.conversation
