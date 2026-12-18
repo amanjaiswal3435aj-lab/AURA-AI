@@ -61,7 +61,9 @@ def test_voice_prompt_enforces_latest_message_script_without_bleed() -> None:
 async def test_ollama_vision_provider_gemma4_defaults() -> None:
     import json
     from types import SimpleNamespace
+
     import httpx
+
     from aura.multimodal.providers import OllamaVisionProvider
 
     captured: dict = {}
@@ -85,7 +87,9 @@ async def test_ollama_vision_provider_gemma4_defaults() -> None:
 @pytest.mark.asyncio
 async def test_ollama_vision_extractor_passes_think_false_and_num_ctx(tmp_path) -> None:
     import json
+
     import httpx
+
     from aura.knowledge.extractors import OllamaVisionImageExtractor
 
     captured: dict = {}

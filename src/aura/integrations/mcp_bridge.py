@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class McpBridgeError(RuntimeError):
@@ -240,20 +243,20 @@ class McpStdioClient:
             try:
                 proc.stdin.close()
                 await proc.stdin.wait_closed()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Ignored OSError closing MCP stdin: %s", exc)
         if proc.returncode is None:
             try:
                 proc.terminate()
             except ProcessLookupError:
-                pass
+                logger.debug("MCP process already exited before terminate.")
             try:
                 await asyncio.wait_for(proc.wait(), timeout=3.0)
             except TimeoutError:
                 try:
                     proc.kill()
                 except ProcessLookupError:
-                    pass
+                    logger.debug("MCP process already exited before kill.")
                 await proc.wait()
         transport = getattr(proc, "_transport", None)
         if transport is not None:

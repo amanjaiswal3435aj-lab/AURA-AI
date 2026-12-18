@@ -1,4 +1,3 @@
-from aura.core.config import DEFAULT_UI_PRESET_MODELS
 """Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
 
 import asyncio
@@ -9,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -1382,7 +1381,7 @@ class MainWindow(QMainWindow):
             if status_bar is not None:
                 status_bar.showMessage(message, timeout_ms)
         except RuntimeError:
-            pass
+            return
 
     def _show_status_message(self, message: str, timeout_ms: int = 0) -> None:
         """Thread-safe wrapper for QStatusBar.showMessage."""
@@ -1392,7 +1391,7 @@ class MainWindow(QMainWindow):
         try:
             self._status_message_requested.emit(message, int(timeout_ms))
         except RuntimeError:
-            pass
+            return
 
     def _apply_mode_and_filter_models(
         self,
@@ -1404,7 +1403,7 @@ class MainWindow(QMainWindow):
                 payload = tuple(models) if models is not None else None
                 self._mode_filter_requested.emit(payload)
             except RuntimeError:
-                pass
+                return bool(getattr(self, "_last_probed_online", True))
             return bool(getattr(self, "_last_probed_online", True))
 
         import os
