@@ -861,6 +861,189 @@ class BrowserResearchTool(BaseTool[BrowserResearchInput, BrowserResearchOutput])
         )
 
 
+BrowserInteractAction = Literal[
+    "click",
+    "double_click",
+    "type",
+    "press_key",
+    "scroll",
+    "wait",
+    "back",
+    "forward",
+    "reload",
+]
+
+
+class BrowserInteractiveElement(StrictToolModel):
+    """Compact summary of one visible interactive DOM element."""
+
+    index: int
+    tag: str
+    role: str
+    label: str
+    selector: str
+    value_preview: str = ""
+    href: str = ""
+    disabled: bool = False
+
+
+class BrowserInspectPageInput(StrictToolModel):
+    """Input for inspecting visible interactive controls on an open browser tab."""
+
+    tab_id: str | None = Field(default=None, min_length=1, max_length=64)
+    max_elements: int = Field(default=35, ge=1, le=80)
+
+
+class BrowserInspectPageOutput(StrictToolModel):
+    """Numbered interactive elements observed on the active browser page."""
+
+    tab_id: str
+    url: str
+    title: str
+    elements: list[BrowserInteractiveElement]
+    total_found: int
+    truncated: bool = False
+    injection_warnings: list[str] = Field(default_factory=list)
+
+
+class BrowserInteractInput(StrictToolModel):
+    """Input for universal interactive browser control (click, type, key, scroll, wait)."""
+
+    action: BrowserInteractAction
+    tab_id: str | None = Field(default=None, min_length=1, max_length=64)
+    element_index: int | None = Field(default=None, ge=1, le=200)
+    selector: str | None = Field(default=None, min_length=1, max_length=240)
+    text: str | None = Field(default=None, max_length=2000)
+    key: str | None = Field(default=None, min_length=1, max_length=64)
+    scroll_y: int = Field(default=600, ge=-5000, le=5000)
+    wait_ms: int = Field(default=300, ge=0, le=10000)
+    submit: bool = False
+
+
+class BrowserInteractOutput(StrictToolModel):
+    """Sanitized page state observed immediately after a browser interaction."""
+
+    tab_id: str
+    action: BrowserInteractAction
+    url: str
+    title: str
+    text_digest: str
+    fenced_text: str
+    injection_warnings: list[str] = Field(default_factory=list)
+
+
+class BrowserInspectPageTool(BaseTool[BrowserInspectPageInput, BrowserInspectPageOutput]):
+    """Inspect visible interactive DOM elements (buttons, inputs, links, players) in a tab."""
+
+    def __init__(self, manager: BrowserSessionManager) -> None:
+        self._manager = manager
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name="browser_inspect_page",
+            description=(
+                "List numbered visible interactive elements (buttons, inputs, links, tabs, "
+                "media controls) on the active browser page so subsequent actions can target them."
+            ),
+            category=ToolCategory.WEB,
+            risk_level=ToolRiskLevel.READ_ONLY,
+            side_effects=False,
+            idempotent=True,
+            retryable=True,
+            timeout_seconds=15.0,
+            max_output_chars=16000,
+        )
+
+    @property
+    def input_model(self) -> type[BrowserInspectPageInput]:
+        return BrowserInspectPageInput
+
+    @property
+    def output_model(self) -> type[BrowserInspectPageOutput]:
+        return BrowserInspectPageOutput
+
+    async def execute(self, params: BrowserInspectPageInput) -> BrowserInspectPageOutput:
+        try:
+            data = await self._manager.inspect_page_elements(
+                tab_id=params.tab_id,
+                max_elements=params.max_elements,
+            )
+        except BrowserError as exc:
+            raise ToolExecutionError(str(exc)) from exc
+        elements = [
+            BrowserInteractiveElement.model_validate(item)
+            for item in data.get("elements", [])
+        ]
+        return BrowserInspectPageOutput(
+            tab_id=str(data.get("tab_id") or ""),
+            url=str(data.get("url") or ""),
+            title=str(data.get("title") or ""),
+            elements=elements,
+            total_found=int(data.get("total_found", len(elements))),
+            truncated=bool(data.get("truncated", False)),
+            injection_warnings=list(data.get("injection_warnings", [])),
+        )
+
+
+class BrowserInteractTool(BaseTool[BrowserInteractInput, BrowserInteractOutput]):
+    """Click, type, press keys, scroll, wait, or navigate history on any open browser page."""
+
+    def __init__(self, manager: BrowserSessionManager) -> None:
+        self._manager = manager
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name="browser_interact",
+            description=(
+                "Interact with any web page element by index, CSS selector, or visible text: "
+                "click, double_click, type (with optional submit), press_key, scroll, wait, "
+                "back, forward, or reload."
+            ),
+            category=ToolCategory.WEB,
+            risk_level=ToolRiskLevel.EXTERNAL_NETWORK,
+            side_effects=True,
+            idempotent=False,
+            retryable=False,
+            timeout_seconds=25.0,
+            max_output_chars=16000,
+        )
+
+    @property
+    def input_model(self) -> type[BrowserInteractInput]:
+        return BrowserInteractInput
+
+    @property
+    def output_model(self) -> type[BrowserInteractOutput]:
+        return BrowserInteractOutput
+
+    async def execute(self, params: BrowserInteractInput) -> BrowserInteractOutput:
+        try:
+            snap = await self._manager.interact_page(
+                action=params.action,
+                tab_id=params.tab_id,
+                selector=params.selector,
+                element_index=params.element_index,
+                text=params.text,
+                key=params.key,
+                scroll_y=params.scroll_y,
+                wait_ms=params.wait_ms,
+                submit=params.submit,
+            )
+        except BrowserError as exc:
+            raise ToolExecutionError(str(exc)) from exc
+        return BrowserInteractOutput(
+            tab_id=snap.tab_id,
+            action=params.action,
+            url=snap.final_url,
+            title=snap.title,
+            text_digest=snap.text_digest,
+            fenced_text=snap.fenced_text,
+            injection_warnings=list(snap.injection_warnings),
+        )
+
+
 def create_browser_tools(
     manager: BrowserSessionManager,
     approved_directories: Sequence[Path] = (),
@@ -879,4 +1062,6 @@ def create_browser_tools(
         BrowserDownloadFileTool(manager, approved_directories),
         BrowserUploadFileTool(manager, approved_directories),
         BrowserResearchTool(manager),
+        BrowserInspectPageTool(manager),
+        BrowserInteractTool(manager),
     )

@@ -2,13 +2,15 @@
 
 import asyncio
 import ctypes
+import logging
 import os
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Collection
 from ctypes import wintypes
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import psutil
 from pydantic import Field
@@ -22,6 +24,8 @@ from aura.tools.contracts import (
 )
 from aura.tools.exceptions import ToolExecutionError
 from aura.tools.path_security import is_reparse_point_or_symlink
+
+logger = logging.getLogger(__name__)
 
 if sys.platform == "win32":
     import winreg
@@ -539,6 +543,40 @@ class InteractUIControlOutput(StrictToolModel):
     action: UIControlAction
     succeeded: bool
     observed_text: str | None = None
+
+
+class UIControlSnapshot(StrictToolModel):
+    """Compact UI Automation or Win32 control entry inside a desktop window."""
+
+    index: int
+    name: str
+    control_type: str
+    automation_id: str = ""
+    enabled: bool = True
+    offscreen: bool = False
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+    value_preview: str = ""
+
+
+class InspectWindowUIInput(StrictToolModel):
+    """Inspect interactive UI controls in a target or foreground desktop window."""
+
+    app_name: str | None = Field(default=None, min_length=1, max_length=260)
+    title_contains: str | None = Field(default=None, min_length=1, max_length=200)
+    hwnd: int | None = Field(default=None, ge=1)
+    max_controls: int = Field(default=40, ge=1, le=80)
+
+
+class InspectWindowUIOutput(StrictToolModel):
+    """Observed desktop window metadata and interactive UI controls."""
+
+    hwnd: int
+    app_name: str
+    window_title: str
+    backend_mode: str
+    controls: list[UIControlSnapshot]
+    total_found: int
+    truncated: bool = False
 
 
 @runtime_checkable
@@ -1124,6 +1162,334 @@ class Win32ApplicationBackend:
             return CloseApplicationReport(closed_processes=(target_ident,))
         return CloseApplicationReport(remaining_processes=(target_ident,))
 
+    @staticmethod
+    def _uia_type_label(control_type_id: int) -> str:
+        mapping = {
+            50000: "Button",
+            50002: "CheckBox",
+            50003: "ComboBox",
+            50004: "Edit",
+            50005: "Hyperlink",
+            50006: "Image",
+            50007: "ListItem",
+            50008: "List",
+            50009: "Menu",
+            50010: "MenuBar",
+            50011: "MenuItem",
+            50013: "RadioButton",
+            50015: "Slider",
+            50018: "Tab",
+            50019: "TabItem",
+            50020: "Text",
+            50021: "ToolBar",
+            50023: "Tree",
+            50024: "TreeItem",
+            50025: "Custom",
+            50026: "Group",
+            50030: "Document",
+            50032: "Window",
+            50033: "Pane",
+        }
+        return mapping.get(int(control_type_id), f"Type_{control_type_id}")
+
+    def _inspect_window_ui_uia(
+        self,
+        hwnd: int,
+        *,
+        max_controls: int = 40,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        try:
+            import comtypes
+            import comtypes.client
+        except ImportError:
+            return None
+
+        com_init = False
+        try:
+            comtypes.CoInitialize()
+            com_init = True
+        except OSError as exc:
+            logger.debug("COM already initialized on worker thread: %s", exc)
+
+        try:
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                interface=uia_mod.IUIAutomation,
+            )
+            root = uia.ElementFromHandle(int(hwnd))
+            if root is None:
+                return None
+            walker = uia.ControlViewWalker
+            queue: deque[tuple[Any, int]] = deque([(root, 0)])
+            controls: list[dict[str, Any]] = []
+            visited = 0
+            total_found = 0
+            max_nodes = 260
+            max_depth = 6
+            interesting_types = {
+                50000, 50002, 50003, 50004, 50005, 50007, 50011,
+                50013, 50015, 50018, 50019, 50024, 50030,
+            }
+
+            while queue and visited < max_nodes:
+                elem, depth = queue.popleft()
+                visited += 1
+                if depth > 0:
+                    try:
+                        name = str(elem.CurrentName or "").strip()
+                        auto_id = str(elem.CurrentAutomationId or "").strip()
+                        ctype = int(elem.CurrentControlType)
+                        enabled = bool(elem.CurrentIsEnabled)
+                        offscreen = bool(elem.CurrentIsOffscreen)
+                        is_password = bool(elem.CurrentIsPassword)
+                        rect_obj = elem.CurrentBoundingRectangle
+                        rect = (
+                            int(rect_obj.left),
+                            int(rect_obj.top),
+                            int(rect_obj.right),
+                            int(rect_obj.bottom),
+                        )
+                    except Exception as exc:
+                        logger.debug("Skipping unreadable UIA element: %s", exc)
+                        continue
+
+                    if not offscreen and (name or auto_id) and (
+                        ctype in interesting_types or bool(name)
+                    ):
+                        total_found += 1
+                        if len(controls) < max_controls:
+                            val_preview = ""
+                            if not is_password and ctype in {50003, 50004, 50030}:
+                                try:
+                                    pat_unk = elem.GetCurrentPattern(10002)
+                                    if pat_unk:
+                                        val_pat = pat_unk.QueryInterface(
+                                            uia_mod.IUIAutomationValuePattern
+                                        )
+                                        val_preview = str(val_pat.CurrentValue or "")[:100]
+                                except Exception as exc:
+                                    logger.debug("UIA ValuePattern unavailable: %s", exc)
+                            controls.append(
+                                {
+                                    "index": len(controls) + 1,
+                                    "name": name[:160],
+                                    "control_type": self._uia_type_label(ctype),
+                                    "automation_id": auto_id[:120],
+                                    "enabled": enabled,
+                                    "offscreen": offscreen,
+                                    "rect": rect,
+                                    "value_preview": val_preview,
+                                }
+                            )
+
+                if depth < max_depth:
+                    try:
+                        child = walker.GetFirstChildElement(elem)
+                    except Exception as exc:
+                        logger.debug("UIA GetFirstChildElement failed: %s", exc)
+                        child = None
+                    sibling_budget = 0
+                    while child is not None and sibling_budget < 60:
+                        queue.append((child, depth + 1))
+                        sibling_budget += 1
+                        try:
+                            child = walker.GetNextSiblingElement(child)
+                        except Exception as exc:
+                            logger.debug("UIA GetNextSiblingElement failed: %s", exc)
+                            break
+            return controls, total_found
+        except Exception as exc:
+            logger.debug("UIA window inspection unavailable for hwnd %s: %s", hwnd, exc)
+            return None
+        finally:
+            if com_init:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception as exc:
+                    logger.debug("COM CoUninitialize ignored: %s", exc)
+
+    def _interact_ui_control_uia(
+        self,
+        hwnd: int,
+        *,
+        control_name: str,
+        action: UIControlAction,
+        text: str | None,
+    ) -> tuple[bool, str | None] | None:
+        try:
+            import comtypes
+            import comtypes.client
+        except ImportError:
+            return None
+
+        needle = control_name.strip().lower()
+        com_init = False
+        try:
+            comtypes.CoInitialize()
+            com_init = True
+        except OSError as exc:
+            logger.debug("COM already initialized on worker thread: %s", exc)
+
+        try:
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                interface=uia_mod.IUIAutomation,
+            )
+            root = uia.ElementFromHandle(int(hwnd))
+            if root is None:
+                return None
+            walker = uia.ControlViewWalker
+            queue: deque[tuple[Any, int]] = deque([(root, 0)])
+            visited = 0
+            best_partial: Any = None
+            target: Any = None
+
+            while queue and visited < 300:
+                elem, depth = queue.popleft()
+                visited += 1
+                if depth > 0:
+                    try:
+                        ename = str(elem.CurrentName or "").strip().lower()
+                        eauto = str(elem.CurrentAutomationId or "").strip().lower()
+                    except Exception as exc:
+                        logger.debug("Skipping unreadable UIA candidate: %s", exc)
+                        continue
+                    if needle == ename or (eauto and needle == eauto):
+                        target = elem
+                        break
+                    if best_partial is None and (needle in ename or (eauto and needle in eauto)):
+                        best_partial = elem
+
+                if depth < 6:
+                    try:
+                        child = walker.GetFirstChildElement(elem)
+                    except Exception as exc:
+                        logger.debug("UIA child traversal error: %s", exc)
+                        child = None
+                    sibs = 0
+                    while child is not None and sibs < 60:
+                        queue.append((child, depth + 1))
+                        sibs += 1
+                        try:
+                            child = walker.GetNextSiblingElement(child)
+                        except Exception as exc:
+                            logger.debug("UIA sibling traversal error: %s", exc)
+                            break
+
+            chosen = target or best_partial
+            if chosen is None:
+                return None
+
+            if action == "focus":
+                chosen.SetFocus()
+                return True, None
+            if action == "click":
+                for pat_id, iface_name, method_name in (
+                    (10000, "IUIAutomationInvokePattern", "Invoke"),
+                    (10015, "IUIAutomationTogglePattern", "Toggle"),
+                    (10010, "IUIAutomationSelectionItemPattern", "Select"),
+                ):
+                    try:
+                        pat_unk = chosen.GetCurrentPattern(pat_id)
+                        if pat_unk:
+                            pat = pat_unk.QueryInterface(getattr(uia_mod, iface_name))
+                            getattr(pat, method_name)()
+                            return True, None
+                    except Exception as exc:
+                        logger.debug("UIA pattern %s unavailable: %s", iface_name, exc)
+                chosen.SetFocus()
+                return True, None
+            if action == "set_text":
+                if text is None:
+                    raise ToolExecutionError("Action set_text requires a non-null text value.")
+                try:
+                    pat_unk = chosen.GetCurrentPattern(10002)
+                    if pat_unk:
+                        val_pat = pat_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
+                        val_pat.SetValue(text)
+                        return True, text
+                except Exception as exc:
+                    logger.debug("UIA ValuePattern.SetValue failed: %s", exc)
+                    return None
+                return None
+
+            # read_text
+            if bool(chosen.CurrentIsPassword):
+                return True, "[REDACTED_PASSWORD]"
+            try:
+                pat_unk = chosen.GetCurrentPattern(10002)
+                if pat_unk:
+                    val_pat = pat_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
+                    return True, str(val_pat.CurrentValue or "")
+            except Exception as exc:
+                logger.debug("UIA ValuePattern read fallback to CurrentName: %s", exc)
+            return True, str(chosen.CurrentName or "")
+        except ToolExecutionError:
+            raise
+        except Exception as exc:
+            logger.debug("UIA interact_ui_control fallback to Win32: %s", exc)
+            return None
+        finally:
+            if com_init:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception as exc:
+                    logger.debug("COM CoUninitialize ignored: %s", exc)
+
+    def inspect_window_ui(
+        self,
+        hwnd: int,
+        *,
+        max_controls: int = 40,
+    ) -> tuple[str, tuple[dict[str, Any], ...], int]:
+        """Inspect visible controls of a window using UI Automation with Win32 fallback."""
+        self._ensure_windows()
+        limit = max(1, min(int(max_controls), 80))
+        uia_result = self._inspect_window_ui_uia(hwnd, max_controls=limit)
+        if uia_result is not None and uia_result[0]:
+            controls, total = uia_result
+            return "uia", tuple(controls), total
+
+        user32 = _get_win32_user32()
+        if _WNDENUMPROC is None:
+            return "win32", (), 0
+        collected: list[dict[str, Any]] = []
+        total_found = 0
+
+        def _enum_cb(child_hwnd: int, _lparam: int) -> bool:
+            nonlocal total_found
+            length = int(user32.GetWindowTextLengthW(child_hwnd))
+            label = ""
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(child_hwnd, buf, length + 1)
+                label = buf.value.strip()
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(child_hwnd, cls_buf, 128)
+            cls_name = cls_buf.value.strip()
+            if label or cls_name:
+                total_found += 1
+                if len(collected) < limit:
+                    collected.append(
+                        {
+                            "index": len(collected) + 1,
+                            "name": label[:160],
+                            "control_type": cls_name[:80] or "Win32Control",
+                            "automation_id": "",
+                            "enabled": True,
+                            "offscreen": False,
+                            "rect": (0, 0, 0, 0),
+                            "value_preview": "",
+                        }
+                    )
+            return True
+
+        cb = _WNDENUMPROC(_enum_cb)
+        user32.EnumChildWindows(hwnd, cb, 0)
+        return "win32", tuple(collected), total_found
+
     def interact_ui_control(
         self,
         hwnd: int,
@@ -1133,6 +1499,14 @@ class Win32ApplicationBackend:
         text: str | None,
     ) -> tuple[bool, str | None]:
         self._ensure_windows()
+        uia_outcome = self._interact_ui_control_uia(
+            hwnd,
+            control_name=control_name,
+            action=action,
+            text=text,
+        )
+        if uia_outcome is not None:
+            return uia_outcome
         user32 = _get_win32_user32()
         if _WNDENUMPROC is None:
             raise ToolExecutionError("Win32 WNDENUMPROC callback type is unavailable.")
@@ -1726,6 +2100,108 @@ class InteractUIControlTool(BaseTool[InteractUIControlInput, InteractUIControlOu
         return await asyncio.to_thread(self._run_sync, params)
 
 
+class InspectWindowUITool(BaseTool[InspectWindowUIInput, InspectWindowUIOutput]):
+    """Inspect interactive UI controls inside a target or active foreground desktop window."""
+
+    def __init__(self, backend: WindowsAppBackend | None = None) -> None:
+        self._backend = backend or Win32ApplicationBackend()
+        self._metadata = ToolMetadata(
+            name="inspect_window_ui",
+            description=(
+                "Inspect interactive UI controls (buttons, text fields, tabs, menu items) "
+                "of a desktop application window or the current active foreground window."
+            ),
+            category=ToolCategory.SYSTEM,
+            risk_level=ToolRiskLevel.READ_ONLY,
+            side_effects=False,
+            idempotent=True,
+            retryable=True,
+            timeout_seconds=15.0,
+            max_output_chars=16000,
+        )
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return self._metadata
+
+    @property
+    def input_model(self) -> type[InspectWindowUIInput]:
+        return InspectWindowUIInput
+
+    @property
+    def output_model(self) -> type[InspectWindowUIOutput]:
+        return InspectWindowUIOutput
+
+    def _run_sync(self, params: InspectWindowUIInput) -> InspectWindowUIOutput:
+        windows = self._backend.list_windows(
+            app_name=params.app_name,
+            title_contains=params.title_contains,
+            limit=50,
+        )
+        target: WindowInfo | None = None
+        if params.hwnd is not None:
+            for win in windows:
+                if win.hwnd == params.hwnd:
+                    target = win
+                    break
+            if target is None:
+                target = WindowInfo(
+                    hwnd=params.hwnd,
+                    pid=0,
+                    process_name=params.app_name or "unknown",
+                    title=params.title_contains or "",
+                    is_visible=True,
+                    is_minimized=False,
+                    is_maximized=False,
+                    left=0,
+                    top=0,
+                    width=0,
+                    height=0,
+                )
+        else:
+            if (
+                sys.platform == "win32"
+                and params.app_name is None
+                and params.title_contains is None
+            ):
+                try:
+                    fg_hwnd = int(_get_win32_user32().GetForegroundWindow())
+                    for win in windows:
+                        if win.hwnd == fg_hwnd:
+                            target = win
+                            break
+                except Exception as exc:
+                    logger.debug("GetForegroundWindow lookup skipped: %s", exc)
+            if target is None and windows:
+                target = windows[0]
+
+        if target is None:
+            raise ToolExecutionError("No matching desktop window found to inspect.")
+
+        inspect_fn = getattr(self._backend, "inspect_window_ui", None)
+        if not callable(inspect_fn):
+            raise ToolExecutionError(
+                "Active WindowsAppBackend does not support inspect_window_ui."
+            )
+        mode, raw_controls, total_found = inspect_fn(
+            target.hwnd,
+            max_controls=params.max_controls,
+        )
+        controls = [UIControlSnapshot.model_validate(item) for item in raw_controls]
+        return InspectWindowUIOutput(
+            hwnd=target.hwnd,
+            app_name=target.process_name,
+            window_title=target.title,
+            backend_mode=str(mode),
+            controls=controls,
+            total_found=int(total_found),
+            truncated=int(total_found) > len(controls),
+        )
+
+    async def execute(self, params: InspectWindowUIInput) -> InspectWindowUIOutput:
+        return await asyncio.to_thread(self._run_sync, params)
+
+
 def create_windows_app_tools(
     *,
     allowed_applications: Collection[str] = (),
@@ -1742,6 +2218,7 @@ def create_windows_app_tools(
             backend=resolved,
         ),
         ListWindowsTool(resolved),
+        InspectWindowUITool(resolved),
         ActivateWindowTool(
             allowed_applications=allowed_applications,
             protected_processes=protected_processes,

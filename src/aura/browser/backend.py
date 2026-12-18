@@ -599,3 +599,200 @@ class PlaywrightBrowserBackend:
             extracted_at=datetime.now(UTC),
             injection_warnings=warnings,
         )
+
+    async def inspect_page_elements(
+        self,
+        *,
+        tab_id: str | None = None,
+        max_elements: int = 40,
+    ) -> dict[str, Any]:
+        """Return a compact, sanitized list of visible interactive DOM elements."""
+        target_id, page = self._resolve_page(tab_id)
+        limit = max(1, min(int(max_elements), 80))
+        js = r"""
+        (limit) => {
+            document.querySelectorAll('[data-aura-idx]').forEach((el) => {
+                el.removeAttribute('data-aura-idx');
+            });
+            const sel = [
+                'a[href]', 'button', 'input', 'textarea', 'select',
+                '[role="button"]', '[role="link"]', '[role="textbox"]',
+                '[role="searchbox"]', '[role="combobox"]', '[role="tab"]',
+                '[role="menuitem"]', '[role="checkbox"]', '[role="switch"]',
+                '[contenteditable="true"]', 'video', 'audio'
+            ].join(',');
+            const nodes = Array.from(document.querySelectorAll(sel));
+            const out = [];
+            let total = 0;
+            for (const el of nodes) {
+                const style = window.getComputedStyle(el);
+                if (!style || style.display === 'none' || style.visibility === 'hidden') {
+                    continue;
+                }
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 1 || rect.height <= 1) {
+                    continue;
+                }
+                total += 1;
+                if (out.length >= limit) {
+                    continue;
+                }
+                const idx = out.length + 1;
+                el.setAttribute('data-aura-idx', String(idx));
+                const tag = (el.tagName || '').toLowerCase();
+                const inputType =
+                    tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+                const isPassword = inputType === 'password';
+                const label = (
+                    el.getAttribute('aria-label')
+                    || el.getAttribute('title')
+                    || el.getAttribute('placeholder')
+                    || el.innerText
+                    || el.textContent
+                    || ''
+                ).replace(/\s+/g, ' ').trim().slice(0, 140);
+                const rawVal =
+                    !isPassword && typeof el.value === 'string' ? el.value.slice(0, 80) : '';
+                const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '';
+                out.push({
+                    index: idx,
+                    tag: tag,
+                    role: (el.getAttribute('role') || inputType || tag).slice(0, 40),
+                    label: label,
+                    selector: `[data-aura-idx="${idx}"]`,
+                    value_preview: rawVal,
+                    href: href,
+                    disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+                });
+            }
+            return { elements: out, total_found: total };
+        }
+        """
+        raw = await page.evaluate(js, limit)
+        raw_title = str(await page.title())
+        safe_title, title_warnings = sanitize_untrusted_text(raw_title, max_chars=240)
+        raw_elements = raw.get("elements", []) if isinstance(raw, dict) else []
+        total_found = (
+            int(raw.get("total_found", len(raw_elements)))
+            if isinstance(raw, dict)
+            else len(raw_elements)
+        )
+        warnings: list[str] = list(title_warnings)
+        sanitized_elements: list[dict[str, Any]] = []
+        for item in raw_elements:
+            if not isinstance(item, dict):
+                continue
+            safe_label, w1 = sanitize_untrusted_text(str(item.get("label") or ""), max_chars=160)
+            safe_val, w2 = sanitize_untrusted_text(
+                str(item.get("value_preview") or ""),
+                max_chars=100,
+            )
+            warnings.extend(w1)
+            warnings.extend(w2)
+            sanitized_elements.append(
+                {
+                    "index": int(item.get("index") or (len(sanitized_elements) + 1)),
+                    "tag": str(item.get("tag") or "")[:32],
+                    "role": str(item.get("role") or "")[:40],
+                    "label": safe_label,
+                    "selector": str(item.get("selector") or "")[:120],
+                    "value_preview": safe_val,
+                    "href": str(item.get("href") or "")[:200],
+                    "disabled": bool(item.get("disabled", False)),
+                }
+            )
+        return {
+            "tab_id": target_id,
+            "url": str(page.url or "about:blank"),
+            "title": safe_title,
+            "elements": sanitized_elements,
+            "total_found": total_found,
+            "truncated": total_found > len(sanitized_elements),
+            "injection_warnings": list(dict.fromkeys(warnings)),
+        }
+
+    async def interact_page(
+        self,
+        *,
+        action: str,
+        tab_id: str | None = None,
+        selector: str | None = None,
+        element_index: int | None = None,
+        text: str | None = None,
+        key: str | None = None,
+        scroll_y: int = 600,
+        wait_ms: int = 300,
+        submit: bool = False,
+    ) -> PageSnapshot:
+        """Execute a universal interactive action on an open browser tab."""
+        target_id, page = self._resolve_page(tab_id)
+        act = action.strip().lower()
+        resolved_selector = (
+            f'[data-aura-idx="{int(element_index)}"]'
+            if element_index is not None
+            else (selector.strip() if selector else None)
+        )
+
+        def _get_locator() -> Any:
+            if resolved_selector:
+                return page.locator(resolved_selector).first
+            if text and act in {"click", "double_click"}:
+                return page.get_by_text(text, exact=False).first
+            return None
+
+        if act == "click":
+            loc = _get_locator()
+            if loc is None:
+                raise BrowserLifecycleError(
+                    "Action 'click' requires element_index, selector, or text."
+                )
+            await loc.click()
+        elif act == "double_click":
+            loc = _get_locator()
+            if loc is None:
+                raise BrowserLifecycleError(
+                    "Action 'double_click' requires element_index, selector, or text."
+                )
+            await loc.dblclick()
+        elif act == "type":
+            if text is None:
+                raise BrowserLifecycleError("Action 'type' requires a non-null text value.")
+            loc = _get_locator()
+            if loc is not None:
+                await loc.click()
+                await loc.fill(text)
+            else:
+                await page.keyboard.type(text)
+            if submit:
+                await page.keyboard.press("Enter")
+        elif act == "press_key":
+            if not key or not key.strip():
+                raise BrowserLifecycleError("Action 'press_key' requires a non-empty key value.")
+            loc = _get_locator()
+            if loc is not None:
+                await loc.click()
+            await page.keyboard.press(key.strip())
+        elif act == "scroll":
+            await page.mouse.wheel(0, int(scroll_y))
+        elif act == "wait":
+            await page.wait_for_timeout(max(50, min(int(wait_ms), 10000)))
+        elif act == "back":
+            await page.go_back(wait_until="domcontentloaded")
+        elif act == "forward":
+            await page.go_forward(wait_until="domcontentloaded")
+        elif act == "reload":
+            await page.reload(wait_until="domcontentloaded")
+        else:
+            raise BrowserLifecycleError(f"Unsupported browser_interact action: '{action}'.")
+
+        if act != "wait":
+            settle_ms = max(0, min(int(wait_ms), 1500))
+            if settle_ms > 0:
+                await page.wait_for_timeout(settle_ms)
+
+        return await self._snapshot_page(
+            target_id,
+            page,
+            requested_url=str(page.url or "about:blank"),
+            max_chars=min(self._config.max_page_text_chars, 4000),
+        )

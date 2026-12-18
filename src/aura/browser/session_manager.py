@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from aura.browser.backend import BrowserBackend, PlaywrightBrowserBackend
 from aura.browser.contracts import (
@@ -321,4 +322,69 @@ class BrowserSessionManager:
                 file_path,
                 tab_id=tab_id,
             )
+            return self._enforce_snapshot_sanitization(snapshot)
+
+    async def inspect_page_elements(
+        self,
+        *,
+        tab_id: str | None = None,
+        max_elements: int = 40,
+    ) -> dict[str, Any]:
+        """Inspect visible interactive DOM elements in an active tab."""
+        async with self._lock:
+            self._ensure_ready()
+            if not self._backend.is_running:
+                raise BrowserLifecycleError("No browser session is currently running.")
+            inspect_fn = getattr(self._backend, "inspect_page_elements", None)
+            if not callable(inspect_fn):
+                raise BrowserLifecycleError(
+                    "Active browser backend does not support interactive DOM inspection."
+                )
+            return await inspect_fn(tab_id=tab_id, max_elements=max_elements)
+
+    async def interact_page(
+        self,
+        *,
+        action: str,
+        tab_id: str | None = None,
+        selector: str | None = None,
+        element_index: int | None = None,
+        text: str | None = None,
+        key: str | None = None,
+        scroll_y: int = 600,
+        wait_ms: int = 300,
+        submit: bool = False,
+    ) -> PageSnapshot:
+        """Perform a guarded interactive browser action and return a sanitized snapshot."""
+        if action.strip().lower() == "type" and selector and is_sensitive_form_field(selector):
+            raise BrowserSecurityError(
+                f"Sensitive credential or payment selector '{selector}' is blocked."
+            )
+        async with self._lock:
+            self._ensure_ready()
+            if not self._backend.is_running:
+                raise BrowserLifecycleError("No browser session is currently running.")
+            interact_fn = getattr(self._backend, "interact_page", None)
+            if not callable(interact_fn):
+                raise BrowserLifecycleError(
+                    "Active browser backend does not support interactive page actions."
+                )
+            snapshot = await interact_fn(
+                action=action,
+                tab_id=tab_id,
+                selector=selector,
+                element_index=element_index,
+                text=text,
+                key=key,
+                scroll_y=scroll_y,
+                wait_ms=wait_ms,
+                submit=submit,
+            )
+            if snapshot.final_url and snapshot.final_url != "about:blank":
+                validate_and_normalize_url(
+                    snapshot.final_url,
+                    allowed_domains=self._config.allowed_domains,
+                    blocked_domains=self._config.blocked_domains,
+                    allow_http=self._config.allow_http,
+                )
             return self._enforce_snapshot_sanitization(snapshot)
