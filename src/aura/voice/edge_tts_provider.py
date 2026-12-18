@@ -114,7 +114,7 @@ class EdgeTtsOnlineProvider:
                 try:
                     Path(tmp_path).unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    logger.debug("Ignored best-effort voice cleanup error.", exc_info=True)
 
     def _play_mp3(self, path: str, volume: float) -> None:
         clamped_vol = max(0.0, min(1.0, volume))
@@ -185,7 +185,7 @@ class EdgeTtsOnlineProvider:
             try:
                 mci(f"setaudio {alias} volume to {vol_mci}")
             except RuntimeError:
-                pass
+                logger.debug("Ignored best-effort voice cleanup error.", exc_info=True)
             mci(f"play {alias} from 0")
 
             deadline = time.monotonic() + self._playback_timeout_s
@@ -201,7 +201,7 @@ class EdgeTtsOnlineProvider:
             try:
                 mci(f"close {alias}")
             except Exception:
-                pass
+                logger.debug("Ignored best-effort voice cleanup error.", exc_info=True)
 
     def stop_speaking(self) -> None:
         self._stop_event.set()

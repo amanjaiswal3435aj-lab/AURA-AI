@@ -201,4 +201,4 @@ class SupertonicOfflineTtsProvider:
             try:
                 self._fallback.stop_speaking()
             except Exception:
-                pass
+                logger.debug("Ignored best-effort voice cleanup error.", exc_info=True)

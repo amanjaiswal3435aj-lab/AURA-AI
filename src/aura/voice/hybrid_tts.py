@@ -96,5 +96,5 @@ class HybridTtsProvider:
             try:
                 self._online.stop_speaking()
             except Exception:
-                pass
+                logger.debug("Ignored best-effort voice cleanup error.", exc_info=True)
         self._offline.stop_speaking()
