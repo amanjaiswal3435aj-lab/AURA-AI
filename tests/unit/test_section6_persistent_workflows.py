@@ -473,3 +473,65 @@ async def test_dashboard_export_csv_json_markdown_pdf_and_security_boundaries(
             output_path=export_dir / "bad.csv",
             export_format="csv",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["launch", "route"])
+async def test_open_profile_cancelled_error_closes_partial_resources(
+    tmp_path, monkeypatch, cancel_at: str
+) -> None:
+    import asyncio
+    import sys
+    from types import ModuleType
+
+    from aura.browser.persistent_workflows import PlaywrightPersistentDriver
+    from aura.core.config import Settings
+
+    events: list[str] = []
+
+    class _FakeContext:
+        async def route(self, _pattern, _handler) -> None:
+            if cancel_at == "route":
+                raise asyncio.CancelledError("cancelled during route")
+
+        async def close(self) -> None:
+            events.append("ctx.close")
+
+    fake_ctx = _FakeContext()
+
+    class _FakeChromium:
+        async def launch_persistent_context(self, **_kwargs) -> _FakeContext:
+            if cancel_at == "launch":
+                raise asyncio.CancelledError("cancelled during launch")
+            return fake_ctx
+
+    class _FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+        async def stop(self) -> None:
+            events.append("pw.stop")
+
+    fake_pw = _FakePlaywright()
+
+    class _FakeStarter:
+        async def start(self) -> _FakePlaywright:
+            return fake_pw
+
+    fake_mod = ModuleType("playwright.async_api")
+    fake_mod.async_playwright = _FakeStarter
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+
+    driver = PlaywrightPersistentDriver(Settings(_env_file=None).to_browser_config())
+    with pytest.raises(asyncio.CancelledError):
+        await driver.open_profile(
+            tmp_path / "profile",
+            allowed_domains=frozenset({"example.com"}),
+            blocked_domains=frozenset(),
+            allow_http=False,
+        )
+
+    expected = ["pw.stop"] if cancel_at == "launch" else ["ctx.close", "pw.stop"]
+    assert events == expected
+    assert driver._playwright is None
+    assert driver._context is None
