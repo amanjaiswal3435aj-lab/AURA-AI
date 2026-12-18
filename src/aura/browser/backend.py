@@ -218,11 +218,15 @@ class PlaywrightBrowserBackend:
                 if callable(action):
                     await action()
             except Exception as exc:
-                logger.warning("Browser resource teardown error: %s", exc)
+                if "has been closed" in str(exc).lower():
+                    logger.debug("Browser resource already closed during teardown: %s", exc)
+                else:
+                    logger.warning("Browser resource teardown error: %s", exc)
         self._context = None
         self._browser = None
         self._playwright = None
         await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
 
     def _resolve_page(self, tab_id: str | None) -> tuple[str, Any]:
         if not self._running or self._context is None:
