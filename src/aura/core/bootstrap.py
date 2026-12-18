@@ -86,7 +86,7 @@ def build_section8_ecosystem(
     command_handler: Callable[[IncomingBotMessage], Awaitable[str] | str] | None = None,
 ) -> Section8EcosystemBundle:
     """Instantiate Section 8/9 router, MCP registry, connectors, and bridges from Settings."""
-    local_model = settings.ai_default_model or settings.router_local_model
+    local_model = settings.effective_local_model
     router = HybridModelRouter(
         local_model=local_model,
         cloud_model=settings.router_cloud_model,
