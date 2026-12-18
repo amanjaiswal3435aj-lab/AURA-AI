@@ -176,6 +176,7 @@ class PlaywrightBrowserBackend:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
             if not ok:
                 await route.abort("blockedbyclient")
@@ -271,6 +272,7 @@ class PlaywrightBrowserBackend:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
 
         page = await self._context.new_page()
@@ -287,6 +289,7 @@ class PlaywrightBrowserBackend:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
 
         title = str(await page.title())
@@ -342,6 +345,7 @@ class PlaywrightBrowserBackend:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         if not self._running:
             await self.start()
@@ -357,6 +361,7 @@ class PlaywrightBrowserBackend:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         status_code = response.status if response is not None else None
         content_type = response.headers.get("content-type") if response is not None else None
@@ -414,6 +419,7 @@ class PlaywrightBrowserBackend:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
             if not ok or resolved_url in seen_urls or resolved_url == snapshot.final_url:
                 continue
@@ -466,6 +472,7 @@ class PlaywrightBrowserBackend:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         return await self._snapshot_page(
             resolved_id,
@@ -487,6 +494,7 @@ class PlaywrightBrowserBackend:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         if not self._running:
             await self.start()
@@ -506,6 +514,7 @@ class PlaywrightBrowserBackend:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         if not response.ok:
             raise BrowserLifecycleError(

@@ -83,8 +83,8 @@ from aura.voice.providers import (
     LocalTtsAdapter,
     SoundDeviceCaptureAdapter,
 )
-from aura.voice.supertonic_tts_provider import SupertonicOfflineTtsProvider
 from aura.voice.router import resolve_voice_mode
+from aura.voice.supertonic_tts_provider import SupertonicOfflineTtsProvider
 from aura.workflows.contracts import WorkflowDefinition
 from aura.workflows.engine import WorkflowEngine
 
@@ -397,6 +397,9 @@ class Application:
         for tool in create_windows_app_tools(
             allowed_applications=policy_config.allowed_applications,
             protected_processes=policy_config.protected_processes,
+            allow_unrestricted_applications=(
+                policy_config.allow_unrestricted_applications
+            ),
         ):
             self._tool_registry.register(tool)
         for tool in create_desktop_ops_tools(settings.agent_approved_directories):

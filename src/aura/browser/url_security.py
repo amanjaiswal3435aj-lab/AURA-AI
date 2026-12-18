@@ -111,6 +111,7 @@ def is_url_allowed(
     blocked_domains: Iterable[str] = (),
     allow_http: bool = False,
     resolve_dns: bool = False,
+    allow_unrestricted_domains: bool = False,
 ) -> tuple[bool, str]:
     """Evaluate deterministically whether a URL is permitted by browser security policy."""
     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -154,17 +155,21 @@ def is_url_allowed(
         if host_matches_domain(hostname, blocked):
             return False, f"Domain '{hostname}' is explicitly blocked by policy ('{blocked}')."
 
-    allowed_norm = tuple(d for raw in allowed_domains if (d := normalize_domain_pattern(str(raw))))
+    allowed_norm = tuple(
+        d for raw in allowed_domains if (d := normalize_domain_pattern(str(raw)))
+    )
     if not allowed_norm:
+        if not allow_unrestricted_domains:
+            return (
+                False,
+                f"Domain '{hostname}' denied because no browser_allowed_domains "
+                "are configured.",
+            )
+    elif not any(host_matches_domain(hostname, allowed) for allowed in allowed_norm):
         return (
             False,
-            f"Domain '{hostname}' denied because no browser_allowed_domains are configured.",
-        )
-
-    if not any(host_matches_domain(hostname, allowed) for allowed in allowed_norm):
-        return (
-            False,
-            f"Domain '{hostname}' is not in the configured browser_allowed_domains allowlist.",
+            f"Domain '{hostname}' is not in the configured "
+            "browser_allowed_domains allowlist.",
         )
 
     if resolve_dns:
@@ -181,6 +186,7 @@ def validate_and_normalize_url(
     allowed_domains: Iterable[str] = (),
     blocked_domains: Iterable[str] = (),
     allow_http: bool = False,
+    allow_unrestricted_domains: bool = False,
 ) -> str:
     """Validate a URL against all browser security boundaries and return normalized URL."""
     ok, reason = is_url_allowed(
@@ -188,6 +194,7 @@ def validate_and_normalize_url(
         allowed_domains=allowed_domains,
         blocked_domains=blocked_domains,
         allow_http=allow_http,
+        allow_unrestricted_domains=allow_unrestricted_domains,
     )
     if not ok:
         raise BrowserSecurityError(reason)

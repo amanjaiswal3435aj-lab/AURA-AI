@@ -110,6 +110,7 @@ class BrowserSessionManager:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
         async with self._lock:
             self._ensure_ready()
@@ -151,6 +152,7 @@ class BrowserSessionManager:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         async with self._lock:
             self._ensure_ready()
@@ -166,6 +168,7 @@ class BrowserSessionManager:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
             return self._enforce_snapshot_sanitization(snapshot)
 
@@ -220,6 +223,7 @@ class BrowserSessionManager:
                         allowed_domains=self._config.allowed_domains,
                         blocked_domains=self._config.blocked_domains,
                         allow_http=self._config.allow_http,
+                        allow_unrestricted_domains=self._config.allow_unrestricted_domains,
                     )
                 except BrowserSecurityError:
                     continue
@@ -269,6 +273,7 @@ class BrowserSessionManager:
                 allowed_domains=self._config.allowed_domains,
                 blocked_domains=self._config.blocked_domains,
                 allow_http=self._config.allow_http,
+                allow_unrestricted_domains=self._config.allow_unrestricted_domains,
             )
             return self._enforce_snapshot_sanitization(snapshot)
 
@@ -289,6 +294,7 @@ class BrowserSessionManager:
             allowed_domains=self._config.allowed_domains,
             blocked_domains=self._config.blocked_domains,
             allow_http=self._config.allow_http,
+            allow_unrestricted_domains=self._config.allow_unrestricted_domains,
         )
         async with self._lock:
             self._ensure_ready()
@@ -386,5 +392,6 @@ class BrowserSessionManager:
                     allowed_domains=self._config.allowed_domains,
                     blocked_domains=self._config.blocked_domains,
                     allow_http=self._config.allow_http,
+                    allow_unrestricted_domains=self._config.allow_unrestricted_domains,
                 )
             return self._enforce_snapshot_sanitization(snapshot)

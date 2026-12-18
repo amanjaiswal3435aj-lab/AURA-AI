@@ -50,6 +50,7 @@ class BrowserConfig(BaseModel):
     allowed_domains: frozenset[str] = frozenset()
     blocked_domains: frozenset[str] = frozenset()
     allow_http: bool = False
+    allow_unrestricted_domains: bool = False
     headless: bool = True
     max_tabs: int = Field(default=8, ge=1, le=32)
     navigation_timeout_seconds: float = Field(default=20.0, gt=0.0, le=120.0)

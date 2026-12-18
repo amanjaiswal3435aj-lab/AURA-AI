@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     agent_allowed_applications: Annotated[frozenset[str], NoDecode] = frozenset()
     agent_protected_processes: Annotated[frozenset[str], NoDecode] = DEFAULT_PROTECTED_PROCESSES
     agent_allow_desktop_input: bool = False
+    agent_autonomous_execution: bool = False
+    agent_allow_unrestricted_applications: bool = False
     agent_allow_clipboard_read: bool = False
     agent_allow_cloud_sensitive_data: bool = False
     conversation_auto_summarize: bool = True
@@ -88,6 +90,7 @@ class Settings(BaseSettings):
     browser_allowed_domains: Annotated[frozenset[str], NoDecode] = frozenset()
     browser_blocked_domains: Annotated[frozenset[str], NoDecode] = frozenset()
     browser_allow_http: bool = False
+    browser_allow_unrestricted_domains: bool = False
     browser_headless: bool = True
     browser_max_tabs: int = Field(default=8, ge=1, le=32)
     browser_navigation_timeout_seconds: float = Field(default=20.0, gt=0.0, le=120.0)
@@ -384,6 +387,7 @@ class Settings(BaseSettings):
             allowed_domains=self.browser_allowed_domains,
             blocked_domains=self.browser_blocked_domains,
             allow_http=self.browser_allow_http,
+            allow_unrestricted_domains=self.browser_allow_unrestricted_domains,
             headless=self.browser_headless,
             max_tabs=self.browser_max_tabs,
             navigation_timeout_seconds=self.browser_navigation_timeout_seconds,
@@ -407,6 +411,9 @@ class Settings(BaseSettings):
             browser_allow_http=self.browser_allow_http,
             allow_browser_form_submission=self.browser_allow_form_submission,
             allow_browser_file_transfer=self.browser_allow_file_transfer,
+            autonomous_execution=self.agent_autonomous_execution,
+            allow_unrestricted_applications=self.agent_allow_unrestricted_applications,
+            allow_unrestricted_browser_domains=self.browser_allow_unrestricted_domains,
         )
 
     def to_execution_limits(self) -> ExecutionLimits:

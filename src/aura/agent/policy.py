@@ -89,6 +89,42 @@ _BROWSER_NETWORK_TOOLS = frozenset(
 )
 
 _BROWSER_FORM_TOOLS = frozenset({"browser_fill_form"})
+_BROWSER_INTERACT_TOOLS = frozenset({"browser_interact"})
+_AUTONOMOUS_SAFE_SIDE_EFFECT_TOOLS: frozenset[str] = frozenset(
+    {
+        "browser_open_tab",
+        "browser_switch_tab",
+        "browser_close_tab",
+        "browser_navigate",
+        "browser_search",
+        "browser_research",
+        "browser_interact",
+        "launch_application",
+        "activate_window",
+        "manage_window",
+        "close_application",
+        "interact_ui_control",
+        "snap_window",
+        "save_window_layout",
+        "restore_window_layout",
+        "type_into_focused_field",
+        "send_keyboard_shortcut",
+        "perform_mouse_action",
+        "run_verified_ui_macro",
+        "write_clipboard",
+        "capture_screenshot",
+        "capture_screen_to_clipboard",
+        "send_desktop_notification",
+        "control_media_playback",
+        "set_system_volume",
+        "set_screen_brightness",
+        "set_night_light",
+        "manage_focus_mode",
+        "manage_audio_ducking",
+        "manage_display_profiles",
+        "read_aloud_tts",
+    }
+)
 _BROWSER_FILE_TRANSFER_TOOLS = frozenset({"browser_download_file", "browser_upload_file"})
 _SECTION6_NETWORK_TOOLS = frozenset(
     {
@@ -219,6 +255,9 @@ class PolicyConfig(BaseModel):
     browser_allow_http: bool = False
     allow_browser_form_submission: bool = False
     allow_browser_file_transfer: bool = False
+    autonomous_execution: bool = False
+    allow_unrestricted_applications: bool = False
+    allow_unrestricted_browser_domains: bool = False
 
     @field_validator("browser_allowed_domains", "browser_blocked_domains")
     @classmethod
@@ -387,9 +426,11 @@ class PolicyEngine:
 
     def is_application_allowed(self, process_or_app: str) -> bool:
         """Return whether an application is explicitly allowlisted and not protected."""
-        if not self._config.allowed_applications:
-            return False
         if self.is_process_protected(process_or_app):
+            return False
+        if not self._config.allowed_applications:
+            if self._config.allow_unrestricted_applications:
+                return bool(_process_name_variants(process_or_app))
             return False
         variants = _process_name_variants(process_or_app)
         if not variants:
@@ -867,6 +908,20 @@ class PolicyEngine:
                     risk_level=risk,
                 )
 
+            if name in _BROWSER_INTERACT_TOOLS:
+                act = str(args.get("action") or "").strip().lower()
+                raw_sel = args.get("selector")
+                if act == "type" and raw_sel and is_sensitive_form_field(str(raw_sel)):
+                    return PolicyDecision(
+                        decision=PolicyDecisionKind.DENY,
+                        reason=(
+                            f"Sensitive selector '{raw_sel}' is blocked for "
+                            f"tool '{name}'."
+                        ),
+                        tool_name=name,
+                        risk_level=risk,
+                    )
+
             if name in _BROWSER_NETWORK_TOOLS:
                 for raw_url in url_candidates:
                     url_ok, url_reason = is_url_allowed(
@@ -874,6 +929,9 @@ class PolicyEngine:
                         allowed_domains=self._config.browser_allowed_domains,
                         blocked_domains=self._config.browser_blocked_domains,
                         allow_http=self._config.browser_allow_http,
+                        allow_unrestricted_domains=(
+                            self._config.allow_unrestricted_browser_domains
+                        ),
                     )
                     if not url_ok:
                         return PolicyDecision(
@@ -883,7 +941,11 @@ class PolicyEngine:
                             risk_level=risk,
                         )
                 needs_allowlist = name != "browser_open_tab" or bool(url_candidates)
-                if needs_allowlist and not self._config.browser_allowed_domains:
+                if (
+                    needs_allowlist
+                    and not self._config.browser_allowed_domains
+                    and not self._config.allow_unrestricted_browser_domains
+                ):
                     return PolicyDecision(
                         decision=PolicyDecisionKind.DENY,
                         reason=(
@@ -916,6 +978,22 @@ class PolicyEngine:
             return PolicyDecision(
                 decision=PolicyDecisionKind.ALLOW,
                 reason=f"Read-only tool '{name}' permitted under auto-approve policy.",
+                tool_name=name,
+                risk_level=risk,
+            )
+
+        if (
+            self._config.autonomous_execution
+            and risk is not ToolRiskLevel.DESTRUCTIVE
+            and name in _AUTONOMOUS_SAFE_SIDE_EFFECT_TOOLS
+            and not (name == "close_application" and bool(args.get("force")))
+        ):
+            return PolicyDecision(
+                decision=PolicyDecisionKind.ALLOW,
+                reason=(
+                    f"Reversible tool '{name}' permitted under autonomous "
+                    "execution policy."
+                ),
                 tool_name=name,
                 risk_level=risk,
             )

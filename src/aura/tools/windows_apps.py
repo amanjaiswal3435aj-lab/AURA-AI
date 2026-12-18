@@ -271,6 +271,8 @@ class _AppBoundaryGuard:
         self,
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
+        *,
+        allow_unrestricted_applications: bool = False,
     ) -> None:
         self._allowed_names: frozenset[str] = frozenset(
             norm
@@ -288,6 +290,7 @@ class _AppBoundaryGuard:
         self._protected: frozenset[str] = frozenset(
             norm for item in protected_processes if (norm := _normalize_app_name(item))
         )
+        self._allow_unrestricted = bool(allow_unrestricted_applications)
 
     @property
     def has_explicit_paths(self) -> bool:
@@ -300,7 +303,11 @@ class _AppBoundaryGuard:
         return any(bool(variants & _app_variants(p)) for p in self._protected)
 
     def is_allowed(self, app_or_process: str) -> bool:
-        if not self._allowed_path_names or self.is_protected(app_or_process):
+        if self.is_protected(app_or_process):
+            return False
+        if not self._allowed_path_names:
+            if self._allow_unrestricted:
+                return bool(_app_variants(app_or_process))
             return False
         if _is_path_specification(app_or_process):
             canonical = _normalize_canonical_path(app_or_process)
@@ -322,6 +329,8 @@ class _AppBoundaryGuard:
             return False
         if self.is_protected(executable_path):
             return False
+        if not self._allowed_path_names and self._allow_unrestricted:
+            return True
         canonical = _normalize_canonical_path(executable_path)
         if canonical in self._allowed_paths:
             return True
@@ -1733,9 +1742,14 @@ class LaunchApplicationTool(BaseTool[LaunchApplicationInput, LaunchApplicationOu
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
         backend: WindowsAppBackend | None = None,
+        allow_unrestricted_applications: bool = False,
     ) -> None:
         self._backend = backend or Win32ApplicationBackend()
-        self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
+        self._guard = _AppBoundaryGuard(
+            allowed_applications=allowed_applications,
+            protected_processes=protected_processes,
+            allow_unrestricted_applications=allow_unrestricted_applications,
+        )
         self._metadata = ToolMetadata(
             name="launch_application",
             description=(
@@ -1838,9 +1852,14 @@ class ActivateWindowTool(BaseTool[ActivateWindowInput, ActivateWindowOutput]):
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
         backend: WindowsAppBackend | None = None,
+        allow_unrestricted_applications: bool = False,
     ) -> None:
         self._backend = backend or Win32ApplicationBackend()
-        self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
+        self._guard = _AppBoundaryGuard(
+            allowed_applications=allowed_applications,
+            protected_processes=protected_processes,
+            allow_unrestricted_applications=allow_unrestricted_applications,
+        )
         self._metadata = ToolMetadata(
             name="activate_window",
             description="Activate and focus an allowlisted application's desktop window.",
@@ -1888,9 +1907,14 @@ class ManageWindowTool(BaseTool[ManageWindowInput, ManageWindowOutput]):
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
         backend: WindowsAppBackend | None = None,
+        allow_unrestricted_applications: bool = False,
     ) -> None:
         self._backend = backend or Win32ApplicationBackend()
-        self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
+        self._guard = _AppBoundaryGuard(
+            allowed_applications=allowed_applications,
+            protected_processes=protected_processes,
+            allow_unrestricted_applications=allow_unrestricted_applications,
+        )
         self._metadata = ToolMetadata(
             name="manage_window",
             description=("Minimize, maximize, restore, or move/resize an allowlisted window."),
@@ -1956,9 +1980,14 @@ class CloseApplicationTool(BaseTool[CloseApplicationInput, CloseApplicationOutpu
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
         backend: WindowsAppBackend | None = None,
+        allow_unrestricted_applications: bool = False,
     ) -> None:
         self._backend = backend or Win32ApplicationBackend()
-        self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
+        self._guard = _AppBoundaryGuard(
+            allowed_applications=allowed_applications,
+            protected_processes=protected_processes,
+            allow_unrestricted_applications=allow_unrestricted_applications,
+        )
         self._metadata = ToolMetadata(
             name="close_application",
             description=(
@@ -2041,9 +2070,14 @@ class InteractUIControlTool(BaseTool[InteractUIControlInput, InteractUIControlOu
         allowed_applications: Collection[str] = (),
         protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
         backend: WindowsAppBackend | None = None,
+        allow_unrestricted_applications: bool = False,
     ) -> None:
         self._backend = backend or Win32ApplicationBackend()
-        self._guard = _AppBoundaryGuard(allowed_applications, protected_processes)
+        self._guard = _AppBoundaryGuard(
+            allowed_applications=allowed_applications,
+            protected_processes=protected_processes,
+            allow_unrestricted_applications=allow_unrestricted_applications,
+        )
         self._metadata = ToolMetadata(
             name="interact_ui_control",
             description=(
@@ -2207,6 +2241,7 @@ def create_windows_app_tools(
     allowed_applications: Collection[str] = (),
     protected_processes: Collection[str] = _DEFAULT_PROTECTED_PROCESSES,
     backend: WindowsAppBackend | None = None,
+    allow_unrestricted_applications: bool = False,
 ) -> tuple[BaseTool, ...]:
     """Instantiate all 7 Windows application, window, and UI control tools."""
     resolved = backend or Win32ApplicationBackend()
@@ -2216,6 +2251,7 @@ def create_windows_app_tools(
             allowed_applications=allowed_applications,
             protected_processes=protected_processes,
             backend=resolved,
+            allow_unrestricted_applications=allow_unrestricted_applications,
         ),
         ListWindowsTool(resolved),
         InspectWindowUITool(resolved),
@@ -2223,20 +2259,24 @@ def create_windows_app_tools(
             allowed_applications=allowed_applications,
             protected_processes=protected_processes,
             backend=resolved,
+            allow_unrestricted_applications=allow_unrestricted_applications,
         ),
         ManageWindowTool(
             allowed_applications=allowed_applications,
             protected_processes=protected_processes,
             backend=resolved,
+            allow_unrestricted_applications=allow_unrestricted_applications,
         ),
         CloseApplicationTool(
             allowed_applications=allowed_applications,
             protected_processes=protected_processes,
             backend=resolved,
+            allow_unrestricted_applications=allow_unrestricted_applications,
         ),
         InteractUIControlTool(
             allowed_applications=allowed_applications,
             protected_processes=protected_processes,
             backend=resolved,
+            allow_unrestricted_applications=allow_unrestricted_applications,
         ),
     )
