@@ -116,7 +116,7 @@ class OllamaVisionProvider:
         model_name: str = "qwen3-vl:8b-instruct",
         provider_id: str = "ollama_local_vision",
         priority: int = 10,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float = 180.0,
         num_ctx: int | None = 4096,
         think: bool | None = False,
         transport: httpx.AsyncBaseTransport | None = None,

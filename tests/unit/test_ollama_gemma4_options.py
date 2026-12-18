@@ -72,7 +72,7 @@ async def test_ollama_vision_provider_gemma4_defaults() -> None:
 
     provider = OllamaVisionProvider(transport=httpx.MockTransport(_handler))
     assert provider.spec.model_name == "qwen3-vl:8b-instruct"
-    assert provider._timeout == 120.0
+    assert provider._timeout == 180.0
 
     req = SimpleNamespace(request_id="req-1", prompt="Describe this screenshot.")
     resp = await provider.analyze(req, b"\x89PNG\r\n\x1a\n")
