@@ -113,7 +113,7 @@ class OllamaVisionProvider:
         self,
         *,
         base_url: str = "http://127.0.0.1:11434",
-        model_name: str = "gemma4:12b",
+        model_name: str = "qwen3-vl:8b-instruct",
         provider_id: str = "ollama_local_vision",
         priority: int = 10,
         timeout_seconds: float = 120.0,

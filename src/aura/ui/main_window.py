@@ -1398,7 +1398,7 @@ class MainWindow(QMainWindow):
         )
         preferred_offline = (
             os.environ.get("AURA_OFFLINE_MODEL", ""),
-            "gemma4:12b",
+            "qwen3-vl:8b-instruct",
             "gemma3:4b",
             "llama3.2:3b",
             "qwen2.5:3b",
@@ -1505,7 +1505,7 @@ class MainWindow(QMainWindow):
         )
         preferred_offline = (
             os.environ.get("AURA_OFFLINE_MODEL", ""),
-            "gemma4:12b",
+            "qwen3-vl:8b-instruct",
             "gemma3:4b",
             "llama3.2:3b",
             "qwen2.5:3b",
