@@ -55,3 +55,67 @@ def test_settings_wires_ollama_num_ctx_and_gemma4_defaults(monkeypatch: pytest.M
 def test_voice_prompt_enforces_latest_message_script_without_bleed() -> None:
     assert "Theek hai" not in AURA_MULTILINGUAL_VOICE_PROMPT
     assert "latest message" in AURA_MULTILINGUAL_VOICE_PROMPT.lower()
+
+
+@pytest.mark.asyncio
+async def test_ollama_vision_provider_gemma4_defaults() -> None:
+    import json
+    from types import SimpleNamespace
+    import httpx
+    from aura.multimodal.providers import OllamaVisionProvider
+
+    captured: dict = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"message": {"content": "Desktop editor visible."}})
+
+    provider = OllamaVisionProvider(transport=httpx.MockTransport(_handler))
+    assert provider.spec.model_name == "gemma4:12b"
+    assert provider._timeout == 120.0
+
+    req = SimpleNamespace(request_id="req-1", prompt="Describe this screenshot.")
+    resp = await provider.analyze(req, b"\x89PNG\r\n\x1a\n")
+    assert resp.answer == "Desktop editor visible."
+    assert captured["body"]["model"] == "gemma4:12b"
+    assert captured["body"]["think"] is False
+    assert captured["body"]["options"] == {"num_ctx": 4096}
+
+
+@pytest.mark.asyncio
+async def test_ollama_vision_extractor_passes_think_false_and_num_ctx(tmp_path) -> None:
+    import json
+    import httpx
+    from aura.knowledge.extractors import OllamaVisionImageExtractor
+
+    captured: dict = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"message": {"content": "Extracted diagram text"}})
+
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    extractor = OllamaVisionImageExtractor(
+        model="gemma4:12b",
+        transport=httpx.MockTransport(_handler),
+    )
+    assert extractor._timeout == 120.0
+    try:
+        result = await extractor.extract_image_text(img, width=1024, height=640)
+    finally:
+        await extractor.aclose()
+
+    assert result == ("Extracted diagram text", "ollama_vision:gemma4:12b")
+    assert captured["body"]["think"] is False
+    assert captured["body"]["options"] == {"num_ctx": 4096}
+
+
+def test_settings_to_knowledge_config_wires_vision_options() -> None:
+    s = Settings(_env_file=None, knowledge_vision_model="gemma4:12b", ollama_num_ctx=4096)
+    kc = s.to_knowledge_config()
+    assert kc.vision_model == "gemma4:12b"
+    assert kc.ollama_num_ctx == 4096
+    assert kc.vision_timeout_seconds == s.ollama_read_timeout_seconds
+

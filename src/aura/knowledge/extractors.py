@@ -46,7 +46,9 @@ class OllamaVisionImageExtractor:
         *,
         model: str,
         base_url: str = "http://127.0.0.1:11434",
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 120.0,
+        num_ctx: int | None = 4096,
+        think: bool | None = False,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         from aura.ai.providers.ollama.config import OllamaProviderConfig
@@ -54,6 +56,8 @@ class OllamaVisionImageExtractor:
         self._model = model
         self._base_url = OllamaProviderConfig(base_url=base_url).base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._num_ctx = num_ctx
+        self._think = think
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
 
@@ -95,6 +99,10 @@ class OllamaVisionImageExtractor:
                 }
             ],
         }
+        if self._num_ctx is not None:
+            payload["options"] = {"num_ctx": self._num_ctx}
+        if self._think is not None:
+            payload["think"] = self._think
         client = self._get_client()
         response = await client.post(f"{self._base_url}/api/chat", json=payload)
         response.raise_for_status()

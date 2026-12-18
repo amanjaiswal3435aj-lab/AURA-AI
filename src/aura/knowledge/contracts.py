@@ -71,6 +71,8 @@ class KnowledgeConfig(BaseModel):
     max_context_chunks: int = Field(default=6, ge=1, le=20)
     enable_llm_synthesis: bool = True
     enable_image_vision: bool = False
+    ollama_num_ctx: int | None = Field(default=None, ge=256, le=131072)
+    vision_timeout_seconds: float = Field(default=120.0, gt=0.0, le=600.0)
 
     @field_validator("chunk_overlap_chars")
     @classmethod

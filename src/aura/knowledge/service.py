@@ -82,6 +82,8 @@ class KnowledgeService:
             self._image_extractor = OllamaVisionImageExtractor(
                 model=self._config.vision_model,
                 base_url=self._config.ollama_base_url,
+                timeout_seconds=self._config.vision_timeout_seconds,
+                num_ctx=self._config.ollama_num_ctx,
             )
         else:
             self._image_extractor = None

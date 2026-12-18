@@ -113,14 +113,18 @@ class OllamaVisionProvider:
         self,
         *,
         base_url: str = "http://127.0.0.1:11434",
-        model_name: str = "qwen2.5vl:7b",
+        model_name: str = "gemma4:12b",
         provider_id: str = "ollama_local_vision",
         priority: int = 10,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 120.0,
+        num_ctx: int | None = 4096,
+        think: bool | None = False,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = validate_local_ollama_url(base_url)
         self._timeout = timeout_seconds
+        self._num_ctx = num_ctx
+        self._think = think
         self._transport = transport
         self._spec = VisionProviderSpec(
             provider_id=provider_id,
@@ -157,6 +161,10 @@ class OllamaVisionProvider:
                 },
             ],
         }
+        if self._num_ctx is not None:
+            payload["options"] = {"num_ctx": self._num_ctx}
+        if self._think is not None:
+            payload["think"] = self._think
         async with httpx.AsyncClient(
             timeout=self._timeout,
             follow_redirects=False,

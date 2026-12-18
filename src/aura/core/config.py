@@ -344,6 +344,8 @@ class Settings(BaseSettings):
             ollama_base_url=self.ollama_base_url,
             enable_image_vision=self.knowledge_enable_image_vision,
             enable_llm_synthesis=self.knowledge_enable_llm_synthesis,
+            ollama_num_ctx=self.ollama_num_ctx,
+            vision_timeout_seconds=self.ollama_read_timeout_seconds,
         )
 
     def to_memory_config(self) -> Any:
