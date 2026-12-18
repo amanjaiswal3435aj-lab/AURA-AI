@@ -1,6 +1,3 @@
-DEFAULT_ROUTER_LOCAL_MODEL = "qwen3-vl:8b-instruct"
-DEFAULT_OFFLINE_MODEL = "qwen3-vl:8b-instruct"
-DEFAULT_UI_PRESET_MODELS = ("qwen3-vl:8b-instruct", "gemma3:4b", "qwen2.5-coder:7b")
 """Validated application settings for AURA AI."""
 
 import json
@@ -25,6 +22,10 @@ from aura.conversation.context import ContextWindowConfig
 from aura.conversation.engine import ConversationEngineConfig
 from aura.knowledge.contracts import KnowledgeConfig
 from aura.storage.database import DatabaseConfig
+
+DEFAULT_ROUTER_LOCAL_MODEL = "qwen3-vl:8b-instruct"
+DEFAULT_OFFLINE_MODEL = "qwen3-vl:8b-instruct"
+DEFAULT_UI_PRESET_MODELS = ("qwen3-vl:8b-instruct", "gemma3:4b", "qwen2.5-coder:7b")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -79,6 +80,10 @@ class Settings(BaseSettings):
     agent_max_retries_per_tool_call: int = Field(default=2, ge=0, le=5)
     agent_use_llm_planner: bool = False
     agent_use_llm_synthesis: bool = True
+    agent_use_react_loop: bool = False
+    agent_react_max_history_steps: int = Field(default=6, ge=1, le=20)
+    agent_react_max_tool_catalog: int = Field(default=24, ge=4, le=60)
+    agent_react_max_observation_chars: int = Field(default=1200, ge=200, le=8000)
 
     browser_allowed_domains: Annotated[frozenset[str], NoDecode] = frozenset()
     browser_blocked_domains: Annotated[frozenset[str], NoDecode] = frozenset()
@@ -148,7 +153,11 @@ class Settings(BaseSettings):
     proactive_quiet_hours_start: str | None = None
     proactive_quiet_hours_end: str | None = None
 
-    router_local_model: str = Field(default=DEFAULT_ROUTER_LOCAL_MODEL, min_length=1, max_length=200)
+    router_local_model: str = Field(
+        default=DEFAULT_ROUTER_LOCAL_MODEL,
+        min_length=1,
+        max_length=200,
+    )
     offline_fallback_model: str = Field(default=DEFAULT_OFFLINE_MODEL, min_length=1, max_length=200)
     ui_preset_models: tuple[str, ...] = Field(default=DEFAULT_UI_PRESET_MODELS)
 
@@ -413,6 +422,10 @@ class Settings(BaseSettings):
         return AgentEngineConfig(
             use_llm_planner=self.agent_use_llm_planner,
             use_llm_synthesis=self.agent_use_llm_synthesis,
+            use_react_loop=self.agent_use_react_loop,
+            react_max_history_steps=self.agent_react_max_history_steps,
+            react_max_tool_catalog=self.agent_react_max_tool_catalog,
+            react_max_observation_chars=self.agent_react_max_observation_chars,
         )
 
     def to_workflow_config(self) -> Any:
