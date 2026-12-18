@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -105,6 +105,8 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
 
 class MainWindow(QMainWindow):
     _connectivity_probed = Signal(bool)
+    _mode_filter_requested = Signal(object)
+    _status_message_requested = Signal(str, int)
     login_authenticated = Signal(str)
     """Non-blocking desktop GUI window wired to AURA via AsyncBackendBridge."""
 
@@ -233,7 +235,7 @@ class MainWindow(QMainWindow):
             self._workflow_view,
             self._approval_bridge,
             on_error=self._show_error,
-            on_status=self.statusBar().showMessage,
+            on_status=self._show_status_message,
         )
         self._integrations_controller = IntegrationsController(
             self._bridge,
@@ -249,7 +251,7 @@ class MainWindow(QMainWindow):
             self._bridge,
             self._proactive_view,
             on_error=self._show_error,
-            on_status=self.statusBar().showMessage,
+            on_status=self._show_status_message,
         )
         self._connect_signals()
         self._theme_manager.set_theme(self._theme_manager.mode, target=self)
@@ -443,6 +445,14 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self._nav_list.currentRowChanged.connect(self._on_nav_changed)
+        self._mode_filter_requested.connect(
+            self._apply_mode_and_filter_models,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._status_message_requested.connect(
+            self._apply_status_message,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self._model_bar.model_selected.connect(self._on_model_selected)
         self._model_bar.refresh_requested.connect(lambda: self.refresh_models(refresh=True))
         self._model_bar.theme_toggle_requested.connect(self._on_toggle_theme)
@@ -1355,11 +1365,48 @@ class MainWindow(QMainWindow):
             state = "Online" if is_online else "Offline"
             combo.setItemText(auto_idx, f"Auto ({state})")
 
+    def _is_on_gui_thread(self) -> bool:
+        """Return True when executing on this window's Qt GUI thread."""
+        try:
+            obj_thread = self.thread()
+        except (AttributeError, RuntimeError):
+            return True
+        if obj_thread is None:
+            return True
+        return QThread.currentThread() == obj_thread
+
+    def _apply_status_message(self, message: str, timeout_ms: int = 0) -> None:
+        """Write a status bar message strictly on the Qt GUI thread."""
+        try:
+            status_bar = self.statusBar()
+            if status_bar is not None:
+                status_bar.showMessage(message, timeout_ms)
+        except RuntimeError:
+            pass
+
+    def _show_status_message(self, message: str, timeout_ms: int = 0) -> None:
+        """Thread-safe wrapper for QStatusBar.showMessage."""
+        if self._is_on_gui_thread():
+            self._apply_status_message(message, timeout_ms)
+            return
+        try:
+            self._status_message_requested.emit(message, int(timeout_ms))
+        except RuntimeError:
+            pass
+
     def _apply_mode_and_filter_models(
         self,
         models: list[object] | None = None,
     ) -> bool:
         """Filter model bar to online-only or offline-only and auto-select default."""
+        if not self._is_on_gui_thread():
+            try:
+                payload = tuple(models) if models is not None else None
+                self._mode_filter_requested.emit(payload)
+            except RuntimeError:
+                pass
+            return bool(getattr(self, "_last_probed_online", True))
+
         import os
 
         from aura.ai.connectivity_router import ConnectivityMode, probe_internet
@@ -1438,7 +1485,8 @@ class MainWindow(QMainWindow):
                     ai_manager = self._resolve_ai_manager()
                     if ai_manager is not None and hasattr(ai_manager, "select_model"):
                         ai_manager.select_model(chosen_pid, chosen_id)
-                    if getattr(self, "_bridge", None) is not None:
+                    bridge = getattr(self, "_bridge", None)
+                    if bridge is not None and getattr(bridge, "is_running", True):
                         on_selected = getattr(self, "_on_model_selected", None)
                         if callable(on_selected):
                             on_selected(chosen_pid, chosen_id)
@@ -3155,9 +3203,7 @@ class MainWindow(QMainWindow):
         self.trigger_ask_about_screen()
 
     def _on_multimodal_state_changed(self, state: MultimodalUiState) -> None:
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(f"Voice: {state.voice_state.value}", 3000)
+        self._show_status_message(f"Voice: {state.voice_state.value}", 3000)
 
     def _on_multimodal_prompt_ready(self, prompt: str) -> None:
         cleaned = prompt.strip()
@@ -3313,9 +3359,7 @@ class MainWindow(QMainWindow):
         self._system_tray.notify_health_alert(title, message, critical=critical)
 
     def _on_automation_status_message(self, message: str) -> None:
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(message, 4000)
+        self._show_status_message(message, 4000)
 
     @property
     def web_watcher_poll_timer(self) -> QTimer:
