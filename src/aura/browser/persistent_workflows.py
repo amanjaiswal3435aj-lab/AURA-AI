@@ -564,6 +564,9 @@ class PlaywrightPersistentDriver:
             raise BrowserUnavailableError(
                 f"Failed to launch persistent Chromium profile: {exc}"
             ) from exc
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         had_resource = self._context is not None or self._playwright is not None
@@ -932,13 +935,13 @@ class PersistentBrowserWorkflowEngine:
             )
 
         driver: PersistentBrowserDriver = self._driver_factory()
-        await driver.open_profile(
-            Path(profile.profile_dir),
-            allowed_domains=effective_domains,
-            blocked_domains=self._config.blocked_domains,
-            allow_http=self._config.allow_http,
-        )
         try:
+            await driver.open_profile(
+                Path(profile.profile_dir),
+                allowed_domains=effective_domains,
+                blocked_domains=self._config.blocked_domains,
+                allow_http=self._config.allow_http,
+            )
             capture = await driver.fill_and_submit(
                 normalized_url,
                 fields,
@@ -993,13 +996,13 @@ class PersistentBrowserWorkflowEngine:
 
         selectors = [s for s in (status_selector, eta_selector, location_selector) if s]
         driver: PersistentBrowserDriver = self._driver_factory()
-        await driver.open_profile(
-            Path(profile.profile_dir),
-            allowed_domains=effective_domains,
-            blocked_domains=self._config.blocked_domains,
-            allow_http=self._config.allow_http,
-        )
         try:
+            await driver.open_profile(
+                Path(profile.profile_dir),
+                allowed_domains=effective_domains,
+                blocked_domains=self._config.blocked_domains,
+                allow_http=self._config.allow_http,
+            )
             capture = await driver.visit_and_capture(normalized_url, selectors=selectors)
             final_url = validate_and_normalize_url(
                 capture.final_url,
@@ -1106,13 +1109,13 @@ class PersistentBrowserWorkflowEngine:
         selectors = [price_selector] if price_selector else []
 
         driver: PersistentBrowserDriver = self._driver_factory()
-        await driver.open_profile(
-            Path(profile.profile_dir),
-            allowed_domains=effective_domains,
-            blocked_domains=self._config.blocked_domains,
-            allow_http=self._config.allow_http,
-        )
         try:
+            await driver.open_profile(
+                Path(profile.profile_dir),
+                allowed_domains=effective_domains,
+                blocked_domains=self._config.blocked_domains,
+                allow_http=self._config.allow_http,
+            )
             capture = await driver.visit_and_capture(normalized_url, selectors=selectors)
             final_url = validate_and_normalize_url(
                 capture.final_url,
@@ -1208,15 +1211,15 @@ class PersistentBrowserWorkflowEngine:
         destination = _validate_export_destination(output_path, allowed_roots=roots)
 
         driver: PersistentBrowserDriver = self._driver_factory()
-        await driver.open_profile(
-            Path(profile.profile_dir),
-            allowed_domains=effective_domains,
-            blocked_domains=self._config.blocked_domains,
-            allow_http=self._config.allow_http,
-        )
         row_count = 0
         col_count = 0
         try:
+            await driver.open_profile(
+                Path(profile.profile_dir),
+                allowed_domains=effective_domains,
+                blocked_domains=self._config.blocked_domains,
+                allow_http=self._config.allow_http,
+            )
             if export_format in {"screenshot", "pdf"}:
                 raw_final = await driver.capture_binary_export(
                     normalized_url,
