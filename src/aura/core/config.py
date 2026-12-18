@@ -1,4 +1,4 @@
-DEFAULT_ROUTER_LOCAL_MODEL = "qwen2.5-coder:7b"
+DEFAULT_ROUTER_LOCAL_MODEL = "qwen3-vl:8b-instruct"
 DEFAULT_OFFLINE_MODEL = "qwen3-vl:8b-instruct"
 DEFAULT_UI_PRESET_MODELS = ("qwen3-vl:8b-instruct", "gemma3:4b", "qwen2.5-coder:7b")
 """Validated application settings for AURA AI."""

@@ -35,13 +35,13 @@ def test_bootstrap_default_settings_attaches_core_services_without_polling(
     win = MainWindow(_DummyBridge(settings))  # type: ignore[arg-type]
     try:
         bundle = bootstrap_mainwindow_section8(win, settings)
-        assert bundle.router.local_model == "qwen2.5-coder:7b"
+        assert bundle.router.local_model == "qwen3-vl:8b-instruct"
         assert bundle.mail_client is None
         assert bundle.telegram_transport is None
         assert bundle.notes_vault_dir == tmp_path.resolve() / "vault"
         assert win.is_telegram_polling_active is False
         assert win.is_vault_sync_polling_active is False
-        assert "qwen2.5-coder:7b" in win.integrations_view.router_status_text()
+        assert "qwen3-vl:8b-instruct" in win.integrations_view.router_status_text()
     finally:
         win.close()
 
