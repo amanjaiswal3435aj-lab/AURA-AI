@@ -289,3 +289,79 @@ def test_ask_online_ai_returns_response_and_closes_provider(monkeypatch) -> None
     assert reply == "Online routing confirmed."
     assert initialized["value"] is True
     assert closed["value"] is True
+
+
+def test_mainwindow_cross_thread_mode_filter_and_status_bar() -> None:
+    import logging
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import qInstallMessageHandler
+    from PySide6.QtWidgets import QApplication
+
+    from aura.core.application import Application
+    from aura.core.config import Settings
+    from aura.ui.bridge import AsyncBackendBridge
+    from aura.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    qt_warnings: list[str] = []
+    slot_errors: list[str] = []
+    prev_qt = qInstallMessageHandler(lambda _m, _c, msg: qt_warnings.append(msg))
+    prev_hook = sys.excepthook
+    sys.excepthook = lambda et, ev, _tb: slot_errors.append(f"{et.__name__}: {ev}")
+
+    settings = Settings(_env_file=None)
+    application = Application(settings, logging.getLogger("aura.test.connectivity"))
+    bridge = AsyncBackendBridge(application)
+    win = MainWindow(bridge, enable_tray=False)
+    try:
+        fake_models = [
+            SimpleNamespace(
+                provider_id="ollama",
+                model_id="qwen3-vl:8b-instruct",
+                display_name="qwen3-vl:8b-instruct",
+            ),
+            SimpleNamespace(
+                provider_id="openai",
+                model_id="openai/gpt-oss-120b",
+                display_name="gpt-oss-120b",
+            ),
+        ]
+        fake_ai = SimpleNamespace(
+            list_models=lambda: fake_models,
+            select_model=lambda _pid, _mid: None,
+        )
+
+        with patch("aura.ai.connectivity_router.probe_internet", return_value=False):
+            route_thread = threading.Thread(
+                target=lambda: win._apply_connectivity_route(fake_ai),
+                name="sim-aura-asyncio-loop",
+            )
+            route_thread.start()
+            route_thread.join(timeout=5.0)
+            assert not route_thread.is_alive()
+            app.processEvents()
+            assert "qwen3-vl:8b-instruct" in win.statusBar().currentMessage()
+
+            status_thread = threading.Thread(
+                target=lambda: win._show_status_message("Worker thread status test", 3000),
+                name="sim-aura-status-worker",
+            )
+            status_thread.start()
+            status_thread.join(timeout=5.0)
+            assert not status_thread.is_alive()
+            app.processEvents()
+            assert win.statusBar().currentMessage() == "Worker thread status test"
+
+        thread_warnings = [
+            w for w in qt_warnings if "different thread" in w or "startTimer" in w
+        ]
+        assert not slot_errors, f"Unexpected slot errors: {slot_errors}"
+        assert not thread_warnings, f"Qt thread warnings: {thread_warnings}"
+    finally:
+        win.close()
+        app.processEvents()
+        sys.excepthook = prev_hook
+        qInstallMessageHandler(prev_qt)
