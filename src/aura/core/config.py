@@ -163,6 +163,7 @@ class Settings(BaseSettings):
     )
     offline_fallback_model: str = Field(default=DEFAULT_OFFLINE_MODEL, min_length=1, max_length=200)
     ui_preset_models: tuple[str, ...] = Field(default=DEFAULT_UI_PRESET_MODELS)
+    ui_auto_route_actions: bool = True
 
     @property
     def effective_local_model(self) -> str:
