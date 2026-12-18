@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import io
@@ -40,7 +41,6 @@ from aura.browser.url_security import (
     is_url_allowed,
     validate_and_normalize_url,
 )
-import asyncio
 
 logger = logging.getLogger("aura.browser.persistent_workflows")
 

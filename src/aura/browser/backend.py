@@ -1,5 +1,6 @@
 """Browser backend protocol and isolated Playwright Chromium implementation."""
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -34,7 +35,6 @@ from aura.browser.url_security import (
     is_url_allowed,
     validate_and_normalize_url,
 )
-import asyncio
 
 logger = logging.getLogger(__name__)
 
