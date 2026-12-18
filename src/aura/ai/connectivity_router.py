@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from aura.core.config import DEFAULT_OFFLINE_MODEL
 import socket
 from dataclasses import dataclass
 from enum import StrEnum
@@ -166,7 +167,7 @@ async def ask_online_ai(
     online_provider_id: str = "openai_compatible",
     online_model_id: str | None = None,
     offline_provider_id: str = "ollama",
-    offline_model_id: str = "qwen2.5:7b",
+    offline_model_id: str = DEFAULT_OFFLINE_MODEL,
     timeout_seconds: float = 1.5,
 ) -> str:
     """Probe reachability, resolve routing, and query the online provider."""

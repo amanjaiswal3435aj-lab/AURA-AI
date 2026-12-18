@@ -267,8 +267,12 @@ class OllamaProvider:
             "stream": stream,
         }
         options = self._serialize_options(parameters)
+        if self._config.num_ctx is not None and "num_ctx" not in options:
+            options["num_ctx"] = self._config.num_ctx
         if options:
             body["options"] = options
+        if parameters.think is not None:
+            body["think"] = parameters.think
         if response_format is not None:
             body["format"] = response_format
         return body

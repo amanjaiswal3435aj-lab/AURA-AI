@@ -21,6 +21,7 @@ class OllamaProviderConfig(BaseModel):
     pool_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
     max_connections: int = Field(default=5, ge=1, le=20)
     max_keepalive_connections: int = Field(default=2, ge=0, le=20)
+    num_ctx: int | None = Field(default=None, ge=256, le=131072)
 
     @field_validator("base_url")
     @classmethod

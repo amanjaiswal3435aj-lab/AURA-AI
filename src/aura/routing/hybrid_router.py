@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from aura.core.config import DEFAULT_ROUTER_LOCAL_MODEL
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -57,7 +58,7 @@ class HybridModelRouter:
     def __init__(
         self,
         *,
-        local_model: str = "qwen2.5-coder:7b",
+        local_model: str = DEFAULT_ROUTER_LOCAL_MODEL,
         cloud_model: str = "gpt-4o",
         cloud_enabled: bool = True,
         complexity_char_threshold: int = 240,

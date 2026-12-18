@@ -1,3 +1,6 @@
+DEFAULT_ROUTER_LOCAL_MODEL = "qwen2.5-coder:7b"
+DEFAULT_OFFLINE_MODEL = "gemma4:12b"
+DEFAULT_UI_PRESET_MODELS = ("gemma4:12b", "gemma3:4b", "qwen2.5-coder:7b")
 """Validated application settings for AURA AI."""
 
 import json
@@ -54,6 +57,7 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_connect_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
     ollama_read_timeout_seconds: float = Field(default=120.0, gt=0.0, le=600.0)
+    ollama_num_ctx: int | None = Field(default=None, ge=256, le=131072)
     event_bus_shutdown_timeout_seconds: float = Field(default=5.0, gt=0.0, le=300.0)
     task_manager_shutdown_timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
     ai_default_model: str | None = Field(default=None, max_length=200)
@@ -144,7 +148,13 @@ class Settings(BaseSettings):
     proactive_quiet_hours_start: str | None = None
     proactive_quiet_hours_end: str | None = None
 
-    router_local_model: str = Field(default="qwen2.5-coder:7b", min_length=1, max_length=200)
+    router_local_model: str = Field(default=DEFAULT_ROUTER_LOCAL_MODEL, min_length=1, max_length=200)
+    offline_fallback_model: str = Field(default=DEFAULT_OFFLINE_MODEL, min_length=1, max_length=200)
+    ui_preset_models: tuple[str, ...] = Field(default=DEFAULT_UI_PRESET_MODELS)
+
+    @property
+    def effective_local_model(self) -> str:
+        return self.ai_default_model or self.router_local_model
     router_cloud_model: str = Field(default="gpt-4o", min_length=1, max_length=200)
     router_cloud_enabled: bool = True
     router_complexity_char_threshold: int = Field(default=240, ge=40, le=10000)
@@ -295,6 +305,7 @@ class Settings(BaseSettings):
             base_url=self.ollama_base_url,
             connect_timeout_seconds=self.ollama_connect_timeout_seconds,
             read_timeout_seconds=self.ollama_read_timeout_seconds,
+            num_ctx=self.ollama_num_ctx,
         )
 
     def to_retry_policy(self) -> RetryPolicy:

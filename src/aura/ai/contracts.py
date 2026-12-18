@@ -61,6 +61,7 @@ class GenerationParameters(_ImmutableContract):
     max_tokens: int | None = Field(default=None, gt=0)
     stop_sequences: tuple[NonEmptyText, ...] = ()
     seed: int | None = None
+    think: bool | None = None
 
 
 class GenerationRequest(_ImmutableContract):

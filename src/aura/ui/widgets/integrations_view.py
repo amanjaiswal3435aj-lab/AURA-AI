@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from aura.core.config import DEFAULT_ROUTER_LOCAL_MODEL
 from typing import Any
 
 from PySide6.QtCore import Signal
@@ -121,7 +122,7 @@ class IntegrationsView(QWidget):
 
         router_row = QHBoxLayout()
         self._router_status_label = QLabel(
-            "Router: local=qwen2.5-coder:7b | cloud=gpt-4o (cloud=enabled)"
+            f"Router: local={DEFAULT_ROUTER_LOCAL_MODEL} | cloud=gpt-4o (cloud=enabled)"
         )
         self._cloud_toggle = QCheckBox("Allow Cloud Escalation")
         self._cloud_toggle.setChecked(True)

@@ -412,10 +412,13 @@ class ConversationEngine:
                 current_user_message=validated_message,
                 spoken=spoken,
             )
+            effective_parameters = parameters or GenerationParameters()
+            if spoken and effective_parameters.think is None:
+                effective_parameters = effective_parameters.model_copy(update={"think": False})
             request = GenerationRequest(
                 model_id=resolved_model_id,
                 messages=context.messages,
-                parameters=parameters or GenerationParameters(),
+                parameters=effective_parameters,
             )
             response = await self._ai_manager.generate(
                 request,
@@ -561,10 +564,13 @@ class ConversationEngine:
                 current_user_message=user_message,
                 spoken=spoken,
             )
+            effective_parameters = parameters or GenerationParameters()
+            if spoken and effective_parameters.think is None:
+                effective_parameters = effective_parameters.model_copy(update={"think": False})
             request = GenerationRequest(
                 model_id=resolved_model_id,
                 messages=context.messages,
-                parameters=parameters or GenerationParameters(),
+                parameters=effective_parameters,
             )
 
             deltas: list[str] = []

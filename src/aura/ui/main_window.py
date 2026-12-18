@@ -1,3 +1,4 @@
+from aura.core.config import DEFAULT_UI_PRESET_MODELS
 """Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
 
 import asyncio
@@ -1397,6 +1398,8 @@ class MainWindow(QMainWindow):
         )
         preferred_offline = (
             os.environ.get("AURA_OFFLINE_MODEL", ""),
+            "gemma4:12b",
+            "gemma3:4b",
             "llama3.2:3b",
             "qwen2.5:3b",
             "gemma2:2b",
@@ -1502,6 +1505,8 @@ class MainWindow(QMainWindow):
         )
         preferred_offline = (
             os.environ.get("AURA_OFFLINE_MODEL", ""),
+            "gemma4:12b",
+            "gemma3:4b",
             "llama3.2:3b",
             "qwen2.5:3b",
             "gemma2:2b",
