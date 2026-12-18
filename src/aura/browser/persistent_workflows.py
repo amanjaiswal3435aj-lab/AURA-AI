@@ -40,6 +40,7 @@ from aura.browser.url_security import (
     is_url_allowed,
     validate_and_normalize_url,
 )
+import asyncio
 
 logger = logging.getLogger("aura.browser.persistent_workflows")
 
@@ -565,6 +566,7 @@ class PlaywrightPersistentDriver:
             ) from exc
 
     async def close(self) -> None:
+        had_resource = self._context is not None or self._playwright is not None
         if self._context is not None:
             try:
                 await self._context.close()
@@ -577,6 +579,8 @@ class PlaywrightPersistentDriver:
             except Exception as exc:
                 logger.warning("Error stopping Playwright runtime: %s", exc)
             self._playwright = None
+        if had_resource:
+            await asyncio.sleep(0)
 
     async def _active_page(self) -> Any:
         if self._context is None:

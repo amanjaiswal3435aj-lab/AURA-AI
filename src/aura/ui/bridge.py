@@ -130,6 +130,13 @@ class AsyncBackendBridge(QObject):
                     loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 loop.run_until_complete(self._application.shutdown())
                 loop.run_until_complete(loop.shutdown_asyncgens())
+                shutdown_exec = getattr(loop, "shutdown_default_executor", None)
+                if callable(shutdown_exec):
+                    try:
+                        loop.run_until_complete(shutdown_exec(timeout=2.0))
+                    except TypeError:
+                        loop.run_until_complete(shutdown_exec())
+                loop.run_until_complete(asyncio.sleep(0))
             except Exception as exc:
                 self.backend_error.emit(f"Backend shutdown error: {exc}")
             finally:

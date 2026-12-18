@@ -237,11 +237,36 @@ class McpStdioClient:
         if proc is None:
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
-            proc.stdin.close()
-            await proc.stdin.wait_closed()
+            try:
+                proc.stdin.close()
+                await proc.stdin.wait_closed()
+            except OSError:
+                pass
         if proc.returncode is None:
-            proc.terminate()
-            await proc.wait()
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            is_closing = getattr(transport, "is_closing", None)
+            if callable(is_closing) and not is_closing():
+                transport.close()
+            get_pipe = getattr(transport, "get_pipe_transport", None)
+            if callable(get_pipe):
+                for fd in (0, 1, 2):
+                    pipe = get_pipe(fd)
+                    if pipe is not None and not pipe.is_closing():
+                        pipe.close()
+        await asyncio.sleep(0)
 
 
 class McpClientRegistry:

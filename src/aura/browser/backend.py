@@ -34,6 +34,7 @@ from aura.browser.url_security import (
     is_url_allowed,
     validate_and_normalize_url,
 )
+import asyncio
 
 logger = logging.getLogger(__name__)
 
@@ -202,19 +203,26 @@ class PlaywrightBrowserBackend:
         self._created_at.clear()
         self._active_tab_id = None
 
-        for resource in (self._context, self._browser, self._playwright):
+        for resource, method_name in (
+            (self._context, "close"),
+            (self._browser, "close"),
+            (self._playwright, "stop"),
+        ):
             if resource is None:
                 continue
             try:
-                if hasattr(resource, "close"):
-                    await resource.close()
-                elif hasattr(resource, "stop"):
-                    await resource.stop()
+                action = getattr(resource, method_name, None)
+                if not callable(action):
+                    fallback = "stop" if method_name == "close" else "close"
+                    action = getattr(resource, fallback, None)
+                if callable(action):
+                    await action()
             except Exception as exc:
                 logger.warning("Browser resource teardown error: %s", exc)
         self._context = None
         self._browser = None
         self._playwright = None
+        await asyncio.sleep(0)
 
     def _resolve_page(self, tab_id: str | None) -> tuple[str, Any]:
         if not self._running or self._context is None:
