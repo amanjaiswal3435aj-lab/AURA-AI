@@ -2,7 +2,9 @@
 
 import asyncio
 import concurrent.futures
+import gc
 import logging
+import sys
 import threading
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -45,6 +47,52 @@ class AsyncTaskHandle(QObject):
         if self._future is None or self._done:
             return False
         return self._future.cancel()
+
+
+
+async def _drain_windows_proactor_transports(loop: asyncio.AbstractEventLoop) -> None:
+    """Close lingering Windows Proactor subprocess/pipe transports before loop.close()."""
+    if sys.platform != "win32":
+        await asyncio.sleep(0)
+        return
+
+    from asyncio.base_subprocess import BaseSubprocessTransport
+    from asyncio.proactor_events import _ProactorBasePipeTransport
+
+    subprocess_transports: list[BaseSubprocessTransport] = []
+    pipe_transports: list[_ProactorBasePipeTransport] = []
+    for obj in gc.get_objects():
+        if isinstance(obj, BaseSubprocessTransport):
+            if getattr(obj, "_loop", None) is loop:
+                subprocess_transports.append(obj)
+        elif isinstance(obj, _ProactorBasePipeTransport):
+            if getattr(obj, "_loop", None) is loop:
+                pipe_transports.append(obj)
+
+    for transport in subprocess_transports:
+        try:
+            if transport.get_returncode() is None:
+                transport.terminate()
+        except Exception as exc:
+            logger.debug("Ignoring subprocess terminate error during loop drain: %s", exc)
+        try:
+            if not transport.is_closing():
+                transport.close()
+        except Exception as exc:
+            logger.debug("Ignoring subprocess transport close error during loop drain: %s", exc)
+
+    for transport in pipe_transports:
+        try:
+            if not transport.is_closing():
+                transport.close()
+        except Exception as exc:
+            logger.debug("Ignoring pipe transport close error during loop drain: %s", exc)
+
+    for _ in range(3):
+        await asyncio.sleep(0)
+    if subprocess_transports or pipe_transports:
+        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
 
 
 class AsyncBackendBridge(QObject):
@@ -136,13 +184,14 @@ class AsyncBackendBridge(QObject):
                         loop.run_until_complete(shutdown_exec(timeout=2.0))
                     except TypeError:
                         loop.run_until_complete(shutdown_exec())
-                loop.run_until_complete(asyncio.sleep(0))
+                loop.run_until_complete(_drain_windows_proactor_transports(loop))
             except Exception as exc:
                 self.backend_error.emit(f"Backend shutdown error: {exc}")
             finally:
                 with self._lock:
                     self._running = False
                     self._loop = None
+                gc.collect()
                 loop.close()
 
     def start(self, *, timeout_seconds: float = 15.0) -> None:
