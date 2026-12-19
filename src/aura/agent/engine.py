@@ -340,6 +340,31 @@ def _map_tool_status_to_step_status(status: ToolExecutionStatus) -> StepStatus:
 
 
 
+def _call_recorder(
+    recorder: object,
+    primary_kwargs: dict[str, object],
+    fallback_kwargs: dict[str, object],
+) -> None:
+    if not callable(recorder):
+        return
+    try:
+        sig = inspect.signature(recorder)
+        params = sig.parameters
+        accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kwargs or set(primary_kwargs).issubset(params):
+            recorder(**primary_kwargs)
+            return
+        if set(fallback_kwargs).issubset(params):
+            recorder(**fallback_kwargs)
+            return
+    except (TypeError, ValueError):
+        pass
+    try:
+        recorder(**primary_kwargs)
+    except TypeError:
+        recorder(**fallback_kwargs)
+
+
 def _record_session_artifact_context(
     session_ctx: object,
     tool_name: str,
@@ -352,15 +377,32 @@ def _record_session_artifact_context(
     if lowered in {"launch_application", "open_app"}:
         app_name = str(arguments.get("app_name") or arguments.get("name") or "").strip()
         recorder = getattr(session_ctx, "record_app_launch", None)
-        if app_name and callable(recorder):
-            recorder(app_name=app_name, hwnd=arguments.get("hwnd"))
+        if app_name:
+            _call_recorder(
+                recorder,
+                {"app_name": app_name, "hwnd": arguments.get("hwnd")},
+                {"app_name": app_name},
+            )
     file_path = arguments.get("path") or arguments.get("file_path") or arguments.get("target_path")
     if file_path:
         recorder = getattr(session_ctx, "record_file_touch", None)
-        if callable(recorder):
-            recorder(file_path=str(file_path), operation=lowered)
+        path_str = str(file_path)
+        _call_recorder(
+            recorder,
+            {"file_path": path_str, "operation": lowered},
+            {"path": path_str, "operation": lowered},
+        )
 
 class AgentEngine:
+    def record_completed_tool_artifacts(
+        self,
+        tool_name: str,
+        arguments: dict[str, object] | None,
+        session_ctx: object = None,
+    ) -> None:
+        ctx = session_ctx if session_ctx is not None else getattr(self, '_session_ctx', None)
+        _record_session_artifact_context(ctx, tool_name, arguments)
+
     """Coordinate interpretation, planning, controlled tool execution, and reporting."""
 
     def __init__(
