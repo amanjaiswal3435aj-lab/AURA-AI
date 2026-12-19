@@ -93,3 +93,37 @@ def test_bind_engine_signals_connects_completion_hooks() -> None:
     window.session_context = _FakeSession(last_search_query="turn sync")
     worker.turn_completed.emit({"ok": True})
     assert "turn sync" in window.active_target_label.text
+
+def test_bind_engine_signals_skips_duplicate_worker_binding() -> None:
+    class _CountingSignal:
+        def __init__(self) -> None:
+            self.connect_calls = 0
+            self.callbacks: list[object] = []
+
+        def connect(self, cb: object) -> None:
+            self.connect_calls += 1
+            self.callbacks.append(cb)
+
+        def emit(self, *args: object) -> None:
+            for cb in list(self.callbacks):
+                cb(*args)
+
+    class _CountingWorker:
+        def __init__(self) -> None:
+            self.finished = _CountingSignal()
+            self.turn_completed = _CountingSignal()
+            self.completed = _CountingSignal()
+
+    window = mw_mod.MainWindow.__new__(mw_mod.MainWindow)
+    window.session_context = _FakeSession(last_search_query="once only")
+    window.active_target_label = _FakeLabel()
+    worker = _CountingWorker()
+
+    window.bind_engine_signals(worker)
+    window.bind_engine_signals(worker)
+    assert worker.finished.connect_calls == 1
+    assert worker.turn_completed.connect_calls == 1
+    assert worker.completed.connect_calls == 1
+
+    window.bind_engine_signals(worker, force=True)
+    assert worker.finished.connect_calls == 2

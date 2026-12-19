@@ -188,8 +188,20 @@ class MainWindow(QMainWindow):
         self.refresh_active_target_indicator()
         return bar
 
-    def bind_engine_signals(self, worker: object) -> None:
-        """Connect worker/engine completion signals to refresh the target indicator."""
+    def bind_engine_signals(self, worker: object, *, force: bool = False) -> None:
+        """Connect worker/engine completion signals once per worker identity."""
+        if worker is None:
+            return
+        worker_id = id(worker)
+        bound_ids = getattr(self, "_bound_engine_signal_ids", None)
+        if not isinstance(bound_ids, set):
+            bound_ids = set()
+            self._bound_engine_signal_ids = bound_ids
+
+        if not force and worker_id in bound_ids:
+            return
+
+        connected = False
         for attr in ("finished", "turn_completed", "completed"):
             sig = getattr(worker, attr, None)
             if sig is not None and hasattr(sig, "connect"):
@@ -197,7 +209,10 @@ class MainWindow(QMainWindow):
                     sig.connect(self.on_engine_run_completed)
                 except TypeError:
                     sig.connect(lambda *_args: self.on_engine_run_completed())
+                connected = True
 
+        if connected:
+            bound_ids.add(worker_id)
     def on_reset_active_target_clicked(self) -> None:
         """One-click reset for active browser window and project path state."""
         session_ctx = getattr(self, "session_context", None) or getattr(self, "_session_ctx", None)
