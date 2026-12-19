@@ -396,6 +396,69 @@ def _extract_string_candidates(
     return candidates
 
 
+
+_ASK_FIRST_TOOL_PREFIXES: tuple[str, ...] = (
+    "send_",
+    "email_",
+    "mail_",
+    "post_",
+    "publish_",
+    "payment_",
+    "checkout_",
+    "purchase_",
+    "delete_",
+    "remove_",
+    "revoke_",
+    "rotate_",
+)
+_ASK_FIRST_ACTION_KEYWORDS: tuple[str, ...] = (
+    "send email",
+    "send message",
+    "send sms",
+    "post comment",
+    "publish post",
+    "buy now",
+    "checkout",
+    "place order",
+    "pay ",
+    "transfer funds",
+    "reset password",
+    "change password",
+    "update api key",
+    "revoke token",
+    "iam ",
+    "delete file",
+    "remove directory",
+    "rm -rf",
+    "drop table",
+)
+
+
+def requires_ask_first_gate(
+    tool_name: str,
+    arguments: dict[str, object] | None = None,
+    goal_text: str | None = None,
+) -> str | None:
+    """Return a human-readable Ask-First reason for irreversible or sensitive actions."""
+    lowered_tool = tool_name.strip().lower()
+    if lowered_tool.startswith(_ASK_FIRST_TOOL_PREFIXES):
+        return f"Ask-First gate triggered by sensitive tool '{tool_name}'."
+
+    arg_blob = " ".join(str(v).lower() for v in (arguments or {}).values() if v is not None)
+    goal_blob = (goal_text or "").lower()
+    combined = f"{lowered_tool} {arg_blob} {goal_blob}"
+
+    for kw in _ASK_FIRST_ACTION_KEYWORDS:
+        if kw in combined:
+            return f"Ask-First gate triggered by sensitive action ('{kw.strip()}')."
+
+    if lowered_tool in {"run_command", "execute_shell", "powershell"} and any(
+        tok in arg_blob for tok in ("remove-item", "del /f", "format ", "shutdown", "taskkill /f")
+    ):
+        return "Ask-First gate triggered by destructive shell command."
+
+    return None
+
 class PolicyEngine:
     """Deterministic permission evaluator independent of AI model output."""
 
