@@ -127,3 +127,39 @@ def test_bind_engine_signals_skips_duplicate_worker_binding() -> None:
 
     window.bind_engine_signals(worker, force=True)
     assert worker.finished.connect_calls == 2
+
+def test_mainwindow_offscreen_reset_button_click_updates_target_label(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+
+    ctx = SimpleNamespace(
+        active_browser_hwnd=98765,
+        active_browser_app="chrome.exe",
+        active_project_path="D:/demo",
+        last_search_query="aura ai",
+    )
+    ctx.clear_browser_target = lambda: (
+        setattr(ctx, "active_browser_hwnd", None),
+        setattr(ctx, "active_browser_app", None),
+    )
+
+    window = mw_mod.MainWindow(SimpleNamespace())
+    try:
+        window.bind_session_context(ctx)
+        before = window.active_target_label.text()
+        assert "aura ai" in before
+
+        window.reset_target_button.click()
+        app.processEvents()
+
+        after = window.active_target_label.text()
+        assert after != before
+        assert "Target: none" in after
+    finally:
+        window.close()
