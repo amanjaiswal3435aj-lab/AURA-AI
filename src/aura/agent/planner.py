@@ -24,6 +24,8 @@ from aura.ai.manager import AIProviderManager
 from aura.tools.contracts import ToolSpec
 from aura.tools.registry import ToolRegistry
 
+logger = logging.getLogger(__name__)
+
 _SEARCH_TRIGGERS = (
     "find",
     "search",
@@ -422,8 +424,8 @@ def _resolve_default_desktop_browser_exe() -> str:
                 return "msedge.exe"
             if "chrome" in prog_lower:
                 return "chrome.exe"
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Default browser registry lookup failed: %s", exc)
     return "chrome.exe"
 
 
