@@ -103,7 +103,62 @@ _NAV_PAGES: tuple[tuple[str, str], ...] = (
 )
 
 
+def format_active_session_target(session_ctx: object) -> str:
+    """Return a concise status label for the active browser window or project path."""
+    if session_ctx is None:
+        return "Target: none"
+
+    parts: list[str] = []
+    browser = getattr(session_ctx, "active_browser", None) or (
+        getattr(session_ctx, "browser_session", None)
+    )
+    hwnd = getattr(session_ctx, "active_hwnd", None) or getattr(browser, "hwnd", None)
+    query = getattr(session_ctx, "last_search_query", None) or getattr(browser, "last_query", None)
+    if hwnd or query:
+        browser_label = f"Chrome #{hwnd}" if hwnd else "Chrome"
+        if query:
+            browser_label = f"{browser_label} ({query})"
+        parts.append(browser_label)
+
+    project_path = (
+        getattr(session_ctx, "active_project_path", None)
+        or getattr(session_ctx, "last_touched_file", None)
+        or getattr(session_ctx, "active_directory", None)
+    )
+    if project_path:
+        parts.append(f"Dir: {project_path}")
+
+    return "Target: " + " | ".join(parts) if parts else "Target: none"
+
+
+def reset_active_session_target(session_ctx: object) -> None:
+    """Clear active browser/project target state when supported by the session context."""
+    if session_ctx is None:
+        return
+    for method_name in ("clear_active_target", "reset_target", "clear"):
+        fn = getattr(session_ctx, method_name, None)
+        if callable(fn):
+            fn()
+            return
+    for attr in ("active_hwnd", "last_search_query", "active_project_path", "last_touched_file"):
+        if hasattr(session_ctx, attr):
+            setattr(session_ctx, attr, None)
+
 class MainWindow(QMainWindow):
+
+    def refresh_active_target_indicator(self) -> None:
+        """Sync the compact target label from the current session context."""
+        session_ctx = getattr(self, "session_context", None) or getattr(self, "_session_ctx", None)
+        summary = format_active_session_target(session_ctx)
+        label = getattr(self, "active_target_label", None)
+        if label is not None and hasattr(label, "setText"):
+            label.setText(summary)
+
+    def on_reset_active_target_clicked(self) -> None:
+        """One-click reset for active browser window and project path state."""
+        session_ctx = getattr(self, "session_context", None) or getattr(self, "_session_ctx", None)
+        reset_active_session_target(session_ctx)
+        self.refresh_active_target_indicator()
     _connectivity_probed = Signal(bool)
     _mode_filter_requested = Signal(object)
     _status_message_requested = Signal(str, int)

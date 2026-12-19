@@ -1,0 +1,53 @@
+"""Unit tests for MainWindow active-target formatting and one-click reset."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from aura.ui import main_window as mw_mod
+
+
+@dataclass
+class _FakeSession:
+    active_hwnd: int | None = 98765
+    last_search_query: str | None = "aura ai"
+    active_project_path: str | None = "D:/AURA AI"
+    reset_calls: int = 0
+
+    def clear_active_target(self) -> None:
+        self.reset_calls += 1
+        self.active_hwnd = None
+        self.last_search_query = None
+        self.active_project_path = None
+
+
+class _FakeLabel:
+    def __init__(self) -> None:
+        self.text = ""
+
+    def setText(self, value: str) -> None:
+        self.text = value
+
+
+def test_format_and_reset_active_target() -> None:
+    session = _FakeSession()
+    summary = mw_mod.format_active_session_target(session)
+    assert "Chrome #98765" in summary
+    assert "aura ai" in summary
+    assert "D:/AURA AI" in summary
+
+    mw_mod.reset_active_session_target(session)
+    assert session.reset_calls == 1
+    assert mw_mod.format_active_session_target(session) == "Target: none"
+
+
+def test_mainwindow_refresh_and_reset_hooks() -> None:
+    window = mw_mod.MainWindow.__new__(mw_mod.MainWindow)
+    window.session_context = _FakeSession(active_project_path="D:/cloudlens-ai")
+    window.active_target_label = _FakeLabel()
+
+    window.refresh_active_target_indicator()
+    assert "D:/cloudlens-ai" in window.active_target_label.text
+
+    window.on_reset_active_target_clicked()
+    assert window.active_target_label.text == "Target: none"
