@@ -86,3 +86,157 @@ def resolve_or_focus_browser_hwnd(
     if discovered is not None and focus_window_hwnd(discovered):
         return {"focused": True, "hwnd": discovered, "source": "discovered"}
     return {"focused": False, "hwnd": None, "source": "none"}
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_VK_RETURN = 0x0D
+_VK_SLASH = 0xBF
+_VK_CONTROL = 0x11
+_VK_L = 0x4C
+
+
+class _KeyBdInput(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _InputUnion(ctypes.Union):
+    _fields_ = [("ki", _KeyBdInput)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _InputUnion)]
+
+
+def _send_vk(vk: int, *, ctrl: bool = False) -> None:
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    events: list[_Input] = []
+    if ctrl:
+        events.append(
+            _Input(
+                type=_INPUT_KEYBOARD,
+                u=_InputUnion(ki=_KeyBdInput(_VK_CONTROL, 0, 0, 0, None)),
+            )
+        )
+    events.append(_Input(type=_INPUT_KEYBOARD, u=_InputUnion(ki=_KeyBdInput(vk, 0, 0, 0, None))))
+    events.append(
+        _Input(
+            type=_INPUT_KEYBOARD,
+            u=_InputUnion(ki=_KeyBdInput(vk, 0, _KEYEVENTF_KEYUP, 0, None)),
+        )
+    )
+    if ctrl:
+        events.append(
+            _Input(
+                type=_INPUT_KEYBOARD,
+                u=_InputUnion(ki=_KeyBdInput(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0, None)),
+            )
+        )
+    arr = (_Input * len(events))(*events)
+    user32.SendInput(len(events), arr, ctypes.sizeof(_Input))
+
+
+def _send_unicode_text(text: str) -> None:
+    if sys.platform != "win32" or not text:
+        return
+    user32 = ctypes.windll.user32
+    events: list[_Input] = []
+    for ch in text:
+        code = ord(ch)
+        events.append(
+            _Input(
+                type=_INPUT_KEYBOARD,
+                u=_InputUnion(ki=_KeyBdInput(0, code, _KEYEVENTF_UNICODE, 0, None)),
+            )
+        )
+        events.append(
+            _Input(
+                type=_INPUT_KEYBOARD,
+                u=_InputUnion(
+                    ki=_KeyBdInput(0, code, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, None)
+                ),
+            )
+        )
+    arr = (_Input * len(events))(*events)
+    user32.SendInput(len(events), arr, ctypes.sizeof(_Input))
+
+
+def try_uia_focus_and_type(hwnd: int | None, query: str, *, submit: bool = True) -> bool:
+    """Attempt to locate a search edit control via optional uiautomation package and type."""
+    if sys.platform != "win32" or not hwnd or not query.strip():
+        return False
+    try:
+        import uiautomation as auto  # type: ignore[import-not-found]
+    except Exception:
+        return False
+
+    try:
+        root = auto.ControlFromHandle(hwnd)
+        if root is None:
+            return False
+        edit = root.EditControl(searchDepth=8)
+        if edit is None or not edit.Exists(0.2, 0.2):
+            return False
+        edit.SetFocus()
+        value_pattern = edit.GetValuePattern()
+        if value_pattern is not None:
+            value_pattern.SetValue(query)
+        else:
+            edit.SendKeys("{Ctrl}a{Del}")
+            edit.SendKeys(query)
+        if submit:
+            edit.SendKeys("{Enter}")
+        return True
+    except Exception:
+        return False
+
+
+def type_search_in_browser_window(
+    *,
+    hwnd: int | None,
+    query: str,
+    site_url: str | None = None,
+    submit: bool = True,
+) -> dict[str, Any]:
+    """Focus browser window and type query into YouTube/search bar with UIA + shortcut fallback.
+
+    Order:
+      1. Bring HWND to foreground.
+      2. Optional UI Automation EditControl focus + SetValue/SendKeys.
+      3. Keyboard shortcut fallback ('/' for YouTube search bar, else Ctrl+L address bar).
+      4. Caller can fall back to direct search results URL if method == 'url_fallback'.
+    """
+    cleaned = query.strip()
+    if not cleaned:
+        return {"typed": False, "method": "empty_query", "hwnd": hwnd}
+
+    focused = focus_window_hwnd(hwnd)
+    if not focused:
+        return {"typed": False, "method": "url_fallback", "hwnd": hwnd}
+
+    if try_uia_focus_and_type(hwnd, cleaned, submit=submit):
+        return {"typed": True, "method": "uia_edit", "hwnd": hwnd}
+
+    if sys.platform != "win32":
+        return {"typed": False, "method": "url_fallback", "hwnd": hwnd}
+
+    is_youtube = bool(site_url and "youtube.com" in site_url.lower())
+    if is_youtube:
+        _send_vk(_VK_SLASH, ctrl=False)
+        _send_unicode_text(cleaned)
+        if submit:
+            _send_vk(_VK_RETURN, ctrl=False)
+        return {"typed": True, "method": "shortcut_slash", "hwnd": hwnd}
+
+    _send_vk(_VK_L, ctrl=True)
+    _send_unicode_text(cleaned)
+    if submit:
+        _send_vk(_VK_RETURN, ctrl=False)
+    return {"typed": True, "method": "shortcut_ctrl_l", "hwnd": hwnd}
