@@ -357,8 +357,8 @@ def _call_recorder(
         if set(fallback_kwargs).issubset(params):
             recorder(**fallback_kwargs)
             return
-    except (TypeError, ValueError):
-        pass
+    except (TypeError, ValueError) as exc:
+        logger.debug("Session recorder signature inspection skipped: %s", exc)
     try:
         recorder(**primary_kwargs)
     except TypeError:
