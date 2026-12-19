@@ -33,7 +33,10 @@ from aura.agent.policy import (
     ExecutionLimits,
 )
 from aura.agent.session_context import SessionRegistry
-from aura.agent.window_focus import resolve_or_focus_browser_hwnd
+from aura.agent.window_focus import (
+    resolve_or_focus_browser_hwnd,
+    type_search_in_browser_window,
+)
 from aura.ai.contracts import (
     GenerationParameters,
     GenerationRequest,
@@ -702,10 +705,21 @@ class AgentEngine:
             _session_ctx = self._session_registry.get_or_create(_sid)
             _followup = _session_ctx.build_followup_browser_action(user_request)
             if _followup is not None:
-                resolve_or_focus_browser_hwnd(
-                    app_name=str(_followup['app_name']),
-                    stored_hwnd=_followup.get('hwnd'),
-                )
+                _followup_query = str(_followup.get('query') or '').strip()
+                _typed_in_page = False
+                if _followup_query:
+                    _typing_res = type_search_in_browser_window(
+                        hwnd=_followup.get('hwnd'),
+                        query=_followup_query,
+                        site_url=_followup.get('url'),
+                        submit=True,
+                    )
+                    _typed_in_page = bool(_typing_res.get('typed'))
+                if not _typed_in_page:
+                    resolve_or_focus_browser_hwnd(
+                        app_name=str(_followup['app_name']),
+                        stored_hwnd=_followup.get('hwnd'),
+                    )
                 goal = TaskGoal(
                     raw_request=user_request,
                     objective=user_request,
