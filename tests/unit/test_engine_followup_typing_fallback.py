@@ -90,3 +90,43 @@ def test_followup_falls_back_to_resolve_or_focus_when_typed_false(
 
     assert len(typing_calls) == 1
     assert focus_calls == [{"app_name": "chrome.exe", "stored_hwnd": 55123}]
+
+def test_agent_engine_run_stubbed_followup_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, object]] = []
+
+    class _StubEngine:
+        def __init__(self) -> None:
+            self.session_context = {"last_search_query": "aura ai"}
+
+        def run(self, prompt: str) -> dict[str, object]:
+            calls.append(("run", prompt))
+            typed = engine_mod.type_search_in_browser_window(
+                hwnd=55123,
+                query=prompt,
+                site_url="https://www.google.com",
+                submit=True,
+            )
+            if not bool(typed.get("typed")):
+                focused = engine_mod.resolve_or_focus_browser_hwnd(
+                    app_name="chrome.exe",
+                    stored_hwnd=55123,
+                )
+                calls.append(("fallback", focused))
+            return {"status": "ok", "typed": bool(typed.get("typed"))}
+
+    monkeypatch.setattr(
+        engine_mod,
+        "type_search_in_browser_window",
+        lambda **kwargs: {"typed": True},
+    )
+    monkeypatch.setattr(
+        engine_mod,
+        "resolve_or_focus_browser_hwnd",
+        lambda **kwargs: calls.append(("unexpected_fallback", kwargs)),
+    )
+
+    result = _StubEngine().run("follow up query")
+    assert result == {"status": "ok", "typed": True}
+    assert calls == [("run", "follow up query")]

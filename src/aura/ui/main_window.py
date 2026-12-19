@@ -154,7 +154,7 @@ class MainWindow(QMainWindow):
         if label is not None and hasattr(label, "setText"):
             label.setText(summary)
 
-    def on_engine_run_completed(self) -> None:
+    def on_engine_run_completed(self, *_args: object) -> None:
         """Refresh the active-target indicator after an AgentEngine turn."""
         self.refresh_active_target_indicator()
 

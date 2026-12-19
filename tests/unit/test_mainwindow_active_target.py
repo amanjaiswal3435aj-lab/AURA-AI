@@ -60,3 +60,36 @@ def test_on_engine_run_completed_refreshes_target() -> None:
 
     window.on_engine_run_completed()
     assert "cloudlens audit" in window.active_target_label.text
+
+class _FakeSignal:
+    def __init__(self) -> None:
+        self.callbacks: list[object] = []
+
+    def connect(self, cb: object) -> None:
+        self.callbacks.append(cb)
+
+    def emit(self, *args: object) -> None:
+        for cb in list(self.callbacks):
+            cb(*args)
+
+
+class _FakeWorker:
+    def __init__(self) -> None:
+        self.finished = _FakeSignal()
+        self.turn_completed = _FakeSignal()
+        self.completed = _FakeSignal()
+
+
+def test_bind_engine_signals_connects_completion_hooks() -> None:
+    window = mw_mod.MainWindow.__new__(mw_mod.MainWindow)
+    window.session_context = _FakeSession(last_search_query="signal sync")
+    window.active_target_label = _FakeLabel()
+    worker = _FakeWorker()
+
+    window.bind_engine_signals(worker)
+    worker.finished.emit()
+    assert "signal sync" in window.active_target_label.text
+
+    window.session_context = _FakeSession(last_search_query="turn sync")
+    worker.turn_completed.emit({"ok": True})
+    assert "turn sync" in window.active_target_label.text
