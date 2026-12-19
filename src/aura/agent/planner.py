@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
+from urllib.parse import quote_plus
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -370,6 +371,40 @@ _FILE_EXT_RE = re.compile(
 )
 
 
+_SITE_SEARCH_QUERY_RE = re.compile(
+    r"\b(?:search(?:\s+for)?|look\s+up|find)\s+(.+)$",
+    re.IGNORECASE,
+)
+_TRAILING_BROWSER_CLAUSE_RE = re.compile(
+    r"\s+\b(?:in|on|with|using)\s+(?:chrome|edge|msedge)\b.*$",
+    re.IGNORECASE,
+)
+_SITE_SEARCH_URL_TEMPLATES: tuple[tuple[str, str], ...] = (
+    ("youtube.com", "https://www.youtube.com/results?search_query={q}"),
+    ("google.com", "https://www.google.com/search?q={q}"),
+    ("github.com", "https://github.com/search?q={q}"),
+    ("wikipedia.org", "https://en.wikipedia.org/w/index.php?search={q}"),
+    ("reddit.com", "https://www.reddit.com/search/?q={q}"),
+    ("amazon.in", "https://www.amazon.in/s?k={q}"),
+    ("amazon.com", "https://www.amazon.com/s?k={q}"),
+)
+
+
+def _apply_site_search_query(url: str, text: str) -> str:
+    """Upgrade a known website root URL to its search results URL when requested."""
+    match = _SITE_SEARCH_QUERY_RE.search(text)
+    if not match:
+        return url
+    query = _TRAILING_BROWSER_CLAUSE_RE.sub("", match.group(1)).strip(" \t\r\n.,;!?\"'")
+    if not query:
+        return url
+    lowered_url = url.lower()
+    for host, template in _SITE_SEARCH_URL_TEMPLATES:
+        if host in lowered_url:
+            return template.format(q=quote_plus(query))
+    return url
+
+
 def _extract_website_open_target(text: str) -> tuple[str, str, str | None] | None:
     """Resolve website-open prompts into (tool_name, https_url, optional_browser_exe)."""
     if not _WEBSITE_OPEN_VERBS_RE.search(text) or _FILE_EXT_RE.search(text):
@@ -393,6 +428,8 @@ def _extract_website_open_target(text: str) -> tuple[str, str, str | None] | Non
 
     if url is None:
         return None
+
+    url = _apply_site_search_query(url, text)
 
     if re.search(r"\b(?:in|on|with|using)\s+chrome\b", lowered):
         return ("launch_application", url, "chrome.exe")
