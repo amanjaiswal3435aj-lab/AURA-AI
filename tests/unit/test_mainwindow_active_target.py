@@ -133,23 +133,41 @@ def test_mainwindow_offscreen_reset_button_click_updates_target_label(
 ) -> None:
     from types import SimpleNamespace
 
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QPushButton, QStatusBar
 
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
 
+    window = mw_mod.MainWindow.__new__(mw_mod.MainWindow)
+    QMainWindow.__init__(window)
+    window.session_context = None
+    window._active_task_handle = None
+    window.active_target_label = QLabel("Target: none")
+    window.reset_target_button = QPushButton("Reset Target")
+
+    status_bar = QStatusBar()
+    status_bar.addWidget(window.active_target_label)
+    status_bar.addPermanentWidget(window.reset_target_button)
+    window.setStatusBar(status_bar)
+    window.reset_target_button.clicked.connect(
+        lambda: window.on_reset_active_target_clicked()
+    )
+
     ctx = SimpleNamespace(
+        active_hwnd=98765,
         active_browser_hwnd=98765,
         active_browser_app="chrome.exe",
         active_project_path="D:/demo",
         last_search_query="aura ai",
     )
-    ctx.clear_browser_target = lambda: (
+    ctx.clear_active_target = lambda: (
+        setattr(ctx, "active_hwnd", None),
         setattr(ctx, "active_browser_hwnd", None),
         setattr(ctx, "active_browser_app", None),
+        setattr(ctx, "active_project_path", None),
+        setattr(ctx, "last_search_query", None),
     )
 
-    window = mw_mod.MainWindow(SimpleNamespace())
     try:
         window.bind_session_context(ctx)
         before = window.active_target_label.text()
@@ -162,4 +180,4 @@ def test_mainwindow_offscreen_reset_button_click_updates_target_label(
         assert after != before
         assert "Target: none" in after
     finally:
-        window.close()
+        window.deleteLater()

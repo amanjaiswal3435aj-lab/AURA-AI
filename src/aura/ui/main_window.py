@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -213,23 +213,34 @@ class MainWindow(QMainWindow):
 
         if connected:
             bound_ids.add(worker_id)
-    def on_reset_active_target_clicked(self) -> None:
+    def on_reset_active_target_clicked(self, *, clear_bound_engines: bool = False) -> None:
         """One-click reset for active browser window and project path state."""
         session_ctx = getattr(self, "session_context", None) or getattr(self, "_session_ctx", None)
-        reset_active_session_target(session_ctx)
+        if session_ctx is not None:
+            clear_active = getattr(session_ctx, "clear_active_target", None)
+            clear_browser = getattr(session_ctx, "clear_browser_target", None)
+            if callable(clear_active):
+                clear_active()
+            elif callable(clear_browser):
+                clear_browser()
+            else:
+                if hasattr(session_ctx, "active_hwnd"):
+                    session_ctx.active_hwnd = None
+                if hasattr(session_ctx, "active_browser_hwnd"):
+                    session_ctx.active_browser_hwnd = None
+                if hasattr(session_ctx, "active_browser_app"):
+                    session_ctx.active_browser_app = None
+            if hasattr(session_ctx, "active_project_path"):
+                session_ctx.active_project_path = None
+            if hasattr(session_ctx, "last_search_query"):
+                session_ctx.last_search_query = None
+
+        if clear_bound_engines:
+            bound_ids = getattr(self, "_bound_engine_signal_ids", None)
+            if isinstance(bound_ids, set):
+                bound_ids.clear()
+
         self.refresh_active_target_indicator()
-    _connectivity_probed = Signal(bool)
-    _mode_filter_requested = Signal(object)
-    _status_message_requested = Signal(str, int)
-    login_authenticated = Signal(str)
-    """Non-blocking desktop GUI window wired to AURA via AsyncBackendBridge."""
-
-    agent_progress_received = Signal(object)
-    agent_run_finished = Signal(object)
-    conversation_updated = Signal(object)
-    notification_requested = Signal(str, str)
-    quit_requested = Signal()
-
     def __init__(
         self,
         bridge: AsyncBackendBridge,
