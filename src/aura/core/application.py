@@ -184,7 +184,9 @@ class Application:
 
         self._managed_ollama = ManagedOllamaProcess(
             base_url=getattr(settings.to_ollama_config(), "base_url", "http://127.0.0.1:11434"),
-            enabled=True,
+            enabled=ManagedOllamaProcess.should_auto_manage(
+                environment=getattr(settings, "environment", None),
+            ),
         )
         # --- MANAGED_OLLAMA_END ---
         self._ai_manager = AIProviderManager(
@@ -742,11 +744,11 @@ class Application:
         return self._services.resolve(key)
 
     async def start(self) -> None:
+        """Resolve services and initialize registered application components."""
         # --- MANAGED_OLLAMA_START ---
         if getattr(self, "_managed_ollama", None) is not None:
-            await asyncio.to_thread(self._managed_ollama.ensure_running)
+            self._managed_ollama.start_in_background()
         # --- MANAGED_OLLAMA_END ---
-        """Resolve services and initialize registered application components."""
         self._logger.info("Starting %s", self._settings.app_name)
         self._logger.info("Environment: %s", self._settings.environment)
         self._logger.info("Data directory: %s", self._settings.data_dir)
