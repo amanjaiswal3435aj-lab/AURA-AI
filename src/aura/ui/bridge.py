@@ -185,6 +185,13 @@ class AsyncBackendBridge(QObject):
                     except TypeError:
                         loop.run_until_complete(shutdown_exec())
                 loop.run_until_complete(_drain_windows_proactor_transports(loop))
+                remaining = asyncio.all_tasks(loop)
+                for task in remaining:
+                    task.cancel()
+                if remaining:
+                    loop.run_until_complete(
+                        asyncio.gather(*remaining, return_exceptions=True)
+                    )
             except Exception as exc:
                 self.backend_error.emit(f"Backend shutdown error: {exc}")
             finally:

@@ -37,7 +37,20 @@ class _ControlledAsyncBridge:
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            # Flush queued call_soon_threadsafe callbacks so pending tasks register first.
+            self._loop.run_until_complete(asyncio.sleep(0))
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self._loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            self._loop.close()
 
     def submit(
         self,
@@ -70,10 +83,7 @@ class _ControlledAsyncBridge:
                 relay.finished.emit()
 
         def _cancel() -> bool:
-            cancelled = future.cancel()
-            if cancelled and getattr(coro, "cr_frame", None) is not None and not coro.cr_running:
-                coro.close()
-            return cancelled
+            return future.cancel()
 
         future.add_done_callback(_done_cb)
         return SimpleNamespace(
