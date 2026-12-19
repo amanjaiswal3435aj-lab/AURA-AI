@@ -181,3 +181,72 @@ def test_mainwindow_offscreen_reset_button_click_updates_target_label(
         assert "Target: none" in after
     finally:
         window.deleteLater()
+
+
+def test_mainwindow_declares_required_qt_signals() -> None:
+    """Guard against accidental removal of MainWindow Qt Signal declarations."""
+    from PySide6.QtCore import Signal
+
+    required_signals = (
+        "_connectivity_probed",
+        "_mode_filter_requested",
+        "_status_message_requested",
+        "login_authenticated",
+        "agent_progress_received",
+        "agent_run_finished",
+        "conversation_updated",
+        "notification_requested",
+        "quit_requested",
+    )
+    missing = [
+        name
+        for name in required_signals
+        if not isinstance(getattr(mw_mod.MainWindow, name, None), Signal)
+    ]
+    assert not missing, f"MainWindow missing Qt Signal declarations: {missing}"
+
+
+def test_on_reset_active_target_clicked_clears_bound_engines_flag(monkeypatch) -> None:
+    """Verify clear_bound_engines=True clears bound engine IDs while default preserves them."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication, QLabel, QMainWindow
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    _ = QApplication.instance() or QApplication([])
+
+    window = mw_mod.MainWindow.__new__(mw_mod.MainWindow)
+    QMainWindow.__init__(window)
+    window.session_context = None
+    window._active_task_handle = None
+    window.active_target_label = QLabel("Target: none")
+    window._bound_engine_signal_ids = {101, 202}
+
+    ctx = SimpleNamespace(
+        active_hwnd=42,
+        active_browser_hwnd=42,
+        active_browser_app="chrome.exe",
+        active_project_path="D:/demo",
+        last_search_query="aura",
+    )
+    ctx.clear_active_target = lambda: (
+        setattr(ctx, "active_hwnd", None),
+        setattr(ctx, "active_browser_hwnd", None),
+        setattr(ctx, "active_browser_app", None),
+        setattr(ctx, "active_project_path", None),
+        setattr(ctx, "last_search_query", None),
+    )
+
+    try:
+        window.bind_session_context(ctx)
+
+        # Default behavior preserves bound engine signal IDs
+        window.on_reset_active_target_clicked()
+        assert window._bound_engine_signal_ids == {101, 202}
+        assert "Target: none" in window.active_target_label.text()
+
+        # Explicit clear_bound_engines=True resets bound engine tracking
+        window.on_reset_active_target_clicked(clear_bound_engines=True)
+        assert window._bound_engine_signal_ids == set()
+    finally:
+        window.deleteLater()
