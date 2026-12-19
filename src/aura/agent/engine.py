@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from aura.agent.exceptions import ExecutionLimitExceededError, PlanningError
 from aura.agent.executor import ToolExecutor
 from aura.agent.planner import (
+    AgentTaskKind,
     ExecutionPlan,
     PlanningEngine,
     PlanStep,
@@ -634,7 +635,23 @@ class AgentEngine:
             goal = active_plan.goal
         else:
             specs = self._executor.registry.list_specs()
-            goal = self._interpreter.interpret(user_request, available_tools=specs)
+            _sid = str(session_id or conversation_id or 'desktop-default')
+            _session_ctx = self._session_registry.get_or_create(_sid)
+            _followup = _session_ctx.build_followup_browser_action(user_request)
+            if _followup is not None:
+                resolve_or_focus_browser_hwnd(
+                    app_name=str(_followup['app_name']),
+                    stored_hwnd=_followup.get('hwnd'),
+                )
+                goal = TaskGoal(
+                    raw_request=user_request,
+                    objective=user_request,
+                    task_kind=AgentTaskKind.TOOL_ACTION,
+                    requires_tools=True,
+                    requested_tool_name='launch_application',
+                )
+            else:
+                goal = self._interpreter.interpret(user_request, available_tools=specs)
             react_mode = (
                 self._config.use_react_loop
                 if use_react_loop is None
