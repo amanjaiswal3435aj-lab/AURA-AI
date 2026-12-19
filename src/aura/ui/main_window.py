@@ -541,6 +541,10 @@ class MainWindow(QMainWindow):
         status_bar = QStatusBar()
         status_bar.showMessage("Ready")
         self.setStatusBar(status_bar)
+        if hasattr(self, 'attach_target_controls') and hasattr(status_bar, 'layout'):
+            target_layout = status_bar.layout()
+            if target_layout is not None:
+                self.attach_target_controls(target_layout)
 
     def _connect_signals(self) -> None:
         self._nav_list.currentRowChanged.connect(self._on_nav_changed)
@@ -1955,6 +1959,8 @@ class MainWindow(QMainWindow):
         self._chat_workspace.set_busy(True)
         self._chat_workspace.append_message("You (Agent)", user_request)
         self.statusBar().showMessage("Planning agent task...")
+        if hasattr(self, 'bind_engine_signals') and hasattr(self, 'agent_engine'):
+            self.bind_engine_signals(self.agent_engine)
 
         conv_id = self._active_conversation_id
 
