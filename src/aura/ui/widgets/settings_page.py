@@ -79,7 +79,7 @@ def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
     workspace_mode = raw_mode if raw_mode in {"chat", "agent"} else "chat"
 
     notifications_enabled = bool(raw.get("notifications_enabled", True))
-    minimize_to_tray = bool(raw.get("minimize_to_tray", True))
+    minimize_to_tray = bool(raw.get("minimize_to_tray", False))
 
     health_poll_interval_seconds = _parse_bounded_float(
         raw, "health_poll_interval_seconds", 60.0, minimum=0.0, maximum=3600.0
@@ -170,7 +170,7 @@ class SettingsPage(QWidget):
         self._notifications_checkbox.setChecked(prefs.notifications_enabled)
         prefs_form.addRow("Notifications:", self._notifications_checkbox)
 
-        self._tray_checkbox = QCheckBox("Minimize window to system tray when closed")
+        self._tray_checkbox = QCheckBox("Keep running in system tray when closed")
         self._tray_checkbox.setChecked(prefs.minimize_to_tray)
         prefs_form.addRow("System Tray:", self._tray_checkbox)
 

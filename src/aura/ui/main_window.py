@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -134,7 +134,7 @@ class MainWindow(QMainWindow):
         self._approval_bridge = approval_bridge or DesktopApprovalBridge(parent=self)
         self._preferences = DesktopPreferences(
             theme_mode=self._theme_manager.mode,
-            minimize_to_tray=enable_tray,
+            minimize_to_tray=False,
         )
         self._preferences_path: Path | None = None
         self._enable_tray = enable_tray
@@ -687,6 +687,17 @@ class MainWindow(QMainWindow):
     def force_quit(self) -> None:
         """Bypass minimize-to-tray and perform a clean full shutdown."""
         self._force_closing = True
+        login = getattr(self, "_active_login_window", None)
+        if login is not None and hasattr(login, "close"):
+            try:
+                login.close()
+            except Exception as exc:
+                logging.getLogger(__name__).debug(
+                    "Ignoring login window close error during force_quit: %s", exc
+                )
+        tray = getattr(self, "_system_tray", None)
+        if tray is not None and hasattr(tray, "cleanup"):
+            tray.cleanup()
         if getattr(self, "_tray", None) is not None:
             self._tray.hide()
         self.quit_requested.emit()
@@ -709,7 +720,11 @@ class MainWindow(QMainWindow):
         auth_file = Path(data_dir) / "auth_users.json" if data_dir else None
         login = LoginWindow(auth_service=LocalAuthService(auth_file=auth_file))
 
+        authenticated = False
+
         def _on_login_requested(email: str, password: str, remember: bool) -> None:
+            nonlocal authenticated
+            authenticated = True
             del password, remember
             self.initialize_state()
             self._attach_desktop_voice_backend()
@@ -720,6 +735,17 @@ class MainWindow(QMainWindow):
             if callable(on_authenticated):
                 on_authenticated(email)
             login.close()
+
+        class _LoginCloseFilter(QObject):
+            def eventFilter(self_filter, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+                if watched is login and event.type() == QEvent.Type.Close:
+                    if not authenticated and not getattr(self, "_force_closing", False):
+                        QTimer.singleShot(0, self.force_quit)
+                return False
+
+        login_close_filter = _LoginCloseFilter(login)
+        login.installEventFilter(login_close_filter)
+        self._login_close_filter = login_close_filter
 
         login.canvas.login_requested.connect(_on_login_requested)
         self._active_login_window = login
@@ -2085,6 +2111,24 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        """Minimize to tray when configured, otherwise shut down cleanly."""
+        keep_in_tray = bool(
+            not getattr(self, "_force_closing", False)
+            and getattr(self, "_enable_tray", False)
+            and getattr(getattr(self, "_preferences", None), "minimize_to_tray", False)
+            and (
+                (
+                    getattr(self, "_tray", None) is not None
+                    and getattr(self._tray, "is_available", False)
+                )
+                or getattr(self, "_system_tray", None) is not None
+            )
+        )
+        if keep_in_tray:
+            event.ignore()
+            self.minimize_to_tray()
+            return
+
         self.stop_health_polling()
         self.stop_web_watcher_polling()
         self.stop_telegram_polling()
@@ -2102,7 +2146,6 @@ class MainWindow(QMainWindow):
         tray = getattr(self, "_system_tray", None)
         if tray is not None:
             tray.cleanup()
-        """Shut down cleanly whenever the main window is closed."""
 
         self.cancel_active_task()
         self._workflow_controller.cancel_active()
@@ -3128,7 +3171,7 @@ class MainWindow(QMainWindow):
         self._mail_triage_timer.setSingleShot(False)
         self._mail_triage_timer.timeout.connect(self._on_mail_triage_tick)
         self._system_tray.toggle_theme_requested.connect(self._on_toggle_theme)
-        self._system_tray.quit_requested.connect(self.close)
+        self._system_tray.quit_requested.connect(self.force_quit)
 
     @property
     def quick_ask_overlay(self) -> QuickAskOverlay:

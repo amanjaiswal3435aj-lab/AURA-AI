@@ -95,9 +95,19 @@ def run_desktop_app(
             window.show()
 
         if auto_close_ms is not None:
-            target = login_window if login_window is not None else window
-            close_cb = getattr(target, "close", window.force_quit)
-            QTimer.singleShot(max(1, auto_close_ms), close_cb)
+
+            def _auto_close() -> None:
+                if login_window is not None and hasattr(login_window, "close"):
+                    try:
+                        login_window.close()
+                    except Exception as exc:
+                        resolved_logger.debug(
+                            "Ignoring login window close error during auto_close: %s", exc
+                        )
+                window.force_quit()
+                qt_app.quit()
+
+            QTimer.singleShot(max(1, auto_close_ms), _auto_close)
 
         exit_code = int(qt_app.exec())
     except Exception:
