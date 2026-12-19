@@ -19,7 +19,7 @@ if env_file.is_file():
 
 os.environ.setdefault("PYTHONUTF8", "1")
 
-from aura.ui.runner import main
+from aura.ui.runner import main  # noqa: E402
 
 try:
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AuraAI.Desktop.App")

@@ -1,10 +1,9 @@
-import re
-
 """Primary PySide6 MainWindow coordinating navigation, chat, dashboards, and tray."""
 
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
