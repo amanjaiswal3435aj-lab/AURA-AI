@@ -1009,7 +1009,14 @@ class MainWindow(QMainWindow):
             self._did_initial_model_refresh = True
             from PySide6.QtCore import QTimer
 
-            QTimer.singleShot(0, lambda: self.refresh_models(refresh=True))
+            QTimer.singleShot(
+                0,
+                lambda: (
+                    self.refresh_models(refresh=True)
+                    if not self._force_closing and self._is_bridge_available()
+                    else None
+                ),
+            )
         first_id = conversations[0].conversation_id if conversations else None
         self._sidebar.set_conversations(conversations, select_id=first_id)
         self._memory_dashboard.set_conversations(conversations)
@@ -1074,6 +1081,15 @@ class MainWindow(QMainWindow):
             on_failed=self._show_error,
         )
 
+    def _is_bridge_available(self) -> bool:
+        """Return False when a real AsyncBackendBridge exists but is not running."""
+        bridge = getattr(self, "_bridge", None)
+        if bridge is None:
+            return False
+        if type(bridge).__name__ == "AsyncBackendBridge":
+            return bool(getattr(bridge, "is_running", False))
+        return True
+
     def _on_model_selected(self, provider_id: str, model_id: str) -> None:
         if not getattr(self, "_applying_mode_filter", False):
             local_providers = {"ollama", "fake", "local"}
@@ -1084,6 +1100,9 @@ class MainWindow(QMainWindow):
                 self._user_selected_models = user_models
             user_models[route_key] = (provider_id, model_id)
             self._last_auto_selected_model = (provider_id, model_id)
+
+        if not self._is_bridge_available():
+            return
 
         async def _select(_emit: ProgressEmitter) -> str:
             self._bridge.application.ai_manager.select_model(provider_id, model_id)
@@ -2276,6 +2295,9 @@ class MainWindow(QMainWindow):
         self.stop_telegram_polling()
         self.stop_vault_sync_polling()
         self.stop_mail_triage_polling()
+        conn_timer = getattr(self, "_connectivity_timer", None)
+        if conn_timer is not None:
+            conn_timer.stop()
         self._section7_runner = None
         self._follow_up_tracker = None
         self._hybrid_router = None
@@ -2627,9 +2649,14 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_telegram_poll_tick(self) -> None:
-        if self._force_closing:
+        if self._force_closing or not self._is_bridge_available():
             return
-        self.trigger_telegram_poll_check()
+        try:
+            self.trigger_telegram_poll_check()
+        except Exception as exc:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Background telegram poll failed: %s", exc
+            )
 
     def start_vault_sync_polling(
         self,
@@ -2727,9 +2754,14 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_vault_sync_tick(self) -> None:
-        if self._force_closing:
+        if self._force_closing or not self._is_bridge_available():
             return
-        self.trigger_vault_sync_check()
+        try:
+            self.trigger_vault_sync_check()
+        except Exception as exc:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Background vault sync tick failed: %s", exc
+            )
 
     def start_mail_triage_polling(
         self,
@@ -2843,9 +2875,14 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_mail_triage_tick(self) -> None:
-        if self._force_closing:
+        if self._force_closing or not self._is_bridge_available():
             return
-        self.trigger_mail_triage_check()
+        try:
+            self.trigger_mail_triage_check()
+        except Exception as exc:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Background mail triage tick failed: %s", exc
+            )
 
     def _refresh_section8_integrations_view(self) -> None:
         """Push current Section 8 router, MCP, and bridge state to IntegrationsView."""
@@ -3741,9 +3778,18 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_web_watcher_poll_tick(self) -> None:
-        if self._force_closing or self._web_watcher_paused:
+        if (
+            self._force_closing
+            or self._web_watcher_paused
+            or not self._is_bridge_available()
+        ):
             return
-        self.trigger_web_watcher_check(force_all=False)
+        try:
+            self.trigger_web_watcher_check(force_all=False)
+        except Exception as exc:
+            logging.getLogger("aura.ui.main_window").warning(
+                "Background web watcher poll failed: %s", exc
+            )
 
     def _on_tray_web_watcher_check(self) -> None:
         if self._web_watcher_paused:
