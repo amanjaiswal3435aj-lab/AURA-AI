@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import sys
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
@@ -376,7 +377,7 @@ _SITE_SEARCH_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAILING_BROWSER_CLAUSE_RE = re.compile(
-    r"\s+\b(?:in|on|with|using)\s+(?:chrome|edge|msedge)\b.*$",
+    r"\s+\b(?:in|on|with|using)\s+(?:chrome|edge|msedge|playwright|headless)\b.*$",
     re.IGNORECASE,
 )
 _SITE_SEARCH_URL_TEMPLATES: tuple[tuple[str, str], ...] = (
@@ -405,6 +406,27 @@ def _apply_site_search_query(url: str, text: str) -> str:
     return url
 
 
+def _resolve_default_desktop_browser_exe() -> str:
+    """Return the user's preferred Windows desktop browser executable name."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            ) as key:
+                prog_id, _ = winreg.QueryValueEx(key, "ProgId")
+            prog_lower = str(prog_id).lower()
+            if "edge" in prog_lower:
+                return "msedge.exe"
+            if "chrome" in prog_lower:
+                return "chrome.exe"
+        except OSError:
+            pass
+    return "chrome.exe"
+
+
 def _extract_website_open_target(text: str) -> tuple[str, str, str | None] | None:
     """Resolve website-open prompts into (tool_name, https_url, optional_browser_exe)."""
     if not _WEBSITE_OPEN_VERBS_RE.search(text) or _FILE_EXT_RE.search(text):
@@ -431,11 +453,13 @@ def _extract_website_open_target(text: str) -> tuple[str, str, str | None] | Non
 
     url = _apply_site_search_query(url, text)
 
+    if re.search(r"\b(?:in|on|with|using)\s+(?:playwright|headless)\b", lowered):
+        return ("browser_open_tab", url, None)
     if re.search(r"\b(?:in|on|with|using)\s+chrome\b", lowered):
         return ("launch_application", url, "chrome.exe")
     if re.search(r"\b(?:in|on|with|using)\s+(?:edge|msedge)\b", lowered):
         return ("launch_application", url, "msedge.exe")
-    return ("browser_open_tab", url, None)
+    return ("launch_application", url, _resolve_default_desktop_browser_exe())
 
 
 def _is_direct_website_open(goal: TaskGoal) -> bool:
@@ -476,11 +500,12 @@ class TaskInterpreter:
         )
         inferred_tool = _infer_system_tool_name(lowered, tool_names)
         website_target = _extract_website_open_target(cleaned)
-        website_tool = (
-            website_target[0]
-            if website_target is not None and website_target[0] in tool_names
-            else None
-        )
+        website_tool: str | None = None
+        if website_target is not None:
+            if website_target[0] in tool_names:
+                website_tool = website_target[0]
+            elif "browser_open_tab" in tool_names:
+                website_tool = "browser_open_tab"
         matched_tool = explicit_tool or inferred_tool or website_tool
         wants_search = any(trigger in lowered for trigger in _SEARCH_TRIGGERS)
         wants_summary = any(trigger in lowered for trigger in _SUMMARY_TRIGGERS)

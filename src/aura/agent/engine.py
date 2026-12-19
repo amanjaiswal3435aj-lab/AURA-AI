@@ -24,6 +24,7 @@ from aura.agent.planner import (
     PlanStepKind,
     TaskGoal,
     TaskInterpreter,
+    _is_direct_website_open,
 )
 from aura.agent.policy import (
     SENSITIVE_LOCAL_DATA_TOOLS,
@@ -636,7 +637,12 @@ class AgentEngine:
                 if use_react_loop is None
                 else use_react_loop
             )
-            if react_mode and self._ai_manager is not None and specs:
+            if (
+                react_mode
+                and self._ai_manager is not None
+                and specs
+                and not _is_direct_website_open(goal)
+            ):
                 synth_mode_react = (
                     self._config.use_llm_synthesis
                     if use_llm_synthesis is None
