@@ -1512,45 +1512,6 @@ class MainWindow(QMainWindow):
             )
         return is_online
 
-
-
-_AGENT_ACTION_VERB_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:can you\s+|could you\s+|go ahead and\s+)?"
-    r"(?:open|launch|start|close|quit|exit|focus|switch(?:\s+to)?|activate|minimize|maximize|"
-    r"snap|click|double[- ]?click|press|type|enter|scroll|navigate|go\s+to|browse|search|"
-    r"play|pause|resume|mute|unmute|set\s+volume|turn\s+(?:up|down)\s+volume|"
-    r"take\s+(?:a\s+)?screenshot|capture\s+screen|inspect|run\s+macro|organize|rename)\b",
-    re.IGNORECASE,
-)
-_AGENT_MULTI_STEP_RE = re.compile(
-    r"\b(?:and\s+then|then\s+(?:click|type|open|search|play|press|close|switch)|"
-    r"search\s+for\s+.+\s+and\s+(?:open|click|play))\b",
-    re.IGNORECASE,
-)
-_AGENT_QUESTION_PREFIX_RE = re.compile(
-    r"^\s*(?:what|why|how|who|when|where|which|explain|define|compare|summarize|tell\s+me\s+about)\b",
-    re.IGNORECASE,
-)
-
-
-def should_route_to_agent(
-    message_text: str,
-    *,
-    mode: str = "chat",
-    auto_route: bool = True,
-) -> bool:
-    """Return True when a Chat/Voice message should dispatch to AgentEngine."""
-    cleaned = (message_text or "").strip()
-    if not cleaned:
-        return False
-    if mode == "agent":
-        return True
-    if not auto_route:
-        return False
-    if _AGENT_QUESTION_PREFIX_RE.match(cleaned) and not _AGENT_MULTI_STEP_RE.search(cleaned):
-        return False
-    return bool(_AGENT_ACTION_VERB_RE.match(cleaned) or _AGENT_MULTI_STEP_RE.search(cleaned))
-
     def _on_send_requested(
         self,
         message_text: str,
@@ -3611,3 +3572,44 @@ def should_route_to_agent(
         self.set_web_watcher_paused(not self._web_watcher_paused)
         state_label = "paused" if self._web_watcher_paused else "resumed"
         self._on_automation_status_message(f"Web watcher {state_label}.")
+
+
+
+
+_AGENT_ACTION_VERB_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:can you\s+|could you\s+|go ahead and\s+)?"
+    r"(?:open|launch|start|close|quit|exit|focus|switch(?:\s+to)?|activate|minimize|maximize|"
+    r"snap|click|double[- ]?click|press|type|enter|scroll|navigate|go\s+to|browse|search|"
+    r"play|pause|resume|mute|unmute|set\s+volume|turn\s+(?:up|down)\s+volume|"
+    r"take\s+(?:a\s+)?screenshot|capture\s+screen|inspect|run\s+macro|organize|rename)\b",
+    re.IGNORECASE,
+)
+_AGENT_MULTI_STEP_RE = re.compile(
+    r"\b(?:and\s+then|then\s+(?:click|type|open|search|play|press|close|switch)|"
+    r"search\s+for\s+.+\s+and\s+(?:open|click|play))\b",
+    re.IGNORECASE,
+)
+_AGENT_QUESTION_PREFIX_RE = re.compile(
+    r"^\s*(?:what|why|how|who|when|where|which|explain|define|compare|summarize|tell\s+me\s+about)\b",
+    re.IGNORECASE,
+)
+
+
+def should_route_to_agent(
+    message_text: str,
+    *,
+    mode: str = "chat",
+    auto_route: bool = True,
+) -> bool:
+    """Return True when a Chat/Voice message should dispatch to AgentEngine."""
+    cleaned = (message_text or "").strip()
+    if not cleaned:
+        return False
+    if mode == "agent":
+        return True
+    if not auto_route:
+        return False
+    if _AGENT_QUESTION_PREFIX_RE.match(cleaned) and not _AGENT_MULTI_STEP_RE.search(cleaned):
+        return False
+    return bool(_AGENT_ACTION_VERB_RE.match(cleaned) or _AGENT_MULTI_STEP_RE.search(cleaned))
+
