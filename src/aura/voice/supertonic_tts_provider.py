@@ -127,7 +127,11 @@ class SupertonicOfflineTtsProvider:
                 style = engine.get_voice_style(voice_name=voice_name)
                 self._style_cache[voice_name] = style
             steps_env = os.environ.get("AURA_SUPERTONIC_STEPS", "").strip()
-            steps = int(steps_env) if steps_env.isdigit() and int(steps_env) >= 1 else self._total_steps
+            steps = (
+                int(steps_env)
+                if steps_env.isdigit() and int(steps_env) >= 1
+                else self._total_steps
+            )
             wav, _duration = engine.synthesize(
                 text=text,
                 voice_style=style,

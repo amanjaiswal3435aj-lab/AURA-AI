@@ -1,4 +1,4 @@
-"""Unit tests for DesktopVoiceBackend Hybrid TTS routing, native VoiceMode, barge-in, and MainWindow gating."""
+"""Unit tests for DesktopVoiceBackend TTS routing, VoiceMode, barge-in, and UI gating."""
 
 from __future__ import annotations
 

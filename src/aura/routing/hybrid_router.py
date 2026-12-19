@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from aura.core.config import DEFAULT_ROUTER_LOCAL_MODEL
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+
+from aura.core.config import DEFAULT_ROUTER_LOCAL_MODEL
 
 
 class RouteTarget(StrEnum):

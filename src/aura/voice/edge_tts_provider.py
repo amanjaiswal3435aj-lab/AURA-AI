@@ -127,7 +127,10 @@ class EdgeTtsOnlineProvider:
                 self._play_with_sounddevice(path, clamped_vol)
                 return
             except Exception as exc:
-                logger.warning("sounddevice/av playback failed (%s); falling back to winmm MCI.", exc)
+                logger.warning(
+                    "sounddevice/av playback failed (%s); falling back to winmm MCI.",
+                    exc,
+                )
 
         self._play_with_winmm_mci(path, clamped_vol)
 

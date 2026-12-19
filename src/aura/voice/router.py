@@ -36,7 +36,11 @@ def resolve_voice_mode(raw: str | None = None) -> VoiceMode:
     return "auto"
 
 
-def default_connectivity_probe(host: str = "1.1.1.1", port: int = 443, timeout_s: float = 1.5) -> bool:
+def default_connectivity_probe(
+    host: str = "1.1.1.1",
+    port: int = 443,
+    timeout_s: float = 1.5,
+) -> bool:
     """Lightweight TCP reachability check without sending user data."""
     try:
         with socket.create_connection((host, port), timeout=timeout_s):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from aura.core.config import DEFAULT_ROUTER_LOCAL_MODEL
 from typing import Any
 
 from PySide6.QtCore import Signal
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from aura.core.config import DEFAULT_ROUTER_LOCAL_MODEL
 from aura.integrations.contracts import (
     IntegrationAuditEntry,
     IntegrationConnectionRecord,

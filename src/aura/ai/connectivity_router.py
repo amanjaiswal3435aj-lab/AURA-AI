@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from aura.core.config import DEFAULT_OFFLINE_MODEL
 import socket
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import urlparse
 
 from aura.ai.resilience import FallbackPolicy, FallbackTarget
+from aura.core.config import DEFAULT_OFFLINE_MODEL
 
 
 class ConnectivityMode(StrEnum):

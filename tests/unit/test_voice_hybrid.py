@@ -24,7 +24,14 @@ class _StubTts:
     def list_voices(self) -> list[str]:
         return [f"{self.label}-default"]
 
-    async def speak(self, text: str, *, voice: str = "default", rate: int = 175, volume: float = 1.0) -> None:
+    async def speak(
+        self,
+        text: str,
+        *,
+        voice: str = "default",
+        rate: int = 175,
+        volume: float = 1.0,
+    ) -> None:
         if self.fail:
             raise RuntimeError("simulated network error")
         self.spoken.append(text)
@@ -49,8 +56,14 @@ def test_edge_tts_provider_protocol_and_language_voice_selection() -> None:
     provider = EdgeTtsOnlineProvider()
     assert isinstance(provider, TextToSpeechProvider)
     assert select_edge_voice("default", "Hey Aman, AURA is ready.") == "en-US-AvaMultilingualNeural"
-    assert select_edge_voice("default", "नमस्ते, मैं आपकी मदद के लिए तैयार हूँ।") == "en-US-AvaMultilingualNeural"
-    assert select_edge_voice("en-US-AndrewMultilingualNeural", "Hello") == "en-US-AndrewMultilingualNeural"
+    assert (
+        select_edge_voice("default", "नमस्ते, मैं आपकी मदद के लिए तैयार हूँ।")
+        == "en-US-AvaMultilingualNeural"
+    )
+    assert (
+        select_edge_voice("en-US-AndrewMultilingualNeural", "Hello")
+        == "en-US-AndrewMultilingualNeural"
+    )
 
 
 def test_supertonic_provider_protocol_selection_and_fallback() -> None:
