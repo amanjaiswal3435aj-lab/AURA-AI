@@ -31,6 +31,8 @@ from aura.agent.policy import (
     ApprovalHandler,
     ExecutionLimits,
 )
+from aura.agent.session_context import SessionRegistry
+from aura.agent.window_focus import resolve_or_focus_browser_hwnd
 from aura.ai.contracts import (
     GenerationParameters,
     GenerationRequest,
@@ -352,6 +354,7 @@ class AgentEngine:
         self._executor = executor
         self._ai_manager = ai_manager
         self._limits = limits or executor.limits
+        self._session_registry = SessionRegistry()
         self._config = config or AgentEngineConfig()
         self._interpreter = interpreter or TaskInterpreter()
         self._planner = planner or PlanningEngine(
@@ -781,6 +784,27 @@ class AgentEngine:
                                 task_id=resolved_task_id,
                                 approval_handler=approval_handler,
                             )
+                            if (
+                                result.status.value == 'succeeded'
+                                and step.tool_name == 'launch_application'
+                            ):
+                                _args = step.arguments or {}
+                                _app = str(_args.get('app_name') or '')
+                                _argv = list(_args.get('arguments') or [])
+                                if _app.lower().endswith(('chrome.exe', 'msedge.exe')) and _argv:
+                                    _sid = str(session_id or conversation_id or 'desktop-default')
+                                    _ctx = self._session_registry.get_or_create(_sid)
+                                    _stored_hwnd = _ctx.browser.hwnd if _ctx.browser else None
+                                    _focus = resolve_or_focus_browser_hwnd(
+                                        app_name=_app,
+                                        stored_hwnd=_stored_hwnd,
+                                    )
+                                    _ctx.record_browser_open(
+                                        app_name=_app,
+                                        url=str(_argv[0]),
+                                        hwnd=_focus.get('hwnd'),
+                                    )
+                                    self._session_registry.save(_ctx)
                             step_results.append(result)
                             all_tool_results.append(result)
 
