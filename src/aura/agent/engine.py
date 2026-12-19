@@ -339,6 +339,27 @@ def _map_tool_status_to_step_status(status: ToolExecutionStatus) -> StepStatus:
     return StepStatus.FAILED
 
 
+
+def _record_session_artifact_context(
+    session_ctx: object,
+    tool_name: str,
+    arguments: dict[str, object] | None,
+) -> None:
+    """Best-effort tracking of launched desktop apps and touched files."""
+    if session_ctx is None or not arguments:
+        return
+    lowered = tool_name.lower()
+    if lowered in {"launch_application", "open_app"}:
+        app_name = str(arguments.get("app_name") or arguments.get("name") or "").strip()
+        recorder = getattr(session_ctx, "record_app_launch", None)
+        if app_name and callable(recorder):
+            recorder(app_name=app_name, hwnd=arguments.get("hwnd"))
+    file_path = arguments.get("path") or arguments.get("file_path") or arguments.get("target_path")
+    if file_path:
+        recorder = getattr(session_ctx, "record_file_touch", None)
+        if callable(recorder):
+            recorder(file_path=str(file_path), operation=lowered)
+
 class AgentEngine:
     """Coordinate interpretation, planning, controlled tool execution, and reporting."""
 
