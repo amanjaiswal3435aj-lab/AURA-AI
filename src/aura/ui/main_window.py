@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -145,6 +145,15 @@ def reset_active_session_target(session_ctx: object) -> None:
             setattr(session_ctx, attr, None)
 
 class MainWindow(QMainWindow):
+    quit_requested = Signal()
+    notification_requested = Signal(str, str)
+    login_authenticated = Signal(str)
+    conversation_updated = Signal(object)
+    agent_progress_received = Signal(object)
+    agent_run_finished = Signal(object)
+    _connectivity_probed = Signal(bool)
+    _mode_filter_requested = Signal(object)
+    _status_message_requested = Signal(str, int)
 
     def refresh_active_target_indicator(self) -> None:
         """Sync the compact target label from the current session context."""
@@ -1796,7 +1805,9 @@ class MainWindow(QMainWindow):
             return
         from PySide6.QtCore import QTimer
 
-        self._connectivity_probed.connect(self._handle_connectivity_probe_result)
+        if not getattr(self, "_connectivity_signal_connected", False):
+            self._connectivity_probed.connect(self._handle_connectivity_probe_result)
+            self._connectivity_signal_connected = True
         timer = QTimer(self)
         timer.setInterval(2000)
         timer.timeout.connect(self._poll_connectivity_async)
