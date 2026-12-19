@@ -51,3 +51,12 @@ def test_mainwindow_refresh_and_reset_hooks() -> None:
 
     window.on_reset_active_target_clicked()
     assert window.active_target_label.text == "Target: none"
+
+
+def test_on_engine_run_completed_refreshes_target() -> None:
+    window = mw_mod.MainWindow.__new__(mw_mod.MainWindow)
+    window.session_context = _FakeSession(last_search_query="cloudlens audit")
+    window.active_target_label = _FakeLabel()
+
+    window.on_engine_run_completed()
+    assert "cloudlens audit" in window.active_target_label.text

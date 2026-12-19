@@ -154,6 +154,50 @@ class MainWindow(QMainWindow):
         if label is not None and hasattr(label, "setText"):
             label.setText(summary)
 
+    def on_engine_run_completed(self) -> None:
+        """Refresh the active-target indicator after an AgentEngine turn."""
+        self.refresh_active_target_indicator()
+
+    def bind_session_context(self, session_ctx: object) -> None:
+        """Bind SessionContext and refresh the active-target status indicator."""
+        self.session_context = session_ctx
+        self.refresh_active_target_indicator()
+
+    def attach_target_controls(self, parent_layout: object) -> object:
+        """Mount active_target_label and Reset Target button into parent_layout."""
+        from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
+
+        bar = QWidget(self)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(8, 2, 8, 2)
+        row.setSpacing(8)
+
+        self.active_target_label = QLabel("Target: none", bar)
+        self.active_target_label.setObjectName("activeTargetLabel")
+
+        self.reset_target_button = QPushButton("Reset Target", bar)
+        self.reset_target_button.setObjectName("resetTargetButton")
+        self.reset_target_button.clicked.connect(self.on_reset_active_target_clicked)
+
+        row.addWidget(self.active_target_label, stretch=1)
+        row.addWidget(self.reset_target_button)
+
+        if hasattr(parent_layout, "addWidget"):
+            parent_layout.addWidget(bar)
+
+        self.refresh_active_target_indicator()
+        return bar
+
+    def bind_engine_signals(self, worker: object) -> None:
+        """Connect worker/engine completion signals to refresh the target indicator."""
+        for attr in ("finished", "turn_completed", "completed"):
+            sig = getattr(worker, attr, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self.on_engine_run_completed)
+                except TypeError:
+                    sig.connect(lambda *_args: self.on_engine_run_completed())
+
     def on_reset_active_target_clicked(self) -> None:
         """One-click reset for active browser window and project path state."""
         session_ctx = getattr(self, "session_context", None) or getattr(self, "_session_ctx", None)
