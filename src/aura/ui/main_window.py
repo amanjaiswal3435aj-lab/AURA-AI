@@ -2311,9 +2311,14 @@ class MainWindow(QMainWindow):
         if tray is not None:
             tray.cleanup()
 
-        self.cancel_active_task()
-        self._workflow_controller.cancel_active()
-        self._approval_bridge.close()
+        if hasattr(self, "_active_task_handle"):
+            self.cancel_active_task()
+        workflow_controller = getattr(self, "_workflow_controller", None)
+        if workflow_controller is not None:
+            workflow_controller.cancel_active()
+        approval_bridge = getattr(self, "_approval_bridge", None)
+        if approval_bridge is not None:
+            approval_bridge.close()
         if getattr(self, "_tray", None) is not None:
             self._tray.hide()
         self.quit_requested.emit()

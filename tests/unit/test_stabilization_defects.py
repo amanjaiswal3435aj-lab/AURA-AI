@@ -576,17 +576,38 @@ async def test_defect_14_discover_models_marks_removed_models_unavailable_and_bl
 # Defect 15: Desktop runner checks bridge.stop() return value
 # ---------------------------------------------------------------------------
 def test_defect_15_runner_returns_nonzero_when_bridge_stop_incomplete(tmp_path: Path) -> None:
+    from aura.ui.bridge import AsyncBackendBridge
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     settings = Settings(_env_file=None, environment="testing", data_dir=tmp_path)
-    with patch("aura.ui.runner.AsyncBackendBridge.stop", return_value=False) as mock_stop:
-        code = run_desktop_app(
-            settings=settings,
-            logger=logging.getLogger("test.aura.defect15"),
-            enable_tray=False,
-            auto_close_ms=30,
-        )
-    assert mock_stop.called
-    assert code == 1
+    real_stop = AsyncBackendBridge.stop
+    started_bridges: list[AsyncBackendBridge] = []
+
+    def _simulate_incomplete_stop(
+        bridge_self: AsyncBackendBridge,
+        *args: object,
+        **kwargs: object,
+    ) -> bool:
+        started_bridges.append(bridge_self)
+        return False
+
+    try:
+        with patch(
+            "aura.ui.runner.AsyncBackendBridge.stop",
+            autospec=True,
+            side_effect=_simulate_incomplete_stop,
+        ) as mock_stop:
+            code = run_desktop_app(
+                settings=settings,
+                logger=logging.getLogger("test.aura.defect15"),
+                enable_tray=False,
+                auto_close_ms=30,
+            )
+        assert mock_stop.called
+        assert code == 1
+    finally:
+        for bridge in started_bridges:
+            assert real_stop(bridge, timeout_seconds=5.0) is True
 
 
 # ---------------------------------------------------------------------------
