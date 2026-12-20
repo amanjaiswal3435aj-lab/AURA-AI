@@ -73,11 +73,11 @@ def test_theme_manager_compiles_and_toggles_dark_and_light_stylesheets(
 
     manager.set_theme(ThemeMode.DARK, target=widget)
     assert manager.mode is ThemeMode.DARK
-    assert "#11151C" in widget.styleSheet()
+    assert "#0B1014" in widget.styleSheet()
 
     toggled = manager.toggle(target=widget)
     assert toggled is ThemeMode.LIGHT
-    assert "#F5F7FB" in widget.styleSheet()
+    assert "#F3F6F9" in widget.styleSheet()
     assert observed == ["dark", "light"]
     assert build_stylesheet(ThemeMode.DARK) != build_stylesheet(ThemeMode.LIGHT)
     widget.deleteLater()

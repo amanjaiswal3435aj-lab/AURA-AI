@@ -6,6 +6,8 @@ from enum import StrEnum
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
+from aura.ui.theme_palette import build_unified_qss
+
 
 class ThemeMode(StrEnum):
     """Supported desktop color themes."""
@@ -37,38 +39,38 @@ class ThemePalette:
 
 DARK_PALETTE = ThemePalette(
     mode=ThemeMode.DARK,
-    window_bg="#11151C",
-    surface_bg="#181E29",
-    elevated_bg="#212938",
-    border="#2E384B",
-    text_primary="#EEF2F7",
-    text_secondary="#9AA7BD",
-    accent="#4F8CFF",
-    accent_hover="#669BFF",
+    window_bg="#0B1014",
+    surface_bg="#0F151A",
+    elevated_bg="#141D24",
+    border="#1C2730",
+    text_primary="#EAF0F5",
+    text_secondary="#8EA0B2",
+    accent="#10B981",
+    accent_hover="#18CA8F",
     accent_text="#FFFFFF",
-    success="#2ECC71",
-    warning="#F5B041",
-    danger="#E74C3C",
-    input_bg="#141923",
-    selection_bg="#283B5E",
+    success="#10B981",
+    warning="#F59E0B",
+    danger="#EF4444",
+    input_bg="#141D24",
+    selection_bg="#0E261F",
 )
 
 LIGHT_PALETTE = ThemePalette(
     mode=ThemeMode.LIGHT,
-    window_bg="#F5F7FB",
+    window_bg="#F3F6F9",
     surface_bg="#FFFFFF",
-    elevated_bg="#EDF1F7",
-    border="#D5DCE6",
-    text_primary="#161C26",
-    text_secondary="#526075",
-    accent="#2563EB",
-    accent_hover="#1D4ED8",
+    elevated_bg="#EBF0F5",
+    border="#D5DEE6",
+    text_primary="#0F172A",
+    text_secondary="#475569",
+    accent="#059669",
+    accent_hover="#047857",
     accent_text="#FFFFFF",
-    success="#15803D",
-    warning="#B45309",
+    success="#059669",
+    warning="#D97706",
     danger="#DC2626",
     input_bg="#FFFFFF",
-    selection_bg="#DBEAFE",
+    selection_bg="#DCFCE7",
 )
 
 
@@ -78,152 +80,8 @@ def get_palette(mode: ThemeMode) -> ThemePalette:
 
 
 def build_stylesheet(mode: ThemeMode) -> str:
-    """Compile a clean Qt stylesheet for the requested theme mode."""
-    p = get_palette(mode)
-    return f"""
-QMainWindow, QDialog, QWidget {{
-    background-color: {p.window_bg};
-    color: {p.text_primary};
-    font-family: "Segoe UI", sans-serif;
-    font-size: 13px;
-}}
-
-QFrame[role="card"], QFrame[role="panel"] {{
-    background-color: {p.surface_bg};
-    border: 1px solid {p.border};
-    border-radius: 8px;
-}}
-
-QLabel[role="muted"] {{
-    color: {p.text_secondary};
-    background-color: transparent;
-}}
-
-QLabel[role="title"] {{
-    font-size: 16px;
-    font-weight: 600;
-    color: {p.text_primary};
-    background-color: transparent;
-}}
-
-QPushButton {{
-    background-color: {p.elevated_bg};
-    color: {p.text_primary};
-    border: 1px solid {p.border};
-    border-radius: 6px;
-    padding: 6px 12px;
-}}
-
-QPushButton:hover {{
-    border-color: {p.accent};
-}}
-
-QPushButton:disabled {{
-    color: {p.text_secondary};
-}}
-
-QPushButton[role="primary"] {{
-    background-color: {p.accent};
-    color: {p.accent_text};
-    border: 1px solid {p.accent};
-    font-weight: 600;
-}}
-
-QPushButton[role="primary"]:hover {{
-    background-color: {p.accent_hover};
-}}
-
-QPushButton[role="danger"] {{
-    background-color: {p.danger};
-    color: #FFFFFF;
-    border: 1px solid {p.danger};
-    font-weight: 600;
-}}
-
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox {{
-    background-color: {p.input_bg};
-    color: {p.text_primary};
-    border: 1px solid {p.border};
-    border-radius: 6px;
-    padding: 6px 8px;
-}}
-
-QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{
-    border: 1px solid {p.accent};
-}}
-
-QComboBox::drop-down {{
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 22px;
-    border-left: 1px solid {p.border};
-}}
-
-QComboBox QAbstractItemView {{
-    background-color: {p.surface_bg};
-    color: {p.text_primary};
-    border: 1px solid {p.accent};
-    selection-background-color: {p.selection_bg};
-    selection-color: {p.text_primary};
-    outline: 0;
-}}
-
-QComboBox QAbstractItemView::item {{
-    padding: 6px 10px;
-    min-height: 24px;
-}}
-
-QComboBox QAbstractItemView::item:hover {{
-    background-color: {p.elevated_bg};
-}}
-
-QPushButton[role="mode_toggle"]:checked {{
-    background-color: {p.accent};
-    color: {p.accent_text};
-    border: 1px solid {p.accent};
-    font-weight: 600;
-}}
-
-QListWidget, QTableWidget, QTreeWidget {{
-    background-color: {p.surface_bg};
-    color: {p.text_primary};
-    border: 1px solid {p.border};
-    border-radius: 6px;
-    alternate-background-color: {p.elevated_bg};
-}}
-
-QListWidget::item:selected, QTableWidget::item:selected {{
-    background-color: {p.selection_bg};
-    color: {p.text_primary};
-}}
-
-QHeaderView::section {{
-    background-color: {p.elevated_bg};
-    color: {p.text_secondary};
-    border: none;
-    border-bottom: 1px solid {p.border};
-    padding: 6px 8px;
-    font-weight: 600;
-}}
-
-QProgressBar {{
-    background-color: {p.elevated_bg};
-    border: 1px solid {p.border};
-    border-radius: 4px;
-    text-align: center;
-}}
-
-QProgressBar::chunk {{
-    background-color: {p.accent};
-    border-radius: 3px;
-}}
-
-QStatusBar {{
-    background-color: {p.surface_bg};
-    border-top: 1px solid {p.border};
-    color: {p.text_secondary};
-}}
-""".strip()
+    """Compile the Studio Workspace Qt stylesheet for the requested theme mode."""
+    return build_unified_qss(mode is ThemeMode.DARK).strip()
 
 
 class ThemeManager(QObject):

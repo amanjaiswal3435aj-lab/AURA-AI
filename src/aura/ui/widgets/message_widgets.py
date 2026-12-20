@@ -339,25 +339,12 @@ class CodeBlockCard(QFrame):
         header_layout.addWidget(self._lang_label)
         header_layout.addStretch(1)
 
-        self._copy_button = QPushButton("Copy", self._header)
-        self._copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._copy_button.clicked.connect(self.copy_code)
-        header_layout.addWidget(self._copy_button)
-
-        self._save_button = QPushButton("Save to File", self._header)
+        self._save_button = QPushButton("Save", self._header)
         self._save_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._save_button.clicked.connect(
             lambda: self.save_requested.emit(self._language, self._code)
         )
         header_layout.addWidget(self._save_button)
-
-        self._run_button = QPushButton("Run in Sandbox", self._header)
-        self._run_button.setToolTip("Requires approval ([Ask First]) before execution")
-        self._run_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._run_button.clicked.connect(
-            lambda: self.run_in_sandbox_requested.emit(self._language, self._code)
-        )
-        header_layout.addWidget(self._run_button)
 
         self._canvas_button = QPushButton("Canvas", self._header)
         self._canvas_button.setToolTip("Open this snippet in the side-by-side Canvas editor")
@@ -367,17 +354,49 @@ class CodeBlockCard(QFrame):
         )
         header_layout.addWidget(self._canvas_button)
 
+        self._run_button = QPushButton("Run", self._header)
+        self._run_button.setToolTip("Requires approval ([Ask First]) before execution")
+        self._run_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._run_button.clicked.connect(
+            lambda: self.run_in_sandbox_requested.emit(self._language, self._code)
+        )
+        header_layout.addWidget(self._run_button)
+
+        self._copy_button = QPushButton(" Copy", self._header)
+        self._copy_button.setToolTip("Copy code")
+        self._copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_button.clicked.connect(self.copy_code)
+        header_layout.addWidget(self._copy_button)
+
         layout.addWidget(self._header)
+
+        code_body = QHBoxLayout()
+        code_body.setContentsMargins(0, 0, 0, 0)
+        code_body.setSpacing(0)
+
+        font = QFont("Cascadia Code", 10)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+
+        line_count = max(1, len(self._code.splitlines()))
+        self._line_numbers = QLabel(
+            "\n".join(str(n) for n in range(1, line_count + 1)),
+            self,
+        )
+        self._line_numbers.setFont(font)
+        self._line_numbers.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
+        )
+        self._line_numbers.setFixedWidth(34)
+        code_body.addWidget(self._line_numbers)
 
         self._editor = QPlainTextEdit(self)
         self._editor.setReadOnly(True)
         self._editor.setPlainText(self._code)
-        font = QFont("Cascadia Code", 10)
-        font.setStyleHint(QFont.StyleHint.Monospace)
         self._editor.setFont(font)
         self._highlighter = _CodeSyntaxHighlighter(self._editor.document(), self._language)
         self._adjust_editor_height()
-        layout.addWidget(self._editor)
+        code_body.addWidget(self._editor, 1)
+        layout.addLayout(code_body)
 
         self.apply_theme(is_dark)
 
@@ -400,39 +419,43 @@ class CodeBlockCard(QFrame):
             f"}}"
         )
         self._lang_label.setStyleSheet(
-            "color: #93C5FD; font-size: 11px; font-weight: 700; background: transparent;"
+            f"color: {p.text_muted}; font-size: 11px; font-weight: 700;"
+            " letter-spacing: 0.5px; background: transparent;"
         )
-        btn_style = (
-            f"QPushButton {{"
-            f" background: {p.code_bg};"
-            f" color: #E2E8F0;"
-            f" border: 1px solid #475569;"
-            f" border-radius: 5px;"
-            f" padding: 3px 8px;"
-            f" font-size: 11px;"
-            f" font-weight: 600;"
-            f"}}"
-            f"QPushButton:hover {{"
-            f" background: #334155;"
-            f" border-color: #38BDF8;"
-            f" color: #FFFFFF;"
-            f"}}"
+        from aura.ui.widgets.studio_icons import render_studio_icon
+
+        ghost_btn = (
+            f"QPushButton {{ background: transparent; color: {p.text_muted}; border: none;"
+            f" border-radius: 5px; padding: 2px 6px; font-size: 11px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {p.hover_bg}; color: {p.text_primary}; }}"
         )
-        for btn in (
-            self._copy_button,
-            self._save_button,
-            self._run_button,
-            self._canvas_button,
-        ):
-            btn.setStyleSheet(btn_style)
+        for btn in (self._save_button, self._canvas_button):
+            btn.setStyleSheet(ghost_btn)
+        self._copy_button.setStyleSheet(
+            f"QPushButton {{ background: {p.elevated_bg}; color: {p.text_secondary};"
+            f" border: 1px solid {p.code_border}; border-radius: 5px;"
+            " padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+            f"QPushButton:hover {{ border-color: {p.accent}; color: {p.text_primary}; }}"
+        )
+        self._copy_button.setIcon(render_studio_icon("copy", color=p.text_secondary, size=12))
+        self._run_button.setText(" Run")
+        self._run_button.setIcon(render_studio_icon("play", color="#FFFFFF", size=11))
+        self._run_button.setStyleSheet(
+            f"QPushButton {{ background: {p.accent}; color: #FFFFFF; border: none;"
+            " border-radius: 5px; padding: 3px 10px; font-size: 11px; font-weight: 700; }"
+            f"QPushButton:hover {{ background: {p.accent_hover}; }}"
+        )
+        self._line_numbers.setStyleSheet(
+            f"background-color: {p.code_bg}; color: #52606C;"
+            " padding: 10px 6px 8px 4px; border-bottom-left-radius: 8px;"
+        )
         self._editor.setStyleSheet(
             f"QPlainTextEdit {{"
             f" background-color: {p.code_bg};"
             f" color: {p.code_fg};"
             f" border: none;"
-            f" border-bottom-left-radius: 8px;"
             f" border-bottom-right-radius: 8px;"
-            f" padding: 8px;"
+            f" padding: 8px 10px 8px 4px;"
             f"}}"
         )
 

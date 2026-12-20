@@ -70,6 +70,7 @@ class ModelSelectorBar(QWidget):
     """Compact header toolbar for model selection, refresh, and theme switching."""
 
     model_selected = Signal(str, str)
+    models_updated = Signal()
     refresh_requested = Signal()
     theme_toggle_requested = Signal()
 
@@ -82,18 +83,18 @@ class ModelSelectorBar(QWidget):
         layout.setContentsMargins(8, 6, 8, 6)
         layout.setSpacing(8)
 
-        brand = QLabel("AURA AI")
-        brand.setProperty("role", "title")
-        layout.addWidget(brand)
+        self._brand_label = QLabel("AURA AI")
+        self._brand_label.setProperty("role", "title")
+        layout.addWidget(self._brand_label)
 
         self._status_pill = QLabel("Local-first")
         self._status_pill.setProperty("role", "muted")
         layout.addWidget(self._status_pill)
         layout.addStretch(1)
 
-        model_label = QLabel("Model:")
-        model_label.setProperty("role", "muted")
-        layout.addWidget(model_label)
+        self._model_label = QLabel("Model:")
+        self._model_label.setProperty("role", "muted")
+        layout.addWidget(self._model_label)
 
         self._combo = QComboBox()
         self._combo.setMinimumWidth(220)
@@ -125,6 +126,28 @@ class ModelSelectorBar(QWidget):
     def last_error(self) -> str | None:
         """Return the last surfaced model discovery error, if any."""
         return self._last_error
+
+    def set_compact_mode(self, compact: bool) -> None:
+        """Toggle compact Studio header mode (single sleek inline Model pill)."""
+        self._brand_label.setVisible(not compact)
+        self._status_pill.setVisible(not compact)
+        self._model_label.setVisible(not compact)
+        self._theme_button.setVisible(not compact)
+        self._refresh_button.setVisible(not compact)
+        if compact:
+            self._combo.setMinimumWidth(200)
+            self._combo.setMaximumWidth(285)
+            self.layout().setContentsMargins(0, 0, 0, 0)
+            self.layout().setSpacing(0)
+        else:
+            self._combo.setMinimumWidth(220)
+            self._combo.setMaximumWidth(16777215)
+            self.layout().setContentsMargins(8, 6, 8, 6)
+            self.layout().setSpacing(8)
+
+    def open_model_popup(self) -> None:
+        """Open the model selector dropdown menu."""
+        self._combo.showPopup()
 
     def set_theme_label(self, theme_mode: str) -> None:
         """Update theme button text to indicate the opposite mode."""
@@ -180,6 +203,7 @@ class ModelSelectorBar(QWidget):
             self._combo.setCurrentIndex(target_idx)
         finally:
             self._combo.blockSignals(False)
+        self.models_updated.emit()
 
     def _on_index_changed(self, index: int) -> None:
         if index < 0:

@@ -173,34 +173,43 @@ class _ConversationRowWidget(QWidget):
             parent = parent.parentWidget()
         return False
 
+    def _is_in_studio_mode(self) -> bool:
+        parent = self.parentWidget()
+        while parent is not None:
+            if getattr(parent, "_studio_mode", False):
+                return True
+            parent = parent.parentWidget()
+        return False
+
     def _apply_visual_state(self) -> None:
         p = get_palette(self._resolve_is_dark())
-        if self._clicked_pulse:
+        studio = self._is_in_studio_mode()
+        self.meta_label.setVisible(not studio)
+        self.more_button.setVisible((not studio) or self._hovered)
+        if self._clicked_pulse or self._selected:
             bg = p.selected_bg
-            border = p.selected_border
-            title_color = p.text_primary
-        elif self._selected:
-            bg = p.selected_bg
-            border = p.selected_border
+            border = "transparent" if studio else p.selected_border
             title_color = p.text_primary
         elif self._hovered:
             bg = p.hover_bg
-            border = p.border_strong
+            border = "transparent" if studio else p.border_strong
             title_color = p.text_primary
         else:
             bg = "transparent"
             border = "transparent"
-            title_color = p.text_primary
+            title_color = p.text_secondary if studio else p.text_primary
 
         self.setStyleSheet(
             f"_ConversationRowWidget {{"
             f" background-color: {bg};"
             f" border: 1px solid {border};"
-            f" border-radius: 8px;"
+            f" border-radius: 7px;"
             f"}}"
         )
+        weight = "600" if (self._selected or not studio) else "400"
         self.title_label.setStyleSheet(
-            f"font-weight: 600; color: {title_color}; background: transparent;"
+            f"font-size: 12.5px; font-weight: {weight}; color: {title_color};"
+            " background: transparent;"
         )
         self.meta_label.setStyleSheet(
             f"font-size: 11px; color: {p.text_muted}; background: transparent;"
@@ -341,7 +350,10 @@ class ConversationSidebar(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        header = QHBoxLayout()
+        self._studio_mode: bool = False
+        self._header_container = QWidget(self)
+        header = QHBoxLayout(self._header_container)
+        header.setContentsMargins(0, 0, 0, 0)
         title = QLabel("Conversations")
         title.setProperty("role", "title")
         header.addWidget(title)
@@ -351,9 +363,11 @@ class ConversationSidebar(QWidget):
         self._new_button.setProperty("role", "primary")
         self._new_button.clicked.connect(self.new_conversation_requested.emit)
         header.addWidget(self._new_button)
-        layout.addLayout(header)
+        layout.addWidget(self._header_container)
 
-        filter_row = QHBoxLayout()
+        self._filter_container = QWidget(self)
+        filter_row = QHBoxLayout(self._filter_container)
+        filter_row.setContentsMargins(0, 0, 0, 0)
         self._view_filter = QComboBox()
         self._view_filter.addItem("Active Chats", "active")
         self._view_filter.addItem("Archived Chats", "archived")
@@ -367,9 +381,11 @@ class ConversationSidebar(QWidget):
             self._project_filter.addItem(f"📁 {proj}", proj)
         self._project_filter.currentIndexChanged.connect(self._on_project_combo_changed)
         filter_row.addWidget(self._project_filter, 1)
-        layout.addLayout(filter_row)
+        layout.addWidget(self._filter_container)
 
-        search_row = QHBoxLayout()
+        self._search_container = QWidget(self)
+        search_row = QHBoxLayout(self._search_container)
+        search_row.setContentsMargins(0, 0, 0, 0)
         self._search_input = QLineEdit()
         self._search_input.setPlaceholderText("Search messages...")
         self._search_input.returnPressed.connect(self._emit_search)
@@ -382,12 +398,12 @@ class ConversationSidebar(QWidget):
         self._attach_file_button = _AttachPlusButton(self)
         self._attach_file_button.clicked.connect(self.attach_file_requested.emit)
         search_row.addWidget(self._attach_file_button)
-        layout.addLayout(search_row)
+        layout.addWidget(self._search_container)
 
         # Pinned section (shown whenever pinned conversations exist)
         self._pinned_header = QLabel("Pinned")
         self._pinned_header.setStyleSheet(
-            "font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: #38BDF8;"
+            "font-size: 10.5px; font-weight: 700; letter-spacing: 0.7px; color: #6E8091;"
         )
         self._pinned_header.setVisible(False)
         layout.addWidget(self._pinned_header)
@@ -397,11 +413,11 @@ class ConversationSidebar(QWidget):
         layout.addWidget(self._pinned_list)
 
         # Recent Chats section
-        recent_header = QLabel("Recent Chats")
-        recent_header.setStyleSheet(
-            "font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: #475569;"
+        self._recent_header = QLabel("Recent Chats")
+        self._recent_header.setStyleSheet(
+            "font-size: 10.5px; font-weight: 700; letter-spacing: 0.7px; color: #6E8091;"
         )
-        layout.addWidget(recent_header)
+        layout.addWidget(self._recent_header)
 
         self._list_widget = self._make_conv_list_widget()
         self._list_widget.setSizeAdjustPolicy(QListWidget.SizeAdjustPolicy.AdjustIgnored)
@@ -430,10 +446,12 @@ class ConversationSidebar(QWidget):
         layout.addWidget(self._show_more_button)
 
         # Projects section
-        projects_header_row = QHBoxLayout()
+        self._projects_header_widget = QWidget(self)
+        projects_header_row = QHBoxLayout(self._projects_header_widget)
+        projects_header_row.setContentsMargins(0, 0, 0, 0)
         projects_header = QLabel("Projects")
         projects_header.setStyleSheet(
-            "font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: #475569;"
+            "font-size: 10.5px; font-weight: 700; letter-spacing: 0.7px; color: #6E8091;"
         )
         projects_header_row.addWidget(projects_header)
         projects_header_row.addStretch(1)
@@ -446,12 +464,12 @@ class ConversationSidebar(QWidget):
             " padding: 2px 8px; font-size: 11px; font-weight: 600;"
             "}"
             "QPushButton:hover {"
-            " border: 1px solid #38BDF8; background: rgba(56, 189, 248, 0.16);"
+            " border: 1px solid #10B981; background: rgba(16, 185, 129, 0.16);"
             "}"
         )
         self._add_project_button.clicked.connect(self.create_project)
         projects_header_row.addWidget(self._add_project_button)
-        layout.addLayout(projects_header_row)
+        layout.addWidget(self._projects_header_widget)
 
         self._projects_list = QListWidget()
         self._projects_list.setMaximumHeight(112)
@@ -504,6 +522,35 @@ class ConversationSidebar(QWidget):
 
         self._selected_project: str = ""
         self._rebuild_projects_list()
+
+    def set_studio_mode(self, enabled: bool) -> None:
+        """Compact Studio sidebar mode for embedding inside the unified left rail."""
+        self._studio_mode = enabled
+        for attr in ("_header_container", "_filter_container", "_search_container"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setVisible(not enabled)
+        if enabled:
+            self.layout().setContentsMargins(8, 6, 8, 4)
+            self.layout().setSpacing(5)
+            self._pinned_header.setText("PINNED")
+            self._recent_header.setText("RECENT THREADS")
+            self._projects_header_widget.setVisible(False)
+            self._projects_list.setVisible(False)
+            self._count_label.setVisible(False)
+            for lw in self._all_conv_lists():
+                lw.setAlternatingRowColors(False)
+                lw.setStyleSheet(
+                    "QListWidget { background: transparent; border: none; padding: 0px; }"
+                )
+        else:
+            self.layout().setContentsMargins(8, 8, 8, 8)
+            self.layout().setSpacing(6)
+            self._pinned_header.setText("Pinned")
+            self._recent_header.setText("Recent Chats")
+            self._projects_header_widget.setVisible(True)
+            self._projects_list.setVisible(True)
+            self._count_label.setVisible(True)
 
     def _make_conv_list_widget(self, *, max_height: int | None = None) -> QListWidget:
         widget = QListWidget()

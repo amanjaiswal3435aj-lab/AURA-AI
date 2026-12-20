@@ -3,12 +3,13 @@
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -107,14 +108,18 @@ class ChatWorkspace(QWidget):
     run_in_sandbox_requested = Signal(str, str)
     branch_rerun_requested = Signal(str, str, object)
     branch_changed = Signal(str)
+    delete_active_requested = Signal()
+    more_tools_requested = Signal()
+    model_menu_requested = Signal()
 
+    screen_capture_requested = Signal()
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._entries: list[tuple[str, str]] = []
         self._streaming_index: int | None = None
         self._attachments: list[tuple[Path, str]] = []
         self._busy = False
-        self._is_dark = False
+        self._is_dark = True
         self._prompt_store = PromptTemplateStore()
         self._branch_tree = ConversationBranchTree()
         self._branch_store = ConversationBranchStore()
@@ -122,52 +127,82 @@ class ChatWorkspace(QWidget):
         self._pending_branch_prompt: str | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.setObjectName("studioCenterPane")
 
-        header = QHBoxLayout()
-        self._title_label = QLabel("New Conversation")
+        # 46px Single-Row Center Sub-Header (aligned with Inspector Tab Bar)
+        self._header_frame = QFrame(self)
+        self._header_frame.setObjectName("studioChatHeader")
+        self._header_frame.setFixedHeight(46)
+        header = QHBoxLayout(self._header_frame)
+        header.setContentsMargins(16, 6, 14, 6)
+        header.setSpacing(10)
+
+        self._breadcrumb_label = QLabel("Chats  /", self._header_frame)
+        self._breadcrumb_label.setProperty("role", "muted")
+        self._breadcrumb_label.setStyleSheet("font-size: 12.5px;")
+        header.addWidget(self._breadcrumb_label)
+
+        self._title_label = QLabel("New Conversation", self._header_frame)
         self._title_label.setProperty("role", "title")
+        self._title_label.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         header.addWidget(self._title_label)
+
+        self._model_slot_layout = QHBoxLayout()
+        self._model_slot_layout.setContentsMargins(4, 0, 0, 0)
+        self._model_slot_layout.setSpacing(4)
+        header.addLayout(self._model_slot_layout)
+
+        self._header_voice_btn = QPushButton(" Voice: Off", self._header_frame)
+        self._header_voice_btn.setObjectName("studioVoicePill")
+        self._header_voice_btn.setCheckable(True)
+        self._header_voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._header_voice_btn.setIconSize(QSize(14, 14))
+        self._header_voice_btn.setToolTip("Toggle spoken voice responses")
+        header.addWidget(self._header_voice_btn)
+
+        self._session_status_label = QLabel("Active Session · 0.0s", self._header_frame)
+        self._session_status_label.setProperty("role", "muted")
+        self._session_status_label.setStyleSheet("font-size: 11.5px;")
+        header.addWidget(self._session_status_label)
+
         header.addStretch(1)
 
-        mode_label = QLabel("Mode:")
-        mode_label.setProperty("role", "muted")
-        header.addWidget(mode_label)
+        self._share_btn = QPushButton(self._header_frame)
+        self._share_btn.setProperty("role", "icon_ghost")
+        self._share_btn.setToolTip("Open Canvas / Share Snippet")
+        self._share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._share_btn.setFixedSize(28, 28)
+        self._share_btn.setIconSize(QSize(15, 15))
+        self._share_btn.clicked.connect(self.toggle_canvas)
+        header.addWidget(self._share_btn)
 
-        self._mode_combo = QComboBox()
-        self._mode_combo.addItem("Chat", "chat")
-        self._mode_combo.addItem("Agent (Tools)", "agent")
-        self._mode_combo.setVisible(False)
+        self._delete_chat_btn = QPushButton(self._header_frame)
+        self._delete_chat_btn.setProperty("role", "icon_ghost")
+        self._delete_chat_btn.setToolTip("Delete active conversation")
+        self._delete_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._delete_chat_btn.setFixedSize(28, 28)
+        self._delete_chat_btn.setIconSize(QSize(15, 15))
+        self._delete_chat_btn.clicked.connect(self.delete_active_requested.emit)
+        header.addWidget(self._delete_chat_btn)
 
-        self._chat_mode_btn = QPushButton("Chat")
-        self._chat_mode_btn.setCheckable(True)
-        self._chat_mode_btn.setChecked(True)
-        self._chat_mode_btn.setProperty("role", "mode_toggle")
+        self._info_menu_btn = QPushButton(self._header_frame)
+        self._info_menu_btn.setProperty("role", "icon_ghost")
+        self._info_menu_btn.setToolTip("More Dashboards, Settings & Voice Controls")
+        self._info_menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._info_menu_btn.setFixedSize(28, 28)
+        self._info_menu_btn.setIconSize(QSize(15, 15))
+        self._info_menu_btn.clicked.connect(self.more_tools_requested.emit)
+        header.addWidget(self._info_menu_btn)
 
-        self._agent_mode_btn = QPushButton("Agent (Tools)")
-        self._agent_mode_btn.setCheckable(True)
-        self._agent_mode_btn.setProperty("role", "mode_toggle")
-
-        self._mode_button_group = QButtonGroup(self)
-        self._mode_button_group.setExclusive(True)
-        self._mode_button_group.addButton(self._chat_mode_btn, 0)
-        self._mode_button_group.addButton(self._agent_mode_btn, 1)
-        self._chat_mode_btn.clicked.connect(lambda: self.set_mode("chat"))
-        self._agent_mode_btn.clicked.connect(lambda: self.set_mode("agent"))
-        self._mode_combo.currentIndexChanged.connect(self._sync_mode_buttons_from_combo)
-
-        header.addWidget(self._chat_mode_btn)
-        header.addWidget(self._agent_mode_btn)
-
-        self._canvas_toggle_btn = QPushButton("Canvas")
+        self._canvas_toggle_btn = QPushButton("Canvas", self._header_frame)
         self._canvas_toggle_btn.setCheckable(True)
-        self._canvas_toggle_btn.setProperty("role", "mode_toggle")
-        self._canvas_toggle_btn.setToolTip("Toggle side-by-side Canvas editor (Ctrl+Shift+E)")
+        self._canvas_toggle_btn.setVisible(False)
         self._canvas_toggle_btn.clicked.connect(self.set_canvas_open)
-        header.addWidget(self._canvas_toggle_btn)
-        layout.addLayout(header)
+        layout.addWidget(self._header_frame)
 
+        # Center Transcript + Optional Canvas
         self._workspace_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self._workspace_splitter.setChildrenCollapsible(False)
 
@@ -189,6 +224,12 @@ class ChatWorkspace(QWidget):
         self._workspace_splitter.setStretchFactor(1, 2)
         layout.addWidget(self._workspace_splitter, 1)
 
+        # Bottom Floating Studio Composer Card
+        composer_dock = QWidget(self)
+        dock_layout = QVBoxLayout(composer_dock)
+        dock_layout.setContentsMargins(16, 6, 16, 12)
+        dock_layout.setSpacing(6)
+
         attach_row = QHBoxLayout()
         self._attachment_list = QListWidget()
         self._attachment_list.setMaximumHeight(56)
@@ -199,50 +240,200 @@ class ChatWorkspace(QWidget):
         self._clear_attachments_btn.setVisible(False)
         self._clear_attachments_btn.clicked.connect(self.clear_attachments)
         attach_row.addWidget(self._clear_attachments_btn)
-        layout.addLayout(attach_row)
+        dock_layout.addLayout(attach_row)
 
         self._slash_tray = SlashCommandTray(self)
         self._slash_tray.command_chosen.connect(self._on_slash_command_chosen)
-        layout.addWidget(self._slash_tray)
+        dock_layout.addWidget(self._slash_tray)
+
+        self._composer_card = QFrame(composer_dock)
+        self._composer_card.setObjectName("studioComposerCard")
+        card_layout = QVBoxLayout(self._composer_card)
+        card_layout.setContentsMargins(10, 8, 10, 8)
+        card_layout.setSpacing(6)
+
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(8)
+
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("Chat", "chat")
+        self._mode_combo.addItem("Agent (Tools)", "agent")
+        self._mode_combo.setVisible(False)
+
+        mode_track = QFrame(self._composer_card)
+        mode_track.setObjectName("studioModeTrack")
+        mt_layout = QHBoxLayout(mode_track)
+        mt_layout.setContentsMargins(2, 2, 2, 2)
+        mt_layout.setSpacing(2)
+
+        self._chat_mode_btn = QPushButton(" Chat", mode_track)
+        self._chat_mode_btn.setCheckable(True)
+        self._chat_mode_btn.setChecked(True)
+        self._chat_mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chat_mode_btn.setProperty("role", "mode_toggle")
+        self._chat_mode_btn.setIconSize(QSize(13, 13))
+
+        self._agent_mode_btn = QPushButton(" Agent", mode_track)
+        self._agent_mode_btn.setCheckable(True)
+        self._agent_mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._agent_mode_btn.setProperty("role", "mode_toggle")
+        self._agent_mode_btn.setIconSize(QSize(13, 13))
+
+        self._mode_button_group = QButtonGroup(self)
+        self._mode_button_group.setExclusive(True)
+        self._mode_button_group.addButton(self._chat_mode_btn, 0)
+        self._mode_button_group.addButton(self._agent_mode_btn, 1)
+        self._chat_mode_btn.clicked.connect(lambda: self.set_mode("chat"))
+        self._agent_mode_btn.clicked.connect(lambda: self.set_mode("agent"))
+        self._mode_combo.currentIndexChanged.connect(self._sync_mode_buttons_from_combo)
+
+        mt_layout.addWidget(self._chat_mode_btn)
+        mt_layout.addWidget(self._agent_mode_btn)
+        top_bar.addWidget(mode_track)
+
+        policy_badge = QFrame(self._composer_card)
+        policy_badge.setObjectName("studioPolicyBadge")
+        pb_layout = QHBoxLayout(policy_badge)
+        pb_layout.setContentsMargins(8, 3, 9, 3)
+        pb_layout.setSpacing(5)
+        self._policy_icon = QLabel(policy_badge)
+        self._policy_icon.setFixedSize(13, 13)
+        pb_lbl = QLabel("Ask-First Policy", policy_badge)
+        pb_lbl.setObjectName("studioPolicyBadgeLabel")
+        pb_layout.addWidget(self._policy_icon)
+        pb_layout.addWidget(pb_lbl)
+        top_bar.addWidget(policy_badge)
+
+        top_bar.addStretch(1)
+
+        self._templates_button = QPushButton("/ Templates", self._composer_card)
+        self._templates_button.setVisible(False)
+        self._templates_button.clicked.connect(self.open_prompt_template_library)
+
+        self._attach_button = QPushButton(self._composer_card)
+        self._attach_button.setProperty("role", "icon_ghost")
+        self._attach_button.setToolTip("Attach UTF-8 text or code file")
+        self._attach_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._attach_button.setFixedSize(28, 28)
+        self._attach_button.setIconSize(QSize(15, 15))
+        self._attach_button.clicked.connect(self._browse_attachment)
+        top_bar.addWidget(self._attach_button)
+
+        self._screen_btn = QPushButton(self._composer_card)
+        self._screen_btn.setProperty("role", "icon_ghost")
+        self._screen_btn.setToolTip("Ask about screen (Vision capture)")
+        self._screen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._screen_btn.setFixedSize(28, 28)
+        self._screen_btn.setIconSize(QSize(15, 15))
+        self._screen_btn.clicked.connect(self.screen_capture_requested.emit)
+        top_bar.addWidget(self._screen_btn)
+        card_layout.addLayout(top_bar)
+
+        input_row = QHBoxLayout()
+        input_row.setContentsMargins(2, 2, 0, 0)
+        input_row.setSpacing(8)
 
         self._input = _MessageInputEdit()
         self._input.setPlaceholderText(
-            "Ask AURA anything or type / for commands... (Ctrl+Enter to send)"
+            "Ask AURA anything or prompt an autonomous task... (Ctrl+Enter to send)"
         )
-        self._input.setMaximumHeight(96)
+        self._input.setFixedHeight(38)
+        self._input.setStyleSheet(
+            "QPlainTextEdit { border: none; background: transparent; padding: 4px 2px; }"
+        )
         self._input.submit_shortcut.connect(self._on_send_clicked)
         self._input.textChanged.connect(self._update_slash_suggestions)
         self._input.installEventFilter(self)
-        layout.addWidget(self._input)
+        input_row.addWidget(self._input, 1)
 
         self._voice_controls = VoiceControlsWidget()
         self._voice_controls.transcript_received.connect(self._append_voice_transcript)
-        layout.addWidget(self._voice_controls)
+        self._voice_controls.setVisible(False)
+        self._header_voice_btn.toggled.connect(self._on_header_voice_toggled)
+        self._voice_controls.tts_toggled.connect(self._sync_header_voice_btn)
 
-        controls = QHBoxLayout()
-        self._attach_button = QPushButton("Attach File")
-        self._attach_button.setVisible(False)
-        self._attach_button.clicked.connect(self._browse_attachment)
-        controls.addWidget(self._attach_button)
-        self._templates_button = QPushButton("/ Templates")
-        self._templates_button.setToolTip(
-            "Browse or create reusable slash commands and prompt templates"
-        )
-        self._templates_button.clicked.connect(self.open_prompt_template_library)
-        controls.addWidget(self._templates_button)
-        controls.addStretch(1)
+        self._studio_ptt_btn = QPushButton(" PUSH-TO-TALK", self._composer_card)
+        self._studio_ptt_btn.setObjectName("studioPttButton")
+        self._studio_ptt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._studio_ptt_btn.setIconSize(QSize(13, 13))
+        self._studio_ptt_btn.setFixedHeight(32)
+        self._studio_ptt_btn.setToolTip("Hold to speak via Push-to-Talk")
+        self._studio_ptt_btn.pressed.connect(self._voice_controls.push_to_talk_pressed.emit)
+        self._studio_ptt_btn.released.connect(self._voice_controls.push_to_talk_released.emit)
+        input_row.addWidget(self._studio_ptt_btn, 0, Qt.AlignmentFlag.AlignBottom)
 
-        self._stop_button = QPushButton("Stop")
+        self._stop_button = QPushButton("Stop", self._composer_card)
         self._stop_button.setProperty("role", "danger")
         self._stop_button.setEnabled(False)
+        self._stop_button.setVisible(False)
         self._stop_button.clicked.connect(self.cancel_requested.emit)
-        controls.addWidget(self._stop_button)
+        input_row.addWidget(self._stop_button, 0, Qt.AlignmentFlag.AlignBottom)
 
-        self._send_button = QPushButton("Send")
-        self._send_button.setProperty("role", "primary")
+        self._send_button = QPushButton(self._composer_card)
+        self._send_button.setObjectName("studioSendButton")
+        self._send_button.setToolTip("Send (Ctrl+Enter)")
+        self._send_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._send_button.setFixedSize(34, 32)
+        self._send_button.setIconSize(QSize(15, 15))
         self._send_button.clicked.connect(self._on_send_clicked)
-        controls.addWidget(self._send_button)
-        layout.addLayout(controls)
+        input_row.addWidget(self._send_button, 0, Qt.AlignmentFlag.AlignBottom)
+
+        card_layout.addLayout(input_row)
+        card_layout.addWidget(self._voice_controls)
+        dock_layout.addWidget(self._composer_card)
+        layout.addWidget(composer_dock)
+        self._refresh_studio_icons(True)
+
+    def mount_model_bar(self, model_bar: QWidget) -> None:
+        """Mount the compact ModelSelectorBar directly inside the Studio center header."""
+        model_bar.setParent(self._header_frame)
+        self._model_slot_layout.addWidget(model_bar)
+
+    def set_model_status(self, model_label: str) -> None:
+        """Retained for API compatibility; model dropdown displays active model inline."""
+        _ = model_label
+
+    def set_last_latency(self, seconds: float) -> None:
+        """Update the sub-header active session duration label."""
+        self._session_status_label.setText(f"Active Session · {max(0.0, seconds):.1f}s")
+
+    def _on_header_voice_toggled(self, checked: bool) -> None:
+        self._header_voice_btn.setText(" Voice: On" if checked else " Voice: Off")
+        tts_btn = getattr(self._voice_controls, "_tts_button", None)
+        if tts_btn is not None and hasattr(tts_btn, "setChecked"):
+            if tts_btn.isChecked() != checked:
+                tts_btn.setChecked(checked)
+                self._voice_controls._on_tts_clicked(checked)
+        self._refresh_studio_icons(self._is_dark)
+
+    def _sync_header_voice_btn(self, enabled: bool) -> None:
+        self._header_voice_btn.blockSignals(True)
+        self._header_voice_btn.setChecked(bool(enabled))
+        self._header_voice_btn.setText(" Voice: On" if enabled else " Voice: Off")
+        self._header_voice_btn.blockSignals(False)
+        self._refresh_studio_icons(self._is_dark)
+
+    def _refresh_studio_icons(self, is_dark: bool) -> None:
+        from aura.ui.theme_palette import get_palette
+        from aura.ui.widgets.studio_icons import render_studio_icon
+
+        p = get_palette(is_dark)
+        emerald = "#34D399" if is_dark else "#047857"
+        voice_col = emerald if self._header_voice_btn.isChecked() else p.text_muted
+        self._header_voice_btn.setIcon(render_studio_icon("volume", color=voice_col, size=14))
+        self._share_btn.setIcon(render_studio_icon("share", color=p.text_muted, size=15))
+        self._delete_chat_btn.setIcon(render_studio_icon("trash", color=p.text_muted, size=15))
+        self._info_menu_btn.setIcon(render_studio_icon("info", color=p.text_muted, size=15))
+        self._chat_mode_btn.setIcon(render_studio_icon("chat", color=p.text_secondary, size=13))
+        self._agent_mode_btn.setIcon(render_studio_icon("sparkle", color=emerald, size=13))
+        self._policy_icon.setPixmap(
+            render_studio_icon("shield_check", color=emerald, size=13).pixmap(13, 13)
+        )
+        self._attach_button.setIcon(render_studio_icon("attach", color=p.text_muted, size=15))
+        self._screen_btn.setIcon(render_studio_icon("camera", color=p.text_muted, size=15))
+        self._studio_ptt_btn.setIcon(render_studio_icon("mic", color=emerald, size=13))
+        self._send_button.setIcon(render_studio_icon("send", color="#FFFFFF", size=15, stroke=2.0))
 
     @property
     def voice_controls(self) -> VoiceControlsWidget:
@@ -293,6 +484,7 @@ class ChatWorkspace(QWidget):
         self._chat_mode_btn.setEnabled(not busy)
         self._agent_mode_btn.setEnabled(not busy)
         self._stop_button.setEnabled(busy)
+        self._stop_button.setVisible(busy)
 
     def add_attachment(self, path: Path) -> bool:
         """Validate and stage one text attachment file."""
@@ -355,11 +547,12 @@ class ChatWorkspace(QWidget):
         self.send_requested.emit(composed, self.current_mode, attached_paths)
 
     def apply_theme(self, is_dark: bool) -> None:
-        """Synchronize workspace transcript, cards, and slash tray with active theme."""
+        """Synchronize workspace transcript, cards, icons, and slash tray with active theme."""
         self._is_dark = is_dark
         self._rich_transcript.apply_theme(is_dark)
         self._slash_tray.apply_theme(is_dark)
         self._canvas_pane.apply_theme(is_dark)
+        self._refresh_studio_icons(is_dark)
 
     @property
     def rich_transcript(self) -> RichTranscriptView:

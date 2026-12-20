@@ -82,6 +82,14 @@ from aura.ui.widgets.settings_page import (
 )
 from aura.ui.widgets.sidebar import ConversationSidebar
 from aura.ui.widgets.slash_commands import PromptTemplateStore
+from aura.ui.widgets.studio_chrome import (
+    StudioBrandHeader,
+    StudioPrimaryNav,
+    StudioSidebarFooter,
+    StudioTitleBar,
+    StudioTopBar,
+)
+from aura.ui.widgets.studio_inspector import StudioInspectorPane
 from aura.ui.widgets.system_tray import AuraSystemTrayController, QuickAskOverlay
 from aura.ui.widgets.task_progress_view import TaskProgressView
 from aura.ui.widgets.tool_history_view import ToolHistoryView
@@ -347,20 +355,20 @@ class MainWindow(QMainWindow):
         self._page_widgets: dict[str, QWidget] = {}
         self._page_keys: list[str] = []
 
-        self.setWindowTitle("AURA AI — Autonomous Utility and Reasoning Assistant")
+        self.setWindowTitle("AURA AI — Studio Workspace")
         self.setWindowIcon(create_default_aura_icon())
         screen = self.screen()
         if screen is not None:
             avail = screen.availableGeometry()
-            target_w = min(1160, max(760, avail.width() - 60))
-            target_h = min(760, max(540, avail.height() - 60))
+            target_w = min(1440, max(1060, avail.width() - 60))
+            target_h = min(860, max(620, avail.height() - 60))
             self.resize(target_w, target_h)
             self.move(
                 avail.x() + max(0, (avail.width() - target_w) // 2),
                 avail.y() + max(0, (avail.height() - target_h) // 2),
             )
         else:
-            self.resize(1160, 760)
+            self.resize(1380, 840)
 
         self._tray = SystemTrayController(parent=self)
         self._build_ui()
@@ -493,16 +501,203 @@ class MainWindow(QMainWindow):
         """Return currently open conversation UUID, if any."""
         return self._active_conversation_id
 
-    def _build_ui(self) -> None:
-        central = QWidget()
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+    @property
+    def studio_top_bar(self) -> StudioTopBar:
+        """Return the top Studio title bar widget."""
+        return self._studio_top_bar
 
-        self._model_bar = ModelSelectorBar()
-        root_layout.addWidget(self._model_bar)
+    @property
+    def studio_inspector(self) -> StudioInspectorPane:
+        """Return the right-hand Live Agent & Approval inspector pane."""
+        return self._studio_inspector
+
+    @property
+    def studio_brand_header(self) -> StudioBrandHeader:
+        """Return the left-pane Studio brand header."""
+        return self._studio_brand_header
+
+    @property
+    def studio_sidebar_footer(self) -> StudioSidebarFooter:
+        """Return the left-pane Studio Settings, Ollama & user profile footer."""
+        return self._studio_sidebar_footer
+
+    def _toggle_maximize_window(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _cycle_connectivity_mode(self) -> None:
+        combo = getattr(self, "_connectivity_mode_combo", None)
+        if combo is not None and combo.count() > 0:
+            next_idx = (combo.currentIndex() + 1) % combo.count()
+            combo.setCurrentIndex(next_idx)
+
+    def _sync_studio_model_pills(self) -> None:
+        key = self._model_bar.selected_model_key
+        if key is not None:
+            provider, _model_id = key
+            short_prov = "Ollama" if provider.lower() == "ollama" else "Cloud API"
+            self._studio_sidebar_footer.set_ollama_status(
+                f"{short_prov} Connected",
+                connected=True,
+            )
+
+    def _on_delete_active_chat_clicked(self) -> None:
+        if self._active_conversation_id is not None:
+            self.delete_conversation(self._active_conversation_id)
+
+    def _open_workspace_tools_menu(self) -> None:
+        from PySide6.QtGui import QCursor
+        from PySide6.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        extra_pages = (
+            ("Automation & Tools", "automation"),
+            ("Tool History / Audit Log", "history"),
+            ("Task Progress", "tasks"),
+            ("External Integrations", "integrations"),
+            ("Proactive Scheduler", "proactive"),
+            ("Multimodal Vision", "vision"),
+            ("Settings", "settings"),
+        )
+        for label, key in extra_pages:
+            act = menu.addAction(label)
+            act.triggered.connect(lambda _checked=False, k=key: self.select_page(k))
+        menu.addSeparator()
+        act_canvas = menu.addAction("Toggle Canvas Editor (Ctrl+Shift+E)")
+        act_canvas.triggered.connect(self.toggle_canvas_pane)
+        act_voice = menu.addAction("Toggle Voice Controls Bar")
+        act_voice.triggered.connect(
+            lambda: self._chat_workspace.voice_controls.setVisible(
+                not self._chat_workspace.voice_controls.isVisible()
+            )
+        )
+        act_cmd = menu.addAction("Command Palette (Ctrl+K)")
+        act_cmd.triggered.connect(self.open_command_palette)
+        menu.exec(QCursor.pos())
+
+    def _refresh_studio_tools_snapshot(self) -> None:
+        """Populate the Studio Inspector tool count from the registered ToolRegistry."""
+        inspector = getattr(self, "_studio_inspector", None)
+        if inspector is None:
+            return
+        app_obj = getattr(self._bridge, "application", None)
+        registry = getattr(app_obj, "tool_registry", None)
+        if registry is None or not hasattr(registry, "list_metadata"):
+            return
+        try:
+            metas = list(registry.list_metadata())
+            policy_engine = getattr(app_obj, "policy_engine", None)
+            rows: list[tuple[ToolMetadata, str]] = []
+            for meta in metas:
+                label = "ask-first" if getattr(meta, "side_effects", False) else "auto"
+                if policy_engine is not None and hasattr(policy_engine, "preview_policy"):
+                    try:
+                        label = str(policy_engine.preview_policy(meta))
+                    except Exception:
+                        pass
+                rows.append((meta, label))
+            inspector.set_registered_tools(rows)
+        except Exception:
+            return
+
+    def _update_studio_context_meter(self) -> None:
+        """Update titlebar session summary and estimate active token context."""
+        top_bar = getattr(self, "_studio_top_bar", None)
+        if top_bar is None:
+            return
+        try:
+            plain = self._chat_workspace.transcript_plain_text()
+            est_tokens = max(0, len(plain) // 4)
+            app_obj = getattr(self._bridge, "application", None)
+            settings = getattr(app_obj, "settings", None)
+            max_ctx = int(getattr(settings, "conversation_max_context_tokens", 4096) or 4096)
+            top_bar.set_context_usage(est_tokens, max_ctx)
+        except Exception:
+            return
+
+    def _refresh_studio_telemetry(self) -> None:
+        """Refresh lightweight CPU/RAM telemetry for tooltips and Tools drawer."""
+        footer = getattr(self, "_studio_sidebar_footer", None)
+        inspector = getattr(self, "_studio_inspector", None)
+        if footer is None and inspector is None:
+            return
+        try:
+            import psutil
+
+            cpu = float(psutil.cpu_percent(interval=None))
+            ram_gb = float(psutil.virtual_memory().used) / (1024.0**3)
+            if footer is not None:
+                footer.set_system_telemetry(cpu, ram_gb)
+            if inspector is not None:
+                inspector.set_health_metrics(cpu_percent=cpu, ram_gb=ram_gb)
+        except Exception:
+            return
+
+    def _build_ui(self) -> None:
+        from PySide6.QtWidgets import QSizeGrip
+
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+        )
+
+        central = QWidget()
+        root_vbox = QVBoxLayout(central)
+        root_vbox.setContentsMargins(0, 0, 0, 0)
+        root_vbox.setSpacing(0)
+
+        # Full-width 34px frameless Studio Title Bar
+        self._studio_title_bar = StudioTitleBar(central)
+        root_vbox.addWidget(self._studio_title_bar)
+
+        # --- LEFT PANE (Brand + Emerald New Chat + 7-Item Badged Nav + Threads + Footer) ---
+        self._studio_left_pane = QFrame(central)
+        self._studio_left_pane.setObjectName("studioLeftPane")
+        self._studio_left_pane.setMinimumWidth(226)
+        self._studio_left_pane.setMaximumWidth(280)
+        left_layout = QVBoxLayout(self._studio_left_pane)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(0)
+
+        self._studio_brand_header = StudioBrandHeader(self._studio_left_pane)
+        left_layout.addWidget(self._studio_brand_header)
+
+        self._studio_primary_nav = StudioPrimaryNav(self._studio_left_pane)
+        left_layout.addWidget(self._studio_primary_nav)
+
+        nav_sep = QFrame(self._studio_left_pane)
+        nav_sep.setFrameShape(QFrame.Shape.HLine)
+        nav_sep.setFixedHeight(1)
+        left_layout.addWidget(nav_sep)
+
+        self._nav_list = QListWidget(self._studio_left_pane)
+        self._nav_list.setVisible(False)
+        left_layout.addWidget(self._nav_list)
+
+        self._sidebar = ConversationSidebar(self._studio_left_pane)
+        if hasattr(self._sidebar, "set_studio_mode"):
+            self._sidebar.set_studio_mode(True)
+        left_layout.addWidget(self._sidebar, 1)
+
+        self._studio_sidebar_footer = StudioSidebarFooter(parent=self._studio_left_pane)
+        left_layout.addWidget(self._studio_sidebar_footer)
+
+        # --- RIGHT AREA (50px Top Command Bar spanning Center + Inspector panes) ---
+        main_col = QWidget(central)
+        main_col_layout = QVBoxLayout(main_col)
+        main_col_layout.setContentsMargins(0, 0, 0, 0)
+        main_col_layout.setSpacing(0)
+
+        self._studio_top_bar = StudioTopBar(main_col)
         self._connectivity_mode = getattr(self, "_connectivity_mode", "auto")
-        root_layout.addWidget(self._build_connectivity_mode_selector())
+        self._studio_top_bar.mount_connectivity_selector(self._build_connectivity_mode_selector())
+        if hasattr(self, "attach_target_controls"):
+            self.attach_target_controls(self._studio_top_bar.target_layout)
+        main_col_layout.addWidget(self._studio_top_bar)
 
         self._notification_banner = NotificationBanner()
         self._notification_manager = NotificationManager(
@@ -510,22 +705,16 @@ class MainWindow(QMainWindow):
             enabled=self._preferences.notifications_enabled,
             parent=self,
         )
-        root_layout.addWidget(self._notification_banner)
+        main_col_layout.addWidget(self._notification_banner)
 
-        divider = QFrame()
-        divider.setFrameShape(QFrame.Shape.HLine)
-        root_layout.addWidget(divider)
+        self._model_bar = ModelSelectorBar()
+        if hasattr(self._model_bar, "set_compact_mode"):
+            self._model_bar.set_compact_mode(True)
 
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-
-        self._nav_list = QListWidget()
-        self._nav_list.setFixedWidth(168)
         self._pages = QStackedWidget()
-
-        self._sidebar = ConversationSidebar()
         self._chat_workspace = ChatWorkspace()
+        if hasattr(self._chat_workspace, "mount_model_bar"):
+            self._chat_workspace.mount_model_bar(self._model_bar)
         self._task_progress_view = TaskProgressView()
         self._tool_history_view = ToolHistoryView()
         self._memory_dashboard = MemoryDashboardView()
@@ -537,15 +726,8 @@ class MainWindow(QMainWindow):
         self._proactive_view = ProactiveDashboardView()
         self._settings_page = SettingsPage(initial_preferences=self._preferences)
 
-        chat_splitter = QSplitter(Qt.Orientation.Horizontal)
-        chat_splitter.addWidget(self._sidebar)
-        chat_splitter.addWidget(self._chat_workspace)
-        chat_splitter.setStretchFactor(0, 0)
-        chat_splitter.setStretchFactor(1, 1)
-        chat_splitter.setSizes([270, 780])
-
         page_map: dict[str, QWidget] = {
-            "chat": chat_splitter,
+            "chat": self._chat_workspace,
             "tasks": self._task_progress_view,
             "history": self._tool_history_view,
             "memory": self._memory_dashboard,
@@ -568,18 +750,52 @@ class MainWindow(QMainWindow):
             self._pages.addWidget(widget)
 
         self._nav_list.setCurrentRow(0)
-        body.addWidget(self._nav_list)
-        body.addWidget(self._pages, 1)
-        root_layout.addLayout(body, 1)
+
+        self._studio_inspector = StudioInspectorPane(main_col)
+
+        self._workspace_splitter = QSplitter(Qt.Orientation.Horizontal, main_col)
+        self._workspace_splitter.setChildrenCollapsible(False)
+        self._workspace_splitter.addWidget(self._pages)
+        self._workspace_splitter.addWidget(self._studio_inspector)
+        self._workspace_splitter.setStretchFactor(0, 1)
+        self._workspace_splitter.setStretchFactor(1, 0)
+        self._workspace_splitter.setSizes([770, 365])
+        main_col_layout.addWidget(self._workspace_splitter, 1)
+
+        self._root_studio_splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        self._root_studio_splitter.setChildrenCollapsible(False)
+        self._root_studio_splitter.addWidget(self._studio_left_pane)
+        self._root_studio_splitter.addWidget(main_col)
+        self._root_studio_splitter.setStretchFactor(0, 0)
+        self._root_studio_splitter.setStretchFactor(1, 1)
+        self._root_studio_splitter.setSizes([240, 1140])
+        root_vbox.addWidget(self._root_studio_splitter, 1)
+
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch(1)
+        self._size_grip = QSizeGrip(central)
+        self._size_grip.setFixedSize(12, 12)
+        grip_row.addWidget(self._size_grip)
+        root_vbox.addLayout(grip_row)
 
         self.setCentralWidget(central)
         status_bar = QStatusBar()
         status_bar.showMessage("Ready")
+        status_bar.setVisible(False)
         self.setStatusBar(status_bar)
-        if hasattr(self, 'attach_target_controls') and hasattr(status_bar, 'layout'):
-            target_layout = status_bar.layout()
-            if target_layout is not None:
-                self.attach_target_controls(target_layout)
+
+        self._refresh_studio_tools_snapshot()
+        self._refresh_studio_telemetry()
+
+        app_obj = getattr(self._bridge, "application", None)
+        app_settings = getattr(app_obj, "settings", None)
+        env_name = getattr(app_settings, "environment", None)
+        self._studio_telemetry_timer = QTimer(self)
+        self._studio_telemetry_timer.setInterval(5000)
+        self._studio_telemetry_timer.timeout.connect(self._refresh_studio_telemetry)
+        if env_name != "testing":
+            self._studio_telemetry_timer.start()
 
     def _connect_signals(self) -> None:
         self._nav_list.currentRowChanged.connect(self._on_nav_changed)
@@ -619,8 +835,31 @@ class MainWindow(QMainWindow):
             self._on_voice_wake_word_toggled
         )
 
+        self._studio_brand_header.new_chat_requested.connect(self.create_new_conversation)
+        self._studio_primary_nav.page_selected.connect(self.select_page)
+        self._studio_title_bar.minimize_requested.connect(self.showMinimized)
+        self._studio_title_bar.maximize_requested.connect(self._toggle_maximize_window)
+        self._studio_title_bar.close_requested.connect(self.close)
+        self._studio_top_bar.search_clicked.connect(self.open_command_palette)
+        self._studio_sidebar_footer.settings_requested.connect(
+            lambda: self.select_page("settings")
+        )
+        self._chat_workspace.screen_capture_requested.connect(
+            self._on_tray_ask_about_screen
+        )
+        self._studio_sidebar_footer.theme_toggle_requested.connect(self._on_toggle_theme)
+        self._studio_inspector.stop_requested.connect(self.cancel_active_task)
+        self._studio_inspector.health_check_requested.connect(self._on_tray_health_check)
+        self._chat_workspace.delete_active_requested.connect(self._on_delete_active_chat_clicked)
+        self._chat_workspace.more_tools_requested.connect(self._open_workspace_tools_menu)
+        self._chat_workspace.model_menu_requested.connect(self._model_bar.open_model_popup)
+        self._model_bar.model_selected.connect(lambda _p, _m: self._sync_studio_model_pills())
+        self._model_bar.models_updated.connect(self._sync_studio_model_pills)
+
         self.agent_progress_received.connect(self._task_progress_view.update_progress)
+        self.agent_progress_received.connect(self._studio_inspector.update_progress)
         self.agent_run_finished.connect(self._task_progress_view.set_result)
+        self.agent_run_finished.connect(self._studio_inspector.set_result)
         self.agent_run_finished.connect(lambda _res: self.refresh_tool_history())
 
         self._tool_history_view.refresh_requested.connect(self._on_tool_history_filter)
@@ -709,6 +948,8 @@ class MainWindow(QMainWindow):
         if 0 <= row < self._pages.count():
             self._pages.setCurrentIndex(row)
             key = self._page_keys[row]
+            if hasattr(self, "_studio_primary_nav"):
+                self._studio_primary_nav.set_active_page(key)
             if self._bridge.is_running:
                 if key == "history":
                     self.refresh_tool_history()
@@ -795,12 +1036,27 @@ class MainWindow(QMainWindow):
             return
         dialog = ApprovalDialog(request, parent=self)
         self._active_approval_dialog = dialog
+        inspector = getattr(self, "_studio_inspector", None)
+        if inspector is not None:
+            inspector.show_approval_request(request)
+
+        resolved_flag = {"done": False}
 
         def _on_decision(req_id: object, approved: bool, note: str) -> None:
+            if req_id != request.request_id or resolved_flag["done"]:
+                return
+            resolved_flag["done"] = True
             if isinstance(req_id, UUID):
                 self._approval_bridge.resolve(req_id, approved=approved, note=note)
             if self._active_approval_dialog is dialog:
                 self._active_approval_dialog = None
+            if dialog.isVisible():
+                dialog.close()
+            if inspector is not None and inspector.pending_approval_request is request:
+                status_word_ins = "Approved" if approved else "Denied"
+                inspector.clear_approval_request(
+                    status_note=f"{status_word_ins}: {request.tool_name}"
+                )
             status_word = "Approved" if approved else "Denied"
             self.statusBar().showMessage(
                 f"{status_word} tool '{request.tool_name}'",
@@ -808,7 +1064,10 @@ class MainWindow(QMainWindow):
             )
 
         dialog.decision_made.connect(_on_decision)
-        dialog.open()
+        if inspector is not None:
+            inspector.approval_decided.connect(_on_decision)
+        if not (self.isVisible() and inspector is not None and inspector.isVisible()):
+            dialog.open()
 
     def restore_from_tray(self) -> None:
         """Show and focus the main desktop window."""
@@ -1985,6 +2244,7 @@ class MainWindow(QMainWindow):
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
             self.statusBar().showMessage(f"Response complete{self._routing_mode_label()}", 3000)
+            self._update_studio_context_meter()
             self.conversation_updated.emit(conv)
             self.refresh_conversations(select_id=conv_id)
 
@@ -2014,6 +2274,8 @@ class MainWindow(QMainWindow):
         """Execute one policy-controlled AgentEngine run in the background."""
         self._chat_workspace.set_busy(True)
         self._chat_workspace.append_message("You (Agent)", user_request)
+        if hasattr(self, "_studio_inspector"):
+            self._studio_inspector.start_task(user_request)
         self.statusBar().showMessage("Planning agent task...")
         if hasattr(self, 'bind_engine_signals') and hasattr(self, 'agent_engine'):
             self.bind_engine_signals(self.agent_engine)
@@ -3245,13 +3507,20 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(qss)
-        if hasattr(self._sidebar, "apply_theme"):
-            self._sidebar.apply_theme(is_dark)
-        if hasattr(self._chat_workspace, "apply_theme"):
-            self._chat_workspace.apply_theme(is_dark)
-        overlay = getattr(self, "_quick_ask_overlay", None)
-        if overlay is not None:
-            overlay.apply_theme(is_dark)
+        for attr in (
+            "_sidebar",
+            "_chat_workspace",
+            "_quick_ask_overlay",
+            "_studio_brand_header",
+            "_studio_primary_nav",
+            "_studio_title_bar",
+            "_studio_top_bar",
+            "_studio_sidebar_footer",
+            "_studio_inspector",
+        ):
+            widget = getattr(self, attr, None)
+            if widget is not None and hasattr(widget, "apply_theme"):
+                widget.apply_theme(is_dark)
 
     def _init_prompt_templates(self) -> None:
         data_dir = None
