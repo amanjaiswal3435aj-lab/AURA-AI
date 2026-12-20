@@ -73,6 +73,9 @@ hiddenimports = sorted(
             "imaplib",
             "smtplib",
             "urllib.request",
+            "pyttsx3.drivers",
+            "pyttsx3.drivers.sapi5",
+            "keyring.backends.Windows",
         ]
     )
 )

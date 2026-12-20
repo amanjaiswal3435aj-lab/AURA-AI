@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -38,19 +39,33 @@ def default_data_dir() -> Path:
     return Path.home() / ".local" / "share" / "AURA AI"
 
 
+def _default_environment() -> Literal["development", "testing", "production"]:
+    """Default to production in frozen builds and development in source checkouts."""
+    return "production" if getattr(sys, "frozen", False) else "development"
+
+
+def _default_env_file() -> Path:
+    """Resolve .env from per-user data_dir in frozen builds, or repo root in dev."""
+    if getattr(sys, "frozen", False):
+        return default_data_dir() / ".env"
+    return PROJECT_ROOT / ".env"
+
+
 class Settings(BaseSettings):
     """Validated configuration loaded from AURA_* environment variables and .env."""
 
     model_config = SettingsConfigDict(
         env_prefix="AURA_",
-        env_file=PROJECT_ROOT / ".env",
+        env_file=_default_env_file(),
         env_file_encoding="utf-8",
         extra="ignore",
         validate_default=True,
     )
 
     app_name: str = Field(default="AURA AI", min_length=1, max_length=80)
-    environment: Literal["development", "testing", "production"] = "development"
+    environment: Literal["development", "testing", "production"] = Field(
+        default_factory=_default_environment,
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     data_dir: Path = Field(default_factory=default_data_dir)
     database_filename: str = Field(default="aura.db", min_length=1, max_length=120)

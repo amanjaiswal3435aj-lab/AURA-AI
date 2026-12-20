@@ -17,7 +17,7 @@ if (-not $Version) {
         }
     }
     if (-not $Version) {
-        $Version = "0.1.0"
+        $Version = "1.0.0"
     }
 }
 
@@ -25,7 +25,7 @@ $DistDir = Join-Path $RepoRoot "dist\AURA-AI"
 $DistExe = Join-Path $DistDir "AURA-AI.exe"
 if ($RebuildBinary -or -not (Test-Path $DistExe)) {
     Write-Host "Building PyInstaller bundle via scripts\build_windows.ps1..." -ForegroundColor Cyan
-    & (Join-Path $RepoRoot "scripts\build_windows.ps1")
+    & (Join-Path $RepoRoot "scripts\build_windows.ps1") -CleanDist
 }
 
 if (-not (Test-Path $DistExe)) {
@@ -73,6 +73,7 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 Write-Host "Compiling AURA AI installer v$Version using $ResolvedIscc..." -ForegroundColor Cyan
 & $ResolvedIscc `
     "/DMyAppVersion=$Version" `
+    "/DMyAppPublisher=Aman Jaiswal" `
     "/DSourceDir=$DistDir" `
     "/DOutputDir=$OutputDir" `
     $IssPath
@@ -87,4 +88,6 @@ if (-not (Test-Path $InstallerPath)) {
 }
 
 $SizeMb = [Math]::Round((Get-Item $InstallerPath).Length / 1MB, 2)
+$Sha256 = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
 Write-Host "Installer built successfully: $InstallerPath ($SizeMb MB)" -ForegroundColor Green
+Write-Host "  SHA-256: $Sha256" -ForegroundColor Cyan

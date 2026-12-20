@@ -58,9 +58,22 @@ def resolve_supertonic_model_dir(model_dir: str | Path | None = None) -> Path:
     env_dir = os.environ.get("AURA_SUPERTONIC_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+    import sys
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        user_candidate = Path(local_app_data) / "AURA AI" / "models" / "supertonic-3"
+        if user_candidate.exists():
+            return user_candidate
+    if getattr(sys, "frozen", False):
+        exe_candidate = Path(sys.executable).resolve().parent / "models" / "supertonic-3"
+        if exe_candidate.exists():
+            return exe_candidate
     cwd_candidate = Path("models/supertonic-3")
     if cwd_candidate.exists():
         return cwd_candidate
+    if getattr(sys, "frozen", False) and local_app_data:
+        return Path(local_app_data) / "AURA AI" / "models" / "supertonic-3"
     return Path(__file__).resolve().parents[3] / "models" / "supertonic-3"
 
 

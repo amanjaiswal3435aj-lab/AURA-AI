@@ -1,21 +1,50 @@
 param(
-    [switch]$Console
+    [switch]$Console,
+    [switch]$CleanDist
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
+$DistDir = Join-Path $RepoRoot "dist\AURA-AI"
+$ExePath = Join-Path $DistDir "AURA-AI.exe"
+
+if ($CleanDist -and (Test-Path -LiteralPath $DistDir)) {
+    Write-Host "Cleaning previous bundle directory: $DistDir" -ForegroundColor Yellow
+    Remove-Item -LiteralPath $DistDir -Recurse -Force
+}
+
+$BuildStart = Get-Date
 $env:PYTHONPATH = $RepoRoot
 $env:AURA_BUILD_CONSOLE = if ($Console) { "1" } else { "0" }
 
-Write-Host "Building AURA AI Windows bundle (Console=$($env:AURA_BUILD_CONSOLE))..." -ForegroundColor Cyan
-uv run --with pyinstaller pyinstaller --noconfirm --clean packaging/aura_ai.spec
+$GitHead = "(unknown)"
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $rev = (& git -C $RepoRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
+    $ErrorActionPreference = $prev
+    if ($rev) { $GitHead = $rev }
+}
 
-$ExePath = Join-Path $RepoRoot "dist\AURA-AI\AURA-AI.exe"
-if (-not (Test-Path $ExePath)) {
+Write-Host "Building AURA AI Windows bundle (Console=$($env:AURA_BUILD_CONSOLE), HEAD=$GitHead)..." -ForegroundColor Cyan
+uv run --with pyinstaller python -m PyInstaller --noconfirm --clean packaging/aura_ai.spec
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller build failed with exit code $LASTEXITCODE"
+}
+
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "Expected executable was not produced: $ExePath"
 }
 
-$SizeMb = [Math]::Round((Get-Item $ExePath).Length / 1MB, 2)
+$ExeItem = Get-Item -LiteralPath $ExePath
+if ($ExeItem.LastWriteTime -lt $BuildStart.AddSeconds(-2)) {
+    throw "Stale executable detected ($ExePath LastWriteTime=$($ExeItem.LastWriteTime) < BuildStart=$BuildStart)."
+}
+
+$SizeMb = [Math]::Round($ExeItem.Length / 1MB, 2)
+$Sha256 = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
 Write-Host "Build succeeded: $ExePath ($SizeMb MB)" -ForegroundColor Green
+Write-Host "  Git HEAD : $GitHead" -ForegroundColor Cyan
+Write-Host "  SHA-256  : $Sha256" -ForegroundColor Cyan

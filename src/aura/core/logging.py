@@ -1,11 +1,45 @@
 """Application logging configuration."""
 
 import logging
+import re
 from logging.handlers import RotatingFileHandler
 
 from aura.core.config import Settings
 
 LOGGER_NAME = "aura"
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{12,}"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"\b(sk-|gsk_|AIza|ghp_|gho_|github_pat_|AKIA|xox[baprs]-)[A-Za-z0-9_\-]{10,}"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)((?:api[_-]?key|password|passwd|secret|token|authorization)\s*[:=]\s*)"
+            r"(['\"]?)([^\s'\",;]{4,})\2"
+        ),
+        r"\1\2[REDACTED]\2",
+    ),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Mask common credentials and tokens before writing log records."""
+    redacted = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Log formatter that redacts credentials and API keys from formatted output."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_secrets(super().format(record))
 
 
 def configure_logging(settings: Settings) -> logging.Logger:
@@ -13,7 +47,7 @@ def configure_logging(settings: Settings) -> logging.Logger:
     log_directory = settings.data_dir / "logs"
     log_directory.mkdir(parents=True, exist_ok=True)
 
-    formatter = logging.Formatter(
+    formatter = _RedactingFormatter(
         fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
