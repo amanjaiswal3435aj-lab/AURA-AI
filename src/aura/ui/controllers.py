@@ -168,6 +168,10 @@ class WorkflowController:
             on_failed=_on_failed,
         )
 
+    def set_count_callback(self, callback: Callable[[int], None] | None) -> None:
+        """Register an optional callback notified with the workflow run count."""
+        self._count_callback = callback
+
     def refresh_runs(self) -> AsyncTaskHandle | None:
         if not self._bridge.is_running:
             return None
@@ -178,9 +182,15 @@ class WorkflowController:
                 return ()
             return await engine.list_runs(limit=15)
 
+        def _apply(payload: object) -> None:
+            self._view.set_runs(payload)  # type: ignore[arg-type]
+            cb = getattr(self, "_count_callback", None)
+            if cb is not None and hasattr(payload, "__len__"):
+                cb(len(payload))  # type: ignore[arg-type]
+
         return self._bridge.submit(
             _fetch,
-            on_succeeded=lambda payload: self._view.set_runs(payload),  # type: ignore[arg-type]
+            on_succeeded=_apply,
             on_failed=lambda err: self._on_error(f"Workflow history refresh failed: {err}"),
         )
 
@@ -204,14 +214,31 @@ class IntegrationsController:
             return
         self._view.set_snapshot(payload[0], payload[1], payload[2])
 
+    def set_count_callback(self, callback: Callable[[int], None] | None) -> None:
+        """Register an optional callback notified with connected integrations."""
+        self._count_callback = callback
+
     def refresh(self) -> AsyncTaskHandle:
         async def _fetch(_emit: ProgressEmitter) -> tuple[object, object, object]:
             mgr = self._bridge.application.integration_manager
             return mgr.list_connections(), mgr.list_policies(), mgr.audit_entries()
 
+        def _apply(payload: object) -> None:
+            self._apply_snapshot(payload)
+            cb = getattr(self, "_count_callback", None)
+            if cb is not None and isinstance(payload, tuple) and len(payload) == 3:
+                conns = payload[0]
+                if hasattr(conns, "__iter__"):
+                    connected = sum(
+                        1
+                        for c in conns
+                        if str(getattr(getattr(c, "status", None), "value", "")) == "connected"
+                    )
+                    cb(connected)
+
         return self._bridge.submit(
             _fetch,
-            on_succeeded=self._apply_snapshot,
+            on_succeeded=_apply,
             on_failed=self._on_error,
         )
 

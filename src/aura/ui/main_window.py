@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -521,6 +522,96 @@ class MainWindow(QMainWindow):
         """Return the left-pane Studio Settings, Ollama & user profile footer."""
         return self._studio_sidebar_footer
 
+    def _update_studio_nav_badges(
+        self,
+        *,
+        chats: int | None = None,
+        knowledge_docs: int | None = None,
+        memories: int | None = None,
+        workflows: int | None = None,
+        integrations: int | None = None,
+    ) -> None:
+        """Update live numeric pill badges in the left Studio navigation rail."""
+        nav = getattr(self, "_studio_primary_nav", None)
+        if nav is not None and hasattr(nav, "set_badge_counts"):
+            nav.set_badge_counts(
+                chats=chats,
+                knowledge_docs=knowledge_docs,
+                memories=memories,
+                workflows=workflows,
+                integrations=integrations,
+            )
+
+    def refresh_studio_nav_badges(self) -> AsyncTaskHandle | None:
+        """Hydrate left-rail Studio badges from Knowledge, Memory & Workflows."""
+        if not self._is_bridge_available():
+            return None
+
+        async def _collect(_emit: ProgressEmitter) -> dict[str, int]:
+            app = self._bridge.application
+            counts: dict[str, int] = {}
+            try:
+                ks = getattr(app, "knowledge_service", None)
+                if ks is not None:
+                    k_stats = await ks.get_stats()
+                    doc_cnt = getattr(k_stats, "document_count", None)
+                    if doc_cnt is None:
+                        docs = await ks.list_documents(limit=500)
+                        doc_cnt = len(docs)
+                    counts["knowledge_docs"] = int(doc_cnt)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("UI probe skipped: %s", exc)
+            try:
+                ms = getattr(app, "memory_service", None)
+                if ms is not None:
+                    m_stats = await ms.get_stats()
+                    mem_cnt = getattr(m_stats, "total_memories", None)
+                    if mem_cnt is None:
+                        mem_cnt = getattr(m_stats, "active_count", None)
+                    if mem_cnt is None:
+                        mem_cnt = getattr(m_stats, "total_count", None)
+                    if mem_cnt is None:
+                        recs = await ms.list_memories(limit=500)
+                        mem_cnt = len(recs)
+                    counts["memories"] = int(mem_cnt)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("UI probe skipped: %s", exc)
+            try:
+                we = getattr(app, "workflow_engine", None)
+                if we is not None and getattr(we, "is_started", False):
+                    runs = await we.list_runs(limit=50)
+                    counts["workflows"] = len(runs)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("UI probe skipped: %s", exc)
+            try:
+                im = getattr(app, "integration_manager", None)
+                if im is not None:
+                    conns = im.list_connections()
+                    connected = sum(
+                        1
+                        for c in conns
+                        if str(getattr(getattr(c, "status", None), "value", "")) == "connected"
+                    )
+                    counts["integrations"] = connected
+            except Exception as exc:
+                logging.getLogger(__name__).debug("UI probe skipped: %s", exc)
+            return counts
+
+        def _apply(payload: object) -> None:
+            if isinstance(payload, dict):
+                self._update_studio_nav_badges(
+                    knowledge_docs=payload.get("knowledge_docs"),
+                    memories=payload.get("memories"),
+                    workflows=payload.get("workflows"),
+                    integrations=payload.get("integrations"),
+                )
+
+        return self._bridge.submit(
+            _collect,
+            on_succeeded=_apply,
+            on_failed=lambda _err: None,
+        )
+
     def _toggle_maximize_window(self) -> None:
         if self.isMaximized():
             self.showNormal()
@@ -595,8 +686,8 @@ class MainWindow(QMainWindow):
                 if policy_engine is not None and hasattr(policy_engine, "preview_policy"):
                     try:
                         label = str(policy_engine.preview_policy(meta))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logging.getLogger(__name__).debug("UI probe skipped: %s", exc)
                 rows.append((meta, label))
             inspector.set_registered_tools(rows)
         except Exception:
@@ -855,6 +946,18 @@ class MainWindow(QMainWindow):
         self._chat_workspace.model_menu_requested.connect(self._model_bar.open_model_popup)
         self._model_bar.model_selected.connect(lambda _p, _m: self._sync_studio_model_pills())
         self._model_bar.models_updated.connect(self._sync_studio_model_pills)
+        if hasattr(self, "_workflow_controller") and hasattr(
+            self._workflow_controller, "set_count_callback"
+        ):
+            self._workflow_controller.set_count_callback(
+                lambda count: self._update_studio_nav_badges(workflows=count)
+            )
+        if hasattr(self, "_integrations_controller") and hasattr(
+            self._integrations_controller, "set_count_callback"
+        ):
+            self._integrations_controller.set_count_callback(
+                lambda count: self._update_studio_nav_badges(integrations=count)
+            )
 
         self.agent_progress_received.connect(self._task_progress_view.update_progress)
         self.agent_progress_received.connect(self._studio_inspector.update_progress)
@@ -1278,6 +1381,7 @@ class MainWindow(QMainWindow):
             )
         first_id = conversations[0].conversation_id if conversations else None
         self._sidebar.set_conversations(conversations, select_id=first_id)
+        self._update_studio_nav_badges(chats=len(conversations))
         self._memory_dashboard.set_conversations(conversations)
         self._tool_history_view.set_records(audits)
         self._automation_dashboard.set_snapshot(
@@ -1294,6 +1398,8 @@ class MainWindow(QMainWindow):
         if len(extra_knowledge) >= 2:
             self._knowledge_dashboard.set_stats(extra_knowledge[0])
             self._knowledge_dashboard.set_documents(extra_knowledge[1])
+            doc_cnt = getattr(extra_knowledge[0], "document_count", len(extra_knowledge[1]))
+            self._update_studio_nav_badges(knowledge_docs=int(doc_cnt))
         self._preferences_path = settings.data_dir / DESKTOP_PREFERENCES_FILENAME
         saved_prefs = load_desktop_preferences(self._preferences_path)
         if saved_prefs is not None:
@@ -1304,6 +1410,17 @@ class MainWindow(QMainWindow):
             self._chat_workspace.set_messages(())
             self._chat_workspace.set_conversation_title("New Conversation")
         self._attach_voice_service_if_available()
+        if getattr(settings, "environment", None) != "testing":
+            from PySide6.QtCore import QTimer as _StudioBadgeTimer
+
+            _StudioBadgeTimer.singleShot(
+                0,
+                lambda: (
+                    self.refresh_studio_nav_badges()
+                    if not self._force_closing and self._is_bridge_available()
+                    else None
+                ),
+            )
         self.statusBar().showMessage("Ready")
 
     def refresh_models(self, *, refresh: bool = False) -> AsyncTaskHandle:
@@ -1417,6 +1534,23 @@ class MainWindow(QMainWindow):
             convs, records, stats = payload
             self._memory_dashboard.set_conversations(convs)
             self._memory_dashboard.set_memory_snapshot(records, stats)
+            mem_cnt = getattr(
+                stats,
+                "total_memories",
+                getattr(
+                    stats,
+                    "active_count",
+                    getattr(
+                        stats,
+                        "total_count",
+                        len(records) if hasattr(records, "__len__") else 0,
+                    ),
+                ),
+            )
+            self._update_studio_nav_badges(
+                chats=len(convs) if hasattr(convs, "__len__") else None,
+                memories=int(mem_cnt),
+            )
 
         return self._bridge.submit(
             _fetch,
@@ -1638,6 +1772,7 @@ class MainWindow(QMainWindow):
                 convs,
                 select_id=select_id or self._active_conversation_id,
             )
+            self._update_studio_nav_badges(chats=len(convs))
             self._memory_dashboard.set_conversations(convs)
 
         return self._bridge.submit(
@@ -2197,6 +2332,7 @@ class MainWindow(QMainWindow):
         self._chat_workspace.append_message("You", user_message)
         self._chat_workspace.begin_assistant_stream("AURA")
         self.statusBar().showMessage("Streaming response...")
+        turn_started = time.perf_counter()
 
         target_conv_id = self._active_conversation_id
         voice_controls = getattr(self._chat_workspace, "voice_controls", None)
@@ -2244,6 +2380,7 @@ class MainWindow(QMainWindow):
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
             self.statusBar().showMessage(f"Response complete{self._routing_mode_label()}", 3000)
+            self._chat_workspace.set_last_latency(time.perf_counter() - turn_started)
             self._update_studio_context_meter()
             self.conversation_updated.emit(conv)
             self.refresh_conversations(select_id=conv_id)
@@ -2277,6 +2414,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_studio_inspector"):
             self._studio_inspector.start_task(user_request)
         self.statusBar().showMessage("Planning agent task...")
+        agent_started = time.perf_counter()
         if hasattr(self, 'bind_engine_signals') and hasattr(self, 'agent_engine'):
             self.bind_engine_signals(self.agent_engine)
 
@@ -2319,6 +2457,12 @@ class MainWindow(QMainWindow):
                 report,
             )
             self._chat_workspace.voice_controls.speak_if_enabled(result.final_response)
+            elapsed_sec = (
+                float(result.duration_ms) / 1000.0
+                if getattr(result, "duration_ms", 0) > 0
+                else (time.perf_counter() - agent_started)
+            )
+            self._chat_workspace.set_last_latency(elapsed_sec)
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
             self.statusBar().showMessage(
@@ -2368,6 +2512,8 @@ class MainWindow(QMainWindow):
                 return
             self._knowledge_dashboard.set_stats(data[0])
             self._knowledge_dashboard.set_documents(data[1])
+            k_cnt = getattr(data[0], "document_count", len(data[1]))
+            self._update_studio_nav_badges(knowledge_docs=int(k_cnt))
 
         return self._bridge.submit(_fetch, on_succeeded=_apply, on_failed=self._show_error)
 

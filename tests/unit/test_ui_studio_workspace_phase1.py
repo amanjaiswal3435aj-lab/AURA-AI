@@ -95,3 +95,17 @@ def test_studio_inspector_inline_approval_flow() -> None:
     assert len(decisions) == 1
     assert decisions[0][0] == req.request_id
     assert decisions[0][1] is True
+
+
+def test_studio_live_latency_and_version_bump() -> None:
+    _ensure_qapp()
+    import aura
+    from aura.ui.widgets.chat_workspace import ChatWorkspace
+
+    assert aura.__version__ == "1.1.0"
+    ws = ChatWorkspace()
+    try:
+        ws.set_last_latency(0.84)
+        assert "0.8s" in ws._session_status_label.text()
+    finally:
+        ws.deleteLater()
