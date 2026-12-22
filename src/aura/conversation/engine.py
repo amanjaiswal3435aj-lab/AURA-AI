@@ -38,6 +38,8 @@ from aura.conversation.summarizer import (
 )
 
 if TYPE_CHECKING:
+    from aura.prompting.context_builder import ContextBuilder
+    from aura.prompting.optimizer import ContextDiagnostics, PromptOptimizer
     from aura.storage.repositories import ConversationRepository
 
 _DEFAULT_SYSTEM_PROMPT = (
@@ -125,6 +127,8 @@ class ConversationEngine:
         analyzer: TurnAnalyzer | None = None,
         context_builder: ContextWindowBuilder | None = None,
         summarizer: ConversationSummarizer | None = None,
+        prompt_context_builder: ContextBuilder | None = None,
+        prompt_optimizer: PromptOptimizer | None = None,
     ) -> None:
         self._repository = repository
         self._ai_manager = ai_manager
@@ -137,6 +141,9 @@ class ConversationEngine:
             ai_manager=ai_manager,
             config=self._config.summarization,
         )
+        self._prompt_context_builder = prompt_context_builder
+        self._prompt_optimizer = prompt_optimizer
+        self._last_context_diagnostics: ContextDiagnostics | None = None
         self._conversation_locks: dict[UUID, asyncio.Lock] = {}
 
     @property
@@ -161,6 +168,21 @@ class ConversationEngine:
                 "preferences must be a ResponsePreferences instance."
             )
         self._preferences = preferences
+
+    @property
+    def last_context_diagnostics(self) -> ContextDiagnostics | None:
+        """Return diagnostics from the most recent managed prompt assembly, if any."""
+        return self._last_context_diagnostics
+
+    def configure_prompting(
+        self,
+        *,
+        context_builder: ContextBuilder | None,
+        optimizer: PromptOptimizer | None,
+    ) -> None:
+        """Attach or detach the managed Prompt Engineering & Context Management pipeline."""
+        self._prompt_context_builder = context_builder
+        self._prompt_optimizer = optimizer
 
     async def start(self) -> None:
         """Participate in application startup without eagerly contacting AI providers."""
@@ -305,6 +327,91 @@ class ConversationEngine:
             current_user_message=current_user_message,
         )
 
+    async def _build_context_async(
+        self,
+        *,
+        conversation: ConversationRecord,
+        history: tuple[ConversationMessage, ...],
+        analysis: TurnAnalysis,
+        preferences: ResponsePreferences,
+        current_user_message: str,
+        model_id: str | None = None,
+        spoken: bool = False,
+    ) -> ContextWindowResult:
+        if self._prompt_context_builder is None or self._prompt_optimizer is None:
+            return self._build_context(
+                conversation=conversation,
+                history=history,
+                analysis=analysis,
+                preferences=preferences,
+                current_user_message=current_user_message,
+                spoken=spoken,
+            )
+
+        if spoken:
+            from aura.voice.sanitizer import AURA_MULTILINGUAL_VOICE_PROMPT
+
+            extra_notes: list[str] = [
+                AURA_MULTILINGUAL_VOICE_PROMPT,
+                preferences.to_system_instructions(spoken=True),
+            ]
+        else:
+            extra_notes = [preferences.to_system_instructions()]
+        if analysis.context_note:
+            extra_notes.append(analysis.context_note)
+        if self._config.system_prompt != _DEFAULT_SYSTEM_PROMPT:
+            extra_notes.append(self._config.system_prompt)
+
+        try:
+            bundle = await self._prompt_context_builder.build(
+                user_message=current_user_message,
+                model_id=model_id,
+                session_summary=conversation.summary,
+                extra_task_notes=extra_notes,
+            )
+            optimized = self._prompt_optimizer.optimize(
+                bundle=bundle,
+                current_user_message=current_user_message,
+                history=history,
+                summary_through_sequence=conversation.summary_through_sequence,
+                model_id=model_id,
+                configured_num_ctx=self._config.context_window.max_context_tokens,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Managed context assembly fell back to bounded ContextWindowBuilder: %s",
+                exc,
+            )
+            return self._build_context(
+                conversation=conversation,
+                history=history,
+                analysis=analysis,
+                preferences=preferences,
+                current_user_message=current_user_message,
+                spoken=spoken,
+            )
+
+        self._last_context_diagnostics = optimized.diagnostics
+        eligible = [
+            msg
+            for msg in history
+            if msg.sequence > conversation.summary_through_sequence
+            and msg.role in {MessageRole.USER, MessageRole.ASSISTANT}
+        ]
+        kept_n = optimized.diagnostics.included_history_count
+        kept_msgs = eligible[-kept_n:] if kept_n > 0 else []
+        kept_set = {m.sequence for m in kept_msgs}
+        omitted_seqs = tuple(m.sequence for m in eligible if m.sequence not in kept_set)
+        return ContextWindowResult(
+            messages=optimized.messages,
+            estimated_input_tokens=optimized.diagnostics.estimated_input_tokens,
+            available_input_tokens=optimized.diagnostics.available_input_tokens,
+            included_message_sequences=tuple(m.sequence for m in kept_msgs),
+            omitted_message_sequences=omitted_seqs,
+            summary_included="session_summary" in optimized.diagnostics.included_sections,
+            truncated_current_message=False,
+        )
+
     async def _maybe_auto_title(
         self,
         conversation: ConversationRecord,
@@ -404,12 +511,13 @@ class ConversationEngine:
                 provider_id,
                 model_id,
             )
-            context = self._build_context(
+            context = await self._build_context_async(
                 conversation=conversation,
                 history=history,
                 analysis=analysis,
                 preferences=active_preferences,
                 current_user_message=validated_message,
+                model_id=resolved_model_id,
                 spoken=spoken,
             )
             effective_parameters = parameters or GenerationParameters()
@@ -556,12 +664,13 @@ class ConversationEngine:
                 provider_id,
                 model_id,
             )
-            context = self._build_context(
+            context = await self._build_context_async(
                 conversation=conversation,
                 history=history,
                 analysis=analysis,
                 preferences=preferences,
                 current_user_message=user_message,
+                model_id=resolved_model_id,
                 spoken=spoken,
             )
             effective_parameters = parameters or GenerationParameters()

@@ -439,6 +439,46 @@ class Application:
         self._policy_engine = PolicyEngine(policy_config)
         self._services.register_instance(PolicyEngine, self._policy_engine)
 
+        # Managed Prompt Engineering & Context Management subsystem (offline-first).
+        from aura.prompting import (
+            ContextBuilder,
+            MemoryRetriever,
+            PromptOptimizer,
+            PromptVersionManager,
+            SystemPromptManager,
+            UserProfileManager,
+        )
+
+        self._prompt_version_manager = PromptVersionManager(
+            store_path=settings.data_dir / "prompt_versions.json",
+        )
+        self._system_prompt_manager = SystemPromptManager(
+            version_manager=self._prompt_version_manager,
+        )
+        self._user_profile_manager = UserProfileManager(
+            db_path=settings.data_dir / "user_profiles.db",
+            seed_defaults=True,
+        )
+        self._memory_retriever = MemoryRetriever(
+            memory_service=self._memory_service,
+        )
+        self._prompt_context_builder = ContextBuilder(
+            prompt_manager=self._system_prompt_manager,
+            profile_manager=self._user_profile_manager,
+            memory_retriever=self._memory_retriever,
+            tool_registry=self._tool_registry,
+            policy_engine=self._policy_engine,
+        )
+        self._prompt_optimizer = PromptOptimizer()
+        self._conversation_engine.configure_prompting(
+            context_builder=self._prompt_context_builder,
+            optimizer=self._prompt_optimizer,
+        )
+        self._services.register_instance(SystemPromptManager, self._system_prompt_manager)
+        self._services.register_instance(UserProfileManager, self._user_profile_manager)
+        self._services.register_instance(ContextBuilder, self._prompt_context_builder)
+        self._services.register_instance(PromptOptimizer, self._prompt_optimizer)
+
         execution_limits = settings.to_execution_limits()
         self._tool_executor = ToolExecutor(
             registry=self._tool_registry,
@@ -556,6 +596,26 @@ class Application:
     def session_manager(self) -> SessionManager:
         """Return the application's shared Session Manager."""
         return self._session_manager
+
+    @property
+    def system_prompt_manager(self):
+        """Return the managed SystemPromptManager."""
+        return self._system_prompt_manager
+
+    @property
+    def user_profile_manager(self):
+        """Return the persistent UserProfileManager."""
+        return self._user_profile_manager
+
+    @property
+    def prompt_context_builder(self):
+        """Return the managed ContextBuilder."""
+        return self._prompt_context_builder
+
+    @property
+    def prompt_optimizer(self):
+        """Return the managed PromptOptimizer."""
+        return self._prompt_optimizer
 
     @property
     def database_manager(self) -> DatabaseManager:

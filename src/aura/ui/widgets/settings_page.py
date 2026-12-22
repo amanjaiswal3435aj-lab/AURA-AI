@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QPushButton,
     QVBoxLayout,
@@ -126,6 +127,7 @@ class SettingsPage(QWidget):
     """Configure desktop preferences and inspect validated AURA runtime settings."""
 
     preferences_applied = Signal(object)
+    profile_updated = Signal(str, str)
 
     def __init__(
         self,
@@ -238,6 +240,44 @@ class SettingsPage(QWidget):
         runtime_form.addRow("Approved Directories:", self._approved_dirs_list)
 
         layout.addWidget(runtime_card)
+
+        self._profile_manager: object | None = None
+        prompting_card = QFrame()
+        prompting_card.setProperty("role", "card")
+        prompting_form = QFormLayout(prompting_card)
+        prompting_form.setContentsMargins(14, 12, 14, 12)
+        prompting_form.setSpacing(8)
+
+        self._prompt_version_label = QLabel("—")
+        self._prompt_adapter_label = QLabel("Model-independent default")
+        self._profile_name_input = QLineEdit()
+        self._profile_name_input.setPlaceholderText("Preferred name")
+        self._profile_semester_input = QLineEdit()
+        self._profile_semester_input.setPlaceholderText("Current semester / academic stage")
+        self._learning_pref_label = QLabel("—")
+        self._projects_list = QListWidget()
+        self._projects_list.setMaximumHeight(72)
+        self._context_diag_label = QLabel("No conversation turn assembled yet.")
+        self._context_diag_label.setWordWrap(True)
+
+        save_profile_row = QHBoxLayout()
+        self._save_profile_btn = QPushButton("Save Profile Updates")
+        self._save_profile_btn.clicked.connect(self.save_profile_updates)
+        self._profile_save_status = QLabel("")
+        save_profile_row.addWidget(self._save_profile_btn)
+        save_profile_row.addWidget(self._profile_save_status)
+        save_profile_row.addStretch(1)
+
+        prompting_form.addRow("Active Prompt Version:", self._prompt_version_label)
+        prompting_form.addRow("Model Prompt Adapters:", self._prompt_adapter_label)
+        prompting_form.addRow("Preferred Name:", self._profile_name_input)
+        prompting_form.addRow("Academic Stage:", self._profile_semester_input)
+        prompting_form.addRow("Learning Preferences:", self._learning_pref_label)
+        prompting_form.addRow("Isolated Projects:", self._projects_list)
+        prompting_form.addRow("Context Diagnostics:", self._context_diag_label)
+        prompting_form.addRow("", save_profile_row)
+
+        layout.addWidget(prompting_card)
         layout.addStretch(1)
 
     @property
@@ -333,3 +373,107 @@ class SettingsPage(QWidget):
         prefs = self.current_preferences()
         self.preferences_applied.emit(prefs)
         return prefs
+
+    def set_prompting_state(
+        self,
+        *,
+        prompt_manager: object | None = None,
+        profile_manager: object | None = None,
+        diagnostics: object | None = None,
+    ) -> None:
+        """Populate Prompt Management, Profile, Project, and Context Diagnostics UI."""
+        self._profile_manager = profile_manager
+
+        if prompt_manager is not None and hasattr(prompt_manager, "get_active_template"):
+            tpl = prompt_manager.get_active_template()
+            versions = prompt_manager.version_manager.list_versions(tpl.prompt_id)
+            self._prompt_version_label.setText(
+                f"{tpl.prompt_id} v{tpl.version} "
+                f"(sha256:{tpl.content_sha256[:10]}, {len(versions)} version(s))"
+            )
+            adapters = prompt_manager.model_adapter.list_adapters()
+            enabled = [a.adapter_id for a in adapters if a.enabled]
+            self._prompt_adapter_label.setText(
+                ", ".join(enabled) if enabled else "Model-independent default (0 overrides active)"
+            )
+
+        if profile_manager is not None and hasattr(profile_manager, "get_entry"):
+            from aura.prompting.profiles import ProfileCategory
+
+            name_entry = profile_manager.get_entry(ProfileCategory.IDENTITY, "preferred_name")
+            if name_entry is not None:
+                self._profile_name_input.setText(str(name_entry.value))
+            sem_entry = profile_manager.get_entry(
+                ProfileCategory.EDUCATION,
+                "last_recorded_semester",
+            )
+            if sem_entry is not None:
+                self._profile_semester_input.setText(str(sem_entry.value))
+            prog_entry = profile_manager.get_entry(
+                ProfileCategory.LEARNING_PREFERENCES,
+                "progression",
+            )
+            dsa_entry = profile_manager.get_entry(
+                ProfileCategory.PROGRAMMING_PREFERENCES,
+                "dsa_primary_language",
+            )
+            parts = []
+            if prog_entry is not None:
+                parts.append(str(prog_entry.value))
+            if dsa_entry is not None:
+                parts.append(f"DSA: {dsa_entry.value}")
+            self._learning_pref_label.setText(" | ".join(parts) if parts else "—")
+
+            self._projects_list.clear()
+            for proj in profile_manager.list_projects():
+                self._projects_list.addItem(f"{proj.project_id} — {proj.name} ({proj.root_path})")
+
+        if diagnostics is not None:
+            self.update_context_diagnostics(diagnostics)
+
+    def update_context_diagnostics(self, diagnostics: object) -> None:
+        """Display latest privacy-safe context assembly diagnostics."""
+        domain = getattr(diagnostics, "domain", "unknown")
+        mode = getattr(diagnostics, "response_mode", "unknown")
+        proj = getattr(diagnostics, "active_project_id", None) or "none"
+        est = getattr(diagnostics, "estimated_input_tokens", 0)
+        avail = getattr(diagnostics, "available_input_tokens", 0)
+        included = ", ".join(getattr(diagnostics, "included_sections", ()))
+        dropped = ", ".join(getattr(diagnostics, "dropped_sections", ())) or "none"
+        self._context_diag_label.setText(
+            f"Domain: {domain} | Mode: {mode} | Project: {proj} | "
+            f"Budget: {est}/{avail} tok | Included: [{included}] | Trimmed: {dropped}"
+        )
+
+    def save_profile_updates(self) -> bool:
+        """Persist user-confirmed name and academic stage updates to UserProfileManager."""
+        if self._profile_manager is None or not hasattr(self._profile_manager, "upsert_entry"):
+            self._profile_save_status.setText("Profile service not attached.")
+            return False
+        from aura.prompting.profiles import ProfileCategory, ProfileSource
+
+        name_val = self._profile_name_input.text().strip()
+        sem_val = self._profile_semester_input.text().strip()
+        saved_any = False
+        if name_val:
+            self._profile_manager.upsert_entry(
+                category=ProfileCategory.IDENTITY,
+                key="preferred_name",
+                value=name_val,
+                source=ProfileSource.USER_EXPLICIT,
+                user_confirmed=True,
+            )
+            self.profile_updated.emit("identity.preferred_name", name_val)
+            saved_any = True
+        if sem_val:
+            self._profile_manager.upsert_entry(
+                category=ProfileCategory.EDUCATION,
+                key="last_recorded_semester",
+                value=sem_val,
+                source=ProfileSource.USER_EXPLICIT,
+                user_confirmed=True,
+            )
+            self.profile_updated.emit("education.last_recorded_semester", sem_val)
+            saved_any = True
+        self._profile_save_status.setText("Saved (confirmed)" if saved_any else "Nothing to save")
+        return saved_any
