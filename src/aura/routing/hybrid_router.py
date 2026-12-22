@@ -124,3 +124,27 @@ class HybridModelRouter:
             reason="low_latency_local_default",
             escalated=False,
         )
+
+    def decide_tiered(
+        self,
+        prompt: str,
+        *,
+        is_online: bool = False,
+        require_local_only: bool = False,
+        has_image: bool = False,
+        available_local_models: tuple[str, ...] = (),
+    ):
+        """Classify prompt into Reflex / Coder / Vision / Cloud tier."""
+        from aura.routing.reflex_router import ReflexRouter
+
+        tiered = ReflexRouter(
+            cloud_model=self.cloud_model,
+            cloud_enabled=self.cloud_enabled,
+        )
+        return tiered.decide(
+            prompt,
+            is_online=is_online,
+            require_local_only=require_local_only,
+            has_image=has_image,
+            available_local_models=available_local_models,
+        )

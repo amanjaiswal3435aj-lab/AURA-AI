@@ -753,6 +753,7 @@ class MainWindow(QMainWindow):
         left_layout = QVBoxLayout(self._studio_left_pane)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(0)
+        # keep composer actions aligned
 
         self._studio_brand_header = StudioBrandHeader(self._studio_left_pane)
         left_layout.addWidget(self._studio_brand_header)
@@ -799,6 +800,13 @@ class MainWindow(QMainWindow):
         main_col_layout.addWidget(self._notification_banner)
 
         self._model_bar = ModelSelectorBar()
+        self._active_ollama_model: str | None = None
+        from PySide6.QtWidgets import QApplication
+
+        qt_app = QApplication.instance()
+        if qt_app is not None and not getattr(self, "_ollama_exit_hooked", False):
+            self._ollama_exit_hooked = True
+            qt_app.aboutToQuit.connect(self._unload_ollama_on_exit)
         if hasattr(self._model_bar, "set_compact_mode"):
             self._model_bar.set_compact_mode(True)
 
@@ -1287,6 +1295,9 @@ class MainWindow(QMainWindow):
             voice_widget.voice_selected.connect(backend.set_voice)
         if hasattr(voice_widget, "interrupt_requested"):
             voice_widget.interrupt_requested.connect(backend.interrupt_speech)
+        if hasattr(backend, "set_activity_callback"):
+            backend.set_activity_callback(self._on_voice_activity_state)
+        self._mount_companion_orb_controls()
 
     def _speak_assistant_reply(self, text: str) -> None:
         """Speak assistant output when TTS is enabled in VoiceControlsWidget."""
@@ -1302,6 +1313,142 @@ class MainWindow(QMainWindow):
     def on_assistant_reply(self, text: str) -> None:
         """Public hook for completed assistant chat replies."""
         self._speak_assistant_reply(text)
+
+    def _get_reflex_router(self) -> Any:
+        """Return a lazily initialized local ReflexRouter instance."""
+        router = getattr(self, "_reflex_router", None)
+        if router is None:
+            from aura.routing.reflex_router import ReflexRouter
+
+            router = ReflexRouter(cloud_enabled=False)
+            self._reflex_router = router
+        return router
+
+    @property
+    def companion_orb(self) -> Any | None:
+        """Return the active Floating Companion Orb widget if created."""
+        return getattr(self, "_companion_orb", None)
+
+    def _is_dark_mode_active(self) -> bool:
+        return bool(getattr(self, "_is_dark_theme", getattr(self, "_is_dark", True)))
+
+    def get_or_create_companion_orb(self) -> Any:
+        """Create and wire the always-on-top Floating Companion Orb lazily."""
+        orb = getattr(self, "_companion_orb", None)
+        if orb is not None:
+            return orb
+        from aura.ui.widgets.companion_orb import CompanionOrbWidget
+
+        orb = CompanionOrbWidget(is_dark=self._is_dark_mode_active())
+        orb.show_main_requested.connect(self._restore_from_companion_orb)
+        orb.interrupt_requested.connect(self._interrupt_voice_playback)
+        orb.clicked.connect(self._on_orb_clicked)
+        orb.listen_requested.connect(self._on_orb_clicked)
+        toggle_fn = getattr(self, "_toggle_theme", None)
+        if callable(toggle_fn):
+            orb.theme_toggle_requested.connect(toggle_fn)
+        self._companion_orb = orb
+        return orb
+
+    def _restore_from_companion_orb(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _interrupt_voice_playback(self) -> None:
+        backend = getattr(self, "_desktop_voice_backend", None)
+        if backend is not None and hasattr(backend, "interrupt_speech"):
+            backend.interrupt_speech()
+
+    def _on_orb_clicked(self) -> None:
+        backend = getattr(self, "_desktop_voice_backend", None)
+        if backend is None:
+            self._attach_desktop_voice_backend()
+            backend = getattr(self, "_desktop_voice_backend", None)
+        if backend is None:
+            self._restore_from_companion_orb()
+            return
+        if getattr(backend, "is_speaking", False):
+            backend.interrupt_speech()
+            self._set_orb_state("interrupted", detail="Speech stopped")
+            return
+        is_listening = bool(getattr(self, "_orb_listening", False))
+        if is_listening:
+            self._orb_listening = False
+            if hasattr(backend, "stop_listening"):
+                backend.stop_listening()
+            self._set_orb_state("thinking", detail="Transcribing…")
+        else:
+            self._orb_listening = True
+            if hasattr(backend, "start_listening"):
+                backend.start_listening()
+            self._set_orb_state("listening", detail="Click orb to stop")
+
+    def _set_orb_state(self, state: str, *, detail: str = "") -> None:
+        orb = getattr(self, "_companion_orb", None)
+        if orb is not None:
+            orb.set_state(state, detail=detail)
+
+    def _on_voice_activity_state(self, state: str) -> None:
+        from PySide6.QtCore import QTimer as _OrbTimer
+
+        if state in {"idle", "interrupted"}:
+            self._orb_listening = False
+        _OrbTimer.singleShot(0, lambda s=state: self._set_orb_state(s))
+
+    def show_companion_orb(self) -> None:
+        """Display the Floating Companion Orb synced with the active theme."""
+        orb = self.get_or_create_companion_orb()
+        orb.apply_theme(self._is_dark_mode_active())
+        orb.show()
+        orb.raise_()
+
+    def hide_companion_orb(self) -> None:
+        """Hide the Floating Companion Orb and halt its animation timer."""
+        orb = getattr(self, "_companion_orb", None)
+        if orb is not None:
+            orb.hide()
+
+    def toggle_companion_orb(self) -> None:
+        """Toggle visibility of the Floating Companion Orb (Ctrl+Shift+O)."""
+        orb = getattr(self, "_companion_orb", None)
+        if orb is not None and orb.isVisible():
+            self.hide_companion_orb()
+        else:
+            self.show_companion_orb()
+
+    def _mount_companion_orb_controls(self) -> None:
+        """Add Ctrl+Shift+O shortcut and compact Orb pill button once."""
+        if getattr(self, "_orb_controls_mounted", False):
+            return
+        self._orb_controls_mounted = True
+        try:
+            from PySide6.QtGui import QKeySequence, QShortcut
+
+            shortcut = QShortcut(QKeySequence("Ctrl+Shift+O"), self)
+            shortcut.activated.connect(self.toggle_companion_orb)
+            self._orb_shortcut = shortcut
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Orb shortcut skipped: %s", exc)
+        top_bar = getattr(self, "_studio_top_bar", None)
+        if top_bar is not None:
+            try:
+                from PySide6.QtWidgets import QPushButton
+
+                btn = QPushButton("Orb")
+                btn.setObjectName("companionOrbToggleButton")
+                btn.setFixedHeight(26)
+                btn.setToolTip("Toggle Floating Companion Orb (Ctrl+Shift+O)")
+                btn.clicked.connect(self.toggle_companion_orb)
+                bar_layout = top_bar.layout()
+                if bar_layout is not None:
+                    insert_at = max(0, bar_layout.count() - 1)
+                    bar_layout.insertWidget(insert_at, btn)
+                    self._orb_toggle_button = btn
+                else:
+                    btn.deleteLater()
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Orb button skipped: %s", exc)
 
     def initialize_state(self) -> AsyncTaskHandle:
         """Load initial session, models, conversations, audit logs, and tool snapshot."""
@@ -1350,6 +1497,62 @@ class MainWindow(QMainWindow):
             on_failed=self._show_error,
         )
 
+    def _warmup_default_ollama_model(self, model_id: str = "gemma3:4b") -> None:
+        """Set gemma3:4b as default and warm it in the background without blocking UI."""
+        if not self._is_bridge_available():
+            return
+        ai_manager = getattr(self._bridge.application, "ai_manager", None)
+        if ai_manager is not None and hasattr(ai_manager, "set_default_model"):
+            try:
+                ai_manager.set_default_model("ollama", model_id)
+                if hasattr(ai_manager, "select_model"):
+                    ai_manager.select_model("ollama", model_id)
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("Ollama warmup step skipped: %s", exc)
+        self._active_ollama_model = model_id
+
+        async def _warm(_emit: ProgressEmitter) -> None:
+            import json
+            import urllib.request
+
+            payload = json.dumps(
+                {"model": model_id, "prompt": "", "keep_alive": -1}
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15.0):
+                    return
+            except Exception:
+                return
+
+        self._bridge.submit(_warm)
+
+    def _unload_ollama_on_exit(self) -> None:
+        """Evict loaded Ollama models only when the app exits completely."""
+        import os
+
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            from aura.routing.reflex_router import (
+                unload_all_ollama_models,
+                unload_ollama_model,
+            )
+
+            unloaded = set(unload_all_ollama_models(timeout=2.0))
+            active = getattr(self, "_active_ollama_model", None)
+            if active and active not in unloaded:
+                unload_ollama_model(active, timeout=2.0)
+        except Exception:
+            return
+
     def _on_bootstrap_loaded(self, payload: object) -> None:
         if not isinstance(payload, tuple):
             return
@@ -1390,6 +1593,7 @@ class MainWindow(QMainWindow):
             limits=limits,
         )
         self._settings_page.set_runtime_settings(settings)
+        self._sync_prompting_settings()
         self._proactive_view.set_default_timezone(settings.proactive_default_timezone)
         self._knowledge_dashboard.set_llm_synthesis_enabled(settings.knowledge_enable_llm_synthesis)
         self._knowledge_dashboard.set_privacy_posture(
@@ -1422,6 +1626,28 @@ class MainWindow(QMainWindow):
                 ),
             )
         self.statusBar().showMessage("Ready")
+
+    def _sync_prompting_settings(self) -> None:
+        """Sync Prompting, Profile, and Context Diagnostics state into SettingsPage."""
+        try:
+            app = (
+                getattr(self._bridge, "application", None)
+                or getattr(self._bridge, "_application", None)
+                or getattr(self._bridge, "_app", None)
+            )
+            if app is None or not hasattr(app, "system_prompt_manager"):
+                return
+            conv_engine = getattr(app, "conversation_engine", None)
+            diagnostics = getattr(conv_engine, "last_context_diagnostics", None)
+            self._settings_page.set_prompting_state(
+                prompt_manager=app.system_prompt_manager,
+                profile_manager=app.user_profile_manager,
+                diagnostics=diagnostics,
+            )
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug("Skipped prompting settings sync: %s", exc)
 
     def refresh_models(self, *, refresh: bool = False) -> AsyncTaskHandle:
         """Refresh model selector options in the background with honest error reporting."""
@@ -1480,7 +1706,14 @@ class MainWindow(QMainWindow):
         if not self._is_bridge_available():
             return
 
+        prev_ollama = getattr(self, "_active_ollama_model", None)
+        next_ollama = model_id if provider_id == "ollama" else None
+        self._active_ollama_model = next_ollama
+
         async def _select(_emit: ProgressEmitter) -> str:
+            from aura.routing.reflex_router import switch_ollama_model
+
+            switch_ollama_model(prev_ollama, next_ollama or "")
             self._bridge.application.ai_manager.select_model(provider_id, model_id)
             return f"{provider_id} / {model_id}"
 
@@ -2022,8 +2255,8 @@ class MainWindow(QMainWindow):
         )
         preferred_offline = (
             os.environ.get("AURA_OFFLINE_MODEL", ""),
-            "qwen3-vl:8b-instruct",
             "gemma3:4b",
+            "qwen3-vl:8b-instruct",
             "llama3.2:3b",
             "qwen2.5:3b",
             "gemma2:2b",
@@ -2053,6 +2286,24 @@ class MainWindow(QMainWindow):
         self._applying_mode_filter = True
         try:
             if hasattr(self, "_model_bar") and hasattr(self._model_bar, "set_models"):
+                preferred_local = ("ollama", "gemma3:4b")
+                user_map = getattr(self, "_user_selected_models", {})
+                has_explicit = isinstance(user_map, dict) and bool(user_map.get(route_key))
+                if (
+                    not is_online
+                    and not has_explicit
+                    and not os.environ.get("AURA_OFFLINE_MODEL", "")
+                ):
+                    for candidate in visible_models:
+                        if (
+                            getattr(candidate, "provider_id", ""),
+                            getattr(candidate, "model_id", ""),
+                        ) == preferred_local:
+                            chosen = candidate
+                            chosen_pid = "ollama"
+                            chosen_id = "gemma3:4b"
+                            self._active_ollama_model = "gemma3:4b"
+                            break
                 self._model_bar.set_models(visible_models, selected=chosen)
 
             if chosen is not None and chosen_id and chosen_pid:
@@ -2135,8 +2386,8 @@ class MainWindow(QMainWindow):
         )
         preferred_offline = (
             os.environ.get("AURA_OFFLINE_MODEL", ""),
-            "qwen3-vl:8b-instruct",
             "gemma3:4b",
+            "qwen3-vl:8b-instruct",
             "llama3.2:3b",
             "qwen2.5:3b",
             "gemma2:2b",
@@ -2342,6 +2593,18 @@ class MainWindow(QMainWindow):
             if callable(tts_checker)
             else bool(getattr(voice_controls, "_tts_enabled", False))
         )
+        chat_route = self._get_reflex_router().decide(user_message, is_online=False)
+        chat_is_private = bool(chat_route.is_private)
+        stream_backend = getattr(self, "_desktop_voice_backend", None)
+        use_stream_tts = bool(
+            is_spoken
+            and stream_backend is not None
+            and hasattr(stream_backend, "push_speech_delta")
+        )
+        stream_state = {"enqueued": 0}
+        if use_stream_tts:
+            stream_backend.begin_speech_stream()
+        self._set_orb_state("thinking", detail=chat_route.model)
 
         async def _stream_turn(emit: ProgressEmitter) -> tuple[UUID, ConversationRecord]:
             engine = self._bridge.application.conversation_engine
@@ -2363,13 +2626,20 @@ class MainWindow(QMainWindow):
             if isinstance(event, ConversationStreamEvent):
                 if event.delta:
                     self._chat_workspace.append_stream_delta(event.delta)
+                    if use_stream_tts and stream_backend is not None:
+                        stream_state["enqueued"] += stream_backend.push_speech_delta(
+                            event.delta,
+                            is_private=chat_is_private,
+                        )
                 if event.is_final and event.turn_result is not None:
-                    self._chat_workspace.finish_assistant_stream(
-                        event.turn_result.assistant_message.content
-                    )
-                    self._chat_workspace.voice_controls.speak_if_enabled(
-                        event.turn_result.assistant_message.content
-                    )
+                    final_txt = event.turn_result.assistant_message.content
+                    self._chat_workspace.finish_assistant_stream(final_txt)
+                    if use_stream_tts and stream_backend is not None:
+                        stream_state["enqueued"] += stream_backend.finish_speech_stream(
+                            is_private=chat_is_private,
+                        )
+                    if stream_state["enqueued"] == 0:
+                        self._chat_workspace.voice_controls.speak_if_enabled(final_txt)
 
         def _on_done(payload: object) -> None:
             if not isinstance(payload, tuple):
@@ -2381,11 +2651,20 @@ class MainWindow(QMainWindow):
             self._active_task_handle = None
             self.statusBar().showMessage(f"Response complete{self._routing_mode_label()}", 3000)
             self._chat_workspace.set_last_latency(time.perf_counter() - turn_started)
+            is_talking = bool(
+                stream_backend is not None
+                and getattr(stream_backend, "is_speaking", False)
+            )
+            if not is_talking:
+                self._set_orb_state("idle")
             self._update_studio_context_meter()
             self.conversation_updated.emit(conv)
             self.refresh_conversations(select_id=conv_id)
 
         def _on_cancelled() -> None:
+            if stream_backend is not None:
+                stream_backend.interrupt_speech()
+            self._set_orb_state("idle")
             self._chat_workspace.abort_assistant_stream()
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
@@ -2415,6 +2694,21 @@ class MainWindow(QMainWindow):
             self._studio_inspector.start_task(user_request)
         self.statusBar().showMessage("Planning agent task...")
         agent_started = time.perf_counter()
+        agent_route = self._get_reflex_router().decide(user_request, is_online=False)
+        self._set_orb_state("acting", detail=agent_route.model)
+        agent_vc = getattr(self._chat_workspace, "voice_controls", None)
+        agent_tts_fn = getattr(agent_vc, "is_tts_enabled", None)
+        agent_tts_on = bool(agent_tts_fn()) if callable(agent_tts_fn) else False
+        agent_backend = getattr(self, "_desktop_voice_backend", None)
+        if (
+            agent_tts_on
+            and agent_backend is not None
+            and hasattr(agent_backend, "speak_acknowledgment")
+        ):
+            agent_backend.speak_acknowledgment(
+                agent_route.acknowledgment,
+                is_private=agent_route.is_private,
+            )
         if hasattr(self, 'bind_engine_signals') and hasattr(self, 'agent_engine'):
             self.bind_engine_signals(self.agent_engine)
 
@@ -2440,6 +2734,10 @@ class MainWindow(QMainWindow):
         def _on_progress_event(event: object) -> None:
             self._record_agent_tool_card(event)
             if isinstance(event, AgentProgressEvent):
+                status_low = event.status.value.lower()
+                msg_low = event.message.lower()
+                if "approval" in status_low or "approval" in msg_low:
+                    self._set_orb_state("approval_needed", detail=event.message[:60])
                 self.statusBar().showMessage(f"Agent [{event.status.value}]: {event.message}")
                 self.agent_progress_received.emit(event)
 
@@ -2463,6 +2761,7 @@ class MainWindow(QMainWindow):
                 else (time.perf_counter() - agent_started)
             )
             self._chat_workspace.set_last_latency(elapsed_sec)
+            self._set_orb_state("idle")
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
             self.statusBar().showMessage(
@@ -2718,6 +3017,13 @@ class MainWindow(QMainWindow):
         tray = getattr(self, "_system_tray", None)
         if tray is not None:
             tray.cleanup()
+        voice_backend = getattr(self, "_desktop_voice_backend", None)
+        if voice_backend is not None and hasattr(voice_backend, "shutdown_stream"):
+            voice_backend.shutdown_stream()
+        orb = getattr(self, "_companion_orb", None)
+        if orb is not None:
+            orb.hide()
+            orb.close()
 
         if hasattr(self, "_active_task_handle"):
             self.cancel_active_task()
@@ -4262,4 +4568,3 @@ def should_route_to_agent(
     if _AGENT_QUESTION_PREFIX_RE.match(cleaned) and not _AGENT_MULTI_STEP_RE.search(cleaned):
         return False
     return bool(_AGENT_ACTION_VERB_RE.match(cleaned) or _AGENT_MULTI_STEP_RE.search(cleaned))
-

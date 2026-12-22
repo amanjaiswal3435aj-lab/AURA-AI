@@ -24,9 +24,9 @@ from aura.conversation.engine import ConversationEngineConfig
 from aura.knowledge.contracts import KnowledgeConfig
 from aura.storage.database import DatabaseConfig
 
-DEFAULT_ROUTER_LOCAL_MODEL = "qwen3-vl:8b-instruct"
-DEFAULT_OFFLINE_MODEL = "qwen3-vl:8b-instruct"
-DEFAULT_UI_PRESET_MODELS = ("qwen3-vl:8b-instruct", "gemma3:4b", "qwen2.5-coder:7b")
+DEFAULT_ROUTER_LOCAL_MODEL = "gemma3:4b"
+DEFAULT_OFFLINE_MODEL = "gemma3:4b"
+DEFAULT_UI_PRESET_MODELS = ("gemma3:4b", "qwen2.5-coder:7b", "qwen3-vl:8b-instruct")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 

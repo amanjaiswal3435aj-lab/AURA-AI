@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -93,6 +93,7 @@ class _ConversationRowWidget(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setMinimumHeight(46)
         self._conversation_id = conversation_id
         self._hovered = False
         self._selected = False
@@ -1082,6 +1083,10 @@ class ConversationSidebar(QWidget):
                 row_widget.menu_requested.connect(self._open_button_menu)
                 row_widget.row_clicked.connect(self._on_row_widget_clicked)
                 item.setSizeHint(row_widget.sizeHint())
+                row_hint = row_widget.sizeHint()
+                row_h = max(46, row_hint.height() + 4)
+                row_widget.setMinimumHeight(row_h)
+                item.setSizeHint(QSize(max(120, row_hint.width()), row_h))
                 list_widget.setItemWidget(item, row_widget)
 
                 if target_id is not None and conv.conversation_id == target_id:

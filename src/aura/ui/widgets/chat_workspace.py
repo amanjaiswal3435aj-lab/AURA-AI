@@ -129,6 +129,7 @@ class ChatWorkspace(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        # keep composer actions aligned
         self.setObjectName("studioCenterPane")
 
         # 46px Single-Row Center Sub-Header (aligned with Inspector Tab Bar)
@@ -388,6 +389,7 @@ class ChatWorkspace(QWidget):
     def mount_model_bar(self, model_bar: QWidget) -> None:
         """Mount the compact ModelSelectorBar directly inside the Studio center header."""
         model_bar.setParent(self._header_frame)
+        model_bar.setMaximumWidth(240)
         self._model_slot_layout.addWidget(model_bar)
 
     def set_model_status(self, model_label: str) -> None:

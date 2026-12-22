@@ -42,8 +42,8 @@ def test_ollama_config_rejects_out_of_range_num_ctx() -> None:
 def test_settings_wires_ollama_num_ctx_and_gemma4_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AURA_OLLAMA_NUM_CTX", raising=False)
     monkeypatch.delenv("AURA_OFFLINE_FALLBACK_MODEL", raising=False)
-    assert DEFAULT_OFFLINE_MODEL == "qwen3-vl:8b-instruct"
-    assert DEFAULT_UI_PRESET_MODELS[0] == "qwen3-vl:8b-instruct"
+    assert DEFAULT_OFFLINE_MODEL == "gemma3:4b"
+    assert DEFAULT_UI_PRESET_MODELS[0] == "gemma3:4b"
 
     s_default = Settings(_env_file=None)
     assert s_default.to_ollama_config().num_ctx is None

@@ -1123,8 +1123,16 @@ class AgentEngine:
                     logger.debug("ReAct list_providers lookup fallback: %s", exc)
 
         if not resolved_model:
+            default_meta = getattr(self._ai_manager, "default_model", None)
+            if isinstance(default_meta, str):
+                default_model_id: str | None = default_meta
+            else:
+                default_model_id = getattr(default_meta, "model_id", None)
+                resolved_provider = resolved_provider or getattr(
+                    default_meta, "provider_id", None
+                )
             resolved_model = (
-                getattr(self._ai_manager, "default_model", None)
+                default_model_id
                 or os.environ.get("AURA_OLLAMA_MODEL")
                 or "default"
             )

@@ -573,11 +573,13 @@ class StudioSidebarFooter(QFrame):
         self._telemetry_label.setObjectName("studioTelemetryLabel")
         self._telemetry_label.setAlignment(Qt.AlignmentFlag.AlignRight)
 
+        self._ollama_label.setMinimumWidth(0)
+        self._telemetry_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self._telemetry_label.setMinimumWidth(0)
         tel_row.addWidget(self._ollama_dot)
-        tel_row.addWidget(self._ollama_label)
-        tel_row.addStretch(1)
-        tel_row.addWidget(self._telemetry_label)
+        tel_row.addWidget(self._ollama_label, 1)
         layout.addLayout(tel_row)
+        layout.addWidget(self._telemetry_label)
 
         sep = QFrame(self)
         sep.setFrameShape(QFrame.Shape.HLine)
