@@ -341,7 +341,11 @@ class AsyncBackendBridge(QObject):
         def emit_progress(payload: Any) -> None:
             handle.progress.emit(payload)
 
+        started = False
+
         async def _runner() -> Any:
+            nonlocal started
+            started = True
             try:
                 coro = (
                     coro_factory
@@ -362,13 +366,30 @@ class AsyncBackendBridge(QObject):
                 handle.finished.emit()
                 return result
 
+        def _close_unstarted_coroutine(_fut: object) -> None:
+            import inspect
+
+            if (
+                not started
+                and asyncio.iscoroutine(coro_factory)
+                and inspect.getcoroutinestate(coro_factory) == inspect.CORO_CREATED
+            ):
+                coro_factory.close()
+
+        runner_coro = _runner()
         try:
-            future = asyncio.run_coroutine_threadsafe(_runner(), loop)
+            future = asyncio.run_coroutine_threadsafe(runner_coro, loop)
         except RuntimeError:
+            runner_coro.close()
             self._release_handle(handle)
             if asyncio.iscoroutine(coro_factory):
                 coro_factory.close()
-            raise RuntimeError("AsyncBackendBridge loop closed before task submission.") from None
+            raise RuntimeError(
+                "AsyncBackendBridge loop closed before task submission."
+            ) from None
+
+        if asyncio.iscoroutine(coro_factory):
+            future.add_done_callback(_close_unstarted_coroutine)
 
         handle._bind_future(future)
         return handle

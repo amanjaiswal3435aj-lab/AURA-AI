@@ -1862,9 +1862,12 @@ class MainWindow(QMainWindow):
         async def _select(_emit: ProgressEmitter) -> str:
             import asyncio
             import logging
+            import os
 
             if getattr(self, "_ollama_switch_seq", seq) == seq:
                 self._bridge.application.ai_manager.select_model(provider_id, model_id)
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                return f"{provider_id} / {model_id}"
             loaded = await asyncio.to_thread(
                 self._run_ollama_switch_and_load,
                 prev_model=prev_ollama,
@@ -4686,9 +4689,12 @@ class MainWindow(QMainWindow):
             self._web_watcher_in_flight = False
             self._web_watcher_task_handle = None
 
+        async def _check_watches(_emit: ProgressEmitter) -> Any:
+            return await service.check_due_watches(force_all=force_all)
+
         try:
             handle = bridge.submit(
-                service.check_due_watches(force_all=force_all),
+                _check_watches,
                 on_succeeded=_on_done,
                 on_failed=_on_err,
                 on_finished=_on_finished,

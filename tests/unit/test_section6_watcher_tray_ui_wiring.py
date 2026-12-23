@@ -190,3 +190,57 @@ async def test_mainwindow_watcher_timer_alerts_cooldown_and_overlap_guard(
     finally:
         window.close()
         bridge.stop()
+
+def test_bridge_submit_closes_unstarted_direct_coroutine_without_warning(
+    tmp_path: Path,
+) -> None:
+    import gc
+    import inspect
+    import threading
+    import warnings
+
+    qt_app = _qapp()
+    approved = tmp_path / "workspace"
+    approved.mkdir()
+    settings = Settings(
+        _env_file=None,
+        environment="testing",
+        data_dir=tmp_path / "aura_data",
+        agent_approved_directories=(approved,),
+    )
+    aura_app = Application(settings, logging.getLogger("test.aura.bridge.unstarted"))
+    bridge = AsyncBackendBridge(aura_app)
+    bridge.start()
+    entered = threading.Event()
+    gate = threading.Event()
+    ran = False
+
+    async def _never_run() -> None:
+        nonlocal ran
+        ran = True
+
+    coro = _never_run()
+    try:
+        assert bridge._loop is not None
+        bridge._loop.call_soon_threadsafe(lambda: (entered.set(), gate.wait(timeout=1.0)))
+        assert entered.wait(timeout=1.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            handle = bridge.submit(coro)
+            handle.cancel()
+            gate.set()
+            assert _pump_until(
+                qt_app,
+                lambda c=coro: inspect.getcoroutinestate(c) == inspect.CORO_CLOSED,
+                timeout_seconds=2.0,
+            )
+            del coro
+            gc.collect()
+        unawaited = [
+            str(w.message) for w in caught if "was never awaited" in str(w.message)
+        ]
+        assert ran is False
+        assert unawaited == []
+    finally:
+        gate.set()
+        bridge.stop()
