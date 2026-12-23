@@ -85,3 +85,38 @@ def test_settings_page_episodic_preview_handles_unattached_empty_and_switching(
         page.deleteLater()
         store.close()
         profile_mgr.close()
+
+def test_main_window_settings_tab_auto_refreshes_episodic_briefs(tmp_path: Path) -> None:
+    import logging
+    import os
+
+    from aura.core.application import Application
+    from aura.core.config import Settings
+    from aura.ui import AsyncBackendBridge, MainWindow
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _qapp = QApplication.instance() or QApplication([])
+    settings = Settings(_env_file=None, environment="testing", data_dir=tmp_path)
+    app = Application(settings, logging.getLogger("test.aura.ui.settings_nav_sync"))
+    bridge = AsyncBackendBridge(app)
+    bridge.start()
+    window = MainWindow(bridge, enable_tray=False)
+    try:
+        store = app.prompt_context_builder.episodic_store
+        assert store is not None
+
+        # First brief saved without manually calling _sync_prompting_settings()
+        store.save_session_brief("aura_ai", "First brief auto-loaded on Settings tab open.")
+        window.select_page("settings")
+        first_view = _list_texts(window.settings_page)
+        assert any("First brief auto-loaded on Settings tab open." in item for item in first_view)
+
+        # Second brief appears after leaving and re-entering Settings
+        store.save_session_brief("aura_ai", "Second brief picked up on tab revisit.")
+        window.select_page("chat")
+        window.select_page("settings")
+        second_view = _list_texts(window.settings_page)
+        assert any("Second brief picked up on tab revisit." in item for item in second_view)
+    finally:
+        window.close()
+        bridge.stop()

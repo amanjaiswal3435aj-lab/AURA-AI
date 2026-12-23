@@ -1079,6 +1079,8 @@ class MainWindow(QMainWindow):
                     self.refresh_vision_view()
                 elif key == "proactive":
                     self.refresh_proactive_view()
+                elif key == "settings":
+                    self._sync_prompting_settings()
 
     def _on_toggle_theme(self) -> None:
         new_mode = self._theme_manager.toggle(target=self)
