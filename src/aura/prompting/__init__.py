@@ -74,6 +74,8 @@ from aura.prompting.retriever import (
 )
 
 __all__ = [
+    "EpisodicBrief",
+    "EpisodicStore",
     "AssembledSystemPrompt",
     "BehaviorCaseResult",
     "BehaviorEvalCase",
@@ -129,3 +131,4 @@ __all__ = [
     "sanitize_untrusted_text",
     "validate_master_prompt_sections",
 ]
+from aura.prompting.episodic import EpisodicBrief, EpisodicStore

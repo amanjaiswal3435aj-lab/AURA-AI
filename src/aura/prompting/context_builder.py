@@ -16,6 +16,7 @@ from aura.prompting.contracts import (
     ContextBlockKind,
     ResponseMode,
 )
+from aura.prompting.episodic import EpisodicStore
 from aura.prompting.manager import SystemPromptManager
 from aura.prompting.profiles import (
     ProfileCategory,
@@ -275,12 +276,14 @@ class ContextBuilder:
         memory_retriever: MemoryRetriever | None = None,
         tool_registry: Any | None = None,
         policy_engine: Any | None = None,
+        episodic_store: EpisodicStore | None = None,
     ) -> None:
         self._prompt_manager = prompt_manager or SystemPromptManager()
         self._profile_manager = profile_manager
         self._memory_retriever = memory_retriever
         self._tool_registry = tool_registry
         self._policy_engine = policy_engine
+        self._episodic_store = episodic_store
 
     @property
     def prompt_manager(self) -> SystemPromptManager:
@@ -632,6 +635,20 @@ class ContextBuilder:
                     )
                 )
 
+        _ep_project = active_project.project_id if active_project is not None else None
+        _ep_text = self._episodic_section(domain, _ep_project)
+        if _ep_text:
+            sections.append(
+                self._make_section(
+                    section_id="episodic_briefs",
+                    kind=ContextBlockKind.RETRIEVED_MEMORY,
+                    priority=7,
+                    droppable=True,
+                    title=f"Recent Episodic Briefs ({_ep_project})",
+                    content=_ep_text,
+                    provenance_summary="episodic_store",
+                )
+            )
         return BuiltContextBundle(
             domain=domain,
             response_mode=effective_mode,
@@ -641,6 +658,20 @@ class ContextBuilder:
             retrieval_result=retrieval_result,
             warnings=tuple(warnings),
         )
+
+    def _episodic_section(self, domain: RequestDomain, project_id: str | None) -> str:
+        if self._episodic_store is None or domain == RequestDomain.GENERAL:
+            return ""
+        target_project = project_id or ("aura_ai" if domain == RequestDomain.PROJECT_AURA else None)
+        if not target_project:
+            return ""
+        briefs = self._episodic_store.recent_briefs(target_project, limit=2)
+        if not briefs:
+            return ""
+        lines = [f"[episodic:{target_project}]"]
+        for b in briefs:
+            lines.append(f"- {b.summary[:300]}")
+        return "\n".join(lines)[:600]
 
     def build_sync(
         self,

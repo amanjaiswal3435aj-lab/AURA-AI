@@ -442,6 +442,7 @@ class Application:
         # Managed Prompt Engineering & Context Management subsystem (offline-first).
         from aura.prompting import (
             ContextBuilder,
+            EpisodicStore,
             MemoryRetriever,
             PromptOptimizer,
             PromptVersionManager,
@@ -462,12 +463,16 @@ class Application:
         self._memory_retriever = MemoryRetriever(
             memory_service=self._memory_service,
         )
+        self._episodic_store = EpisodicStore(
+            db_path=settings.data_dir / "episodic_memory.db",
+        )
         self._prompt_context_builder = ContextBuilder(
             prompt_manager=self._system_prompt_manager,
             profile_manager=self._user_profile_manager,
             memory_retriever=self._memory_retriever,
             tool_registry=self._tool_registry,
             policy_engine=self._policy_engine,
+            episodic_store=self._episodic_store,
         )
         self._prompt_optimizer = PromptOptimizer()
         self._conversation_engine.configure_prompting(

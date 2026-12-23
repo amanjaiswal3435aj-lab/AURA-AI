@@ -122,6 +122,10 @@ class DesktopVoiceBackend:
         with self._lock:
             self._activity_callback = callback
 
+    def set_cadence_callback(self, callback: Callable[[float], None] | None) -> None:
+        """Register an optional listener for TTS speaking cadence pulses (0.0-1.0)."""
+        self._streamer.set_cadence_callback(callback)
+
     def _emit_activity(self, state: str) -> None:
         with self._lock:
             cb = self._activity_callback

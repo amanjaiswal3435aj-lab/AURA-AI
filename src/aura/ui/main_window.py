@@ -163,6 +163,7 @@ class MainWindow(QMainWindow):
     _connectivity_probed = Signal(bool)
     _mode_filter_requested = Signal(object)
     _status_message_requested = Signal(str, int)
+    _orb_cadence_received = Signal(float)
 
     def refresh_active_target_indicator(self) -> None:
         """Sync the compact target label from the current session context."""
@@ -1297,6 +1298,11 @@ class MainWindow(QMainWindow):
             voice_widget.interrupt_requested.connect(backend.interrupt_speech)
         if hasattr(backend, "set_activity_callback"):
             backend.set_activity_callback(self._on_voice_activity_state)
+        if not getattr(self, "_orb_cadence_connected", False):
+            self._orb_cadence_received.connect(self._set_orb_cadence)
+            self._orb_cadence_connected = True
+        if hasattr(backend, "set_cadence_callback"):
+            backend.set_cadence_callback(self._on_voice_cadence_pulse)
         self._mount_companion_orb_controls()
 
     def _speak_assistant_reply(self, text: str) -> None:
@@ -1395,6 +1401,18 @@ class MainWindow(QMainWindow):
         if state in {"idle", "interrupted"}:
             self._orb_listening = False
         _OrbTimer.singleShot(0, lambda s=state: self._set_orb_state(s))
+
+    def _set_orb_cadence(self, level: float) -> None:
+        orb = getattr(self, "_companion_orb", None)
+        if orb is not None and hasattr(orb, "set_cadence_level"):
+            orb.set_cadence_level(level)
+
+    def _on_voice_cadence_pulse(self, level: float) -> None:
+        clamped = max(0.0, min(1.0, float(level)))
+        try:
+            self._orb_cadence_received.emit(clamped)
+        except RuntimeError:
+            return
 
     def show_companion_orb(self) -> None:
         """Display the Floating Companion Orb synced with the active theme."""

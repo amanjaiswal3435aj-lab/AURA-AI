@@ -248,6 +248,7 @@ class QueuedTtsStreamer:
         self._pending = 0
         self._closed = False
         self._worker: threading.Thread | None = None
+        self._on_cadence_pulse: Callable[[float], None] | None = None
 
     @property
     def is_speaking(self) -> bool:
@@ -280,6 +281,20 @@ class QueuedTtsStreamer:
                 cb(state)
             except Exception as exc:
                 logger.debug("TTS state callback skipped: %s", exc)
+
+    def set_cadence_callback(self, callback: Callable[[float], None] | None) -> None:
+        """Attach or replace a speaking-cadence pulse listener (0.0-1.0)."""
+        with self._lock:
+            self._on_cadence_pulse = callback
+
+    def _emit_cadence(self, level: float) -> None:
+        with self._lock:
+            cb = self._on_cadence_pulse
+        if cb is not None:
+            try:
+                cb(max(0.0, min(1.0, float(level))))
+            except Exception as exc:
+                logger.debug("TTS cadence callback skipped: %s", exc)
 
     def _ensure_worker_locked(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -329,6 +344,8 @@ class QueuedTtsStreamer:
             self._stop_fn()
         except Exception as exc:
             logger.debug("TTS stop_fn skipped during interrupt: %s", exc)
+        if was_active:
+            self._emit_cadence(0.0)
         if notify and was_active:
             self._emit_state("interrupted")
 
@@ -363,6 +380,12 @@ class QueuedTtsStreamer:
                     continue
                 self._speaking = True
             self._emit_state("speaking")
+            cadence_level = (
+                0.0
+                if job.is_private
+                else min(1.0, 0.35 + (min(len(job.text), 120) / 185.0))
+            )
+            self._emit_cadence(cadence_level)
             try:
                 self._speak_fn(job.text, job.voice, job.is_private)
             except Exception as exc:
@@ -380,4 +403,5 @@ class QueuedTtsStreamer:
                     elif job.epoch != self._epoch:
                         self._speaking = False
                 if became_idle:
+                    self._emit_cadence(0.0)
                     self._emit_state("idle")

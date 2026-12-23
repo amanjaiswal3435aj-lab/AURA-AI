@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from enum import StrEnum
 
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
@@ -35,6 +36,49 @@ _STATE_LABELS: dict[OrbState, str] = {
 }
 
 
+@dataclass
+class OrbCadenceState:
+    """Smoothed speaking-cadence energy tracker with privacy and interrupt guards."""
+
+    mode: str = OrbState.IDLE.value
+    energy: float = 0.0
+    private_mode: bool = False
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        if mode in {OrbState.IDLE.value, OrbState.INTERRUPTED.value}:
+            self.energy = 0.0
+        elif mode != OrbState.SPEAKING.value:
+            self.energy = max(0.0, self.energy * 0.5)
+
+    def set_private_mode(self, enabled: bool) -> None:
+        self.private_mode = bool(enabled)
+        if self.private_mode:
+            self.energy = 0.0
+
+    def apply_pulse(self, level: float) -> float:
+        if self.private_mode:
+            self.energy = 0.0
+            return 0.0
+        if self.mode != OrbState.SPEAKING.value:
+            self.energy = max(0.0, self.energy * 0.5)
+            return self.energy
+        clamped = max(0.0, min(1.0, float(level)))
+        self.energy = max(clamped, self.energy * 0.72)
+        return self.energy
+
+    def decay_tick(self) -> float:
+        if self.private_mode or self.mode != OrbState.SPEAKING.value:
+            self.energy = 0.0
+            return 0.0
+        self.energy = 0.0 if self.energy < 0.02 else self.energy * 0.88
+        return self.energy
+
+    def interrupt(self) -> None:
+        self.mode = OrbState.INTERRUPTED.value
+        self.energy = 0.0
+
+
 class CompanionOrbWidget(QWidget):
     """Compact translucent floating orb with zero idle animation CPU usage."""
 
@@ -62,6 +106,7 @@ class CompanionOrbWidget(QWidget):
         self._is_dark = bool(is_dark)
         self._state = OrbState.IDLE
         self._phase = 0.0
+        self._cadence = OrbCadenceState()
         self._dragging = False
         self._moved = False
         self._drag_offset = QPoint()
@@ -92,6 +137,7 @@ class CompanionOrbWidget(QWidget):
         """Update orb state and start/stop animation timer to save laptop battery."""
         resolved = state if isinstance(state, OrbState) else OrbState(state)
         self._state = resolved
+        self._cadence.set_mode(resolved.value)
         tip = f"{_STATE_LABELS[resolved]} — {detail}" if detail else _STATE_LABELS[resolved]
         self.setToolTip(tip)
         should_animate = self.isVisible() and resolved not in {
@@ -134,8 +180,26 @@ class CompanionOrbWidget(QWidget):
             return QColor("#94A3B8")
         return QColor(palette.accent)
 
+    @property
+    def cadence_energy(self) -> float:
+        """Return current smoothed speaking cadence energy (0.0-1.0)."""
+        return self._cadence.energy
+
+    def set_private_mode(self, enabled: bool) -> None:
+        """Suppress speaking cadence pulses when privacy mode is active."""
+        self._cadence.set_private_mode(enabled)
+        self.update()
+
+    def set_cadence_level(self, level: float) -> float:
+        """Apply a normalized TTS chunk cadence pulse (0.0-1.0)."""
+        energy = self._cadence.apply_pulse(level)
+        if self.isVisible():
+            self.update()
+        return energy
+
     def _advance_animation(self) -> None:
         self._phase = (self._phase + 0.18) % (2.0 * math.pi)
+        self._cadence.decay_tick()
         self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
@@ -156,7 +220,11 @@ class CompanionOrbWidget(QWidget):
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
-        pulse = (math.sin(self._phase) + 1.0) * 0.5 if self._anim_timer.isActive() else 0.0
+        base_pulse = (
+            (math.sin(self._phase) + 1.0) * 0.5 if self._anim_timer.isActive() else 0.0
+        )
+        cadence = self._cadence.energy if self._state is OrbState.SPEAKING else 0.0
+        pulse = min(1.0, max(base_pulse, cadence)) if cadence > 0.0 else base_pulse
 
         halo_r = 25.0 + (pulse * 5.0)
         halo_color = QColor(accent)
@@ -176,9 +244,14 @@ class CompanionOrbWidget(QWidget):
         if self._state in {OrbState.LISTENING, OrbState.SPEAKING, OrbState.ACTING}:
             bar_pen = QPen(accent, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             painter.setPen(bar_pen)
+            cadence_scale = (
+                0.55 + (0.65 * cadence)
+                if self._state is OrbState.SPEAKING and cadence > 0.0
+                else 1.0
+            )
             offsets = (-9.0, -3.0, 3.0, 9.0)
             for idx, dx in enumerate(offsets):
-                amp = 4.5 + 7.0 * abs(math.sin(self._phase + idx * 0.9))
+                amp = (4.5 + 7.0 * abs(math.sin(self._phase + idx * 0.9))) * cadence_scale
                 painter.drawLine(
                     int(cx + dx),
                     int(cy - amp),
