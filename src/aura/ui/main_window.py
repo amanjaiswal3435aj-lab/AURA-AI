@@ -1562,6 +1562,7 @@ class MainWindow(QMainWindow):
         from aura.routing.reflex_router import (
             load_ollama_model,
             switch_ollama_model,
+            unload_ollama_model,
             wait_for_ollama_eviction,
         )
 
@@ -1593,13 +1594,21 @@ class MainWindow(QMainWindow):
             ):
                 log.debug("Skipped stale/closing Ollama preload seq=%s for %s", seq, target)
                 return False
-            return load_ollama_model(
+            loaded = load_ollama_model(
                 target,
                 base_url=base_url,
                 keep_alive=-1,
                 timeout=read_timeout,
                 num_ctx=num_ctx,
             )
+            if loaded and getattr(self, "_force_closing", False):
+                log.info(
+                    "Evicting late-loaded Ollama model %s after shutdown began",
+                    target,
+                )
+                unload_ollama_model(target, base_url=base_url, timeout=5.0)
+                return False
+            return loaded
 
     def _warmup_default_ollama_model(self, model_id: str | None = None) -> None:
         """Set default Ollama model and preload it as Forever off the GUI and event loop threads."""
@@ -1658,6 +1667,8 @@ class MainWindow(QMainWindow):
 
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return
+        self._force_closing = True
+        self._ollama_switch_seq = int(getattr(self, "_ollama_switch_seq", 0)) + 1
         try:
             from aura.routing.reflex_router import (
                 unload_all_ollama_models,

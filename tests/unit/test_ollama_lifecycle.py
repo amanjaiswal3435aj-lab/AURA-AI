@@ -387,3 +387,61 @@ def test_main_window_switch_and_load_orders_evict_wait_preload_and_skips_stale(
         is False
     )
     assert events == []
+
+def test_main_window_switch_and_load_evicts_if_closing_mid_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    events: list[str] = []
+    stub = SimpleNamespace(
+        _ollama_op_lock=threading.Lock(),
+        _ollama_switch_seq=4,
+        _force_closing=False,
+        _resolve_ollama_settings=lambda: ("http://127.0.0.1:11434", 60.0, 4096),
+    )
+
+    monkeypatch.setattr(
+        reflex_router,
+        "switch_ollama_model",
+        lambda prev, target, base_url="http://127.0.0.1:11434": target,
+    )
+    monkeypatch.setattr(
+        reflex_router,
+        "wait_for_ollama_eviction",
+        lambda excluded="", base_url="http://127.0.0.1:11434", timeout=5.0: True,
+    )
+
+    def _load_while_closing(
+        model: str,
+        base_url: str = "http://127.0.0.1:11434",
+        keep_alive: int | str = -1,
+        timeout: float = 120.0,
+        num_ctx: int | None = None,
+    ) -> bool:
+        events.append(f"load:{model}")
+        stub._force_closing = True
+        return True
+
+    def _evict(
+        model: str,
+        base_url: str = "http://127.0.0.1:11434",
+        timeout: float = 5.0,
+    ) -> bool:
+        events.append(f"evict_after_close:{model}:{timeout}")
+        return True
+
+    monkeypatch.setattr(reflex_router, "load_ollama_model", _load_while_closing)
+    monkeypatch.setattr(reflex_router, "unload_ollama_model", _evict)
+
+    ok = MainWindow._run_ollama_switch_and_load(
+        stub,  # type: ignore[arg-type]
+        prev_model="qwen2.5-coder:7b",
+        target_model="qwen3-vl:8b-instruct",
+        seq=4,
+    )
+    assert ok is False
+    assert events == [
+        "load:qwen3-vl:8b-instruct",
+        "evict_after_close:qwen3-vl:8b-instruct:5.0",
+    ]
