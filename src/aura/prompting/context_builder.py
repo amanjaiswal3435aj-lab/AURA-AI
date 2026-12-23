@@ -16,7 +16,7 @@ from aura.prompting.contracts import (
     ContextBlockKind,
     ResponseMode,
 )
-from aura.prompting.episodic import EpisodicStore
+from aura.prompting.episodic import EpisodicBrief, EpisodicStore
 from aura.prompting.manager import SystemPromptManager
 from aura.prompting.profiles import (
     ProfileCategory,
@@ -294,6 +294,44 @@ class ContextBuilder:
     def profile_manager(self) -> UserProfileManager | None:
         """Return the configured UserProfileManager, if any."""
         return self._profile_manager
+
+    @property
+    def episodic_store(self) -> EpisodicStore | None:
+        """Return the configured EpisodicStore, if any."""
+        return self._episodic_store
+
+    def save_session_brief(
+        self,
+        *,
+        summary: str,
+        user_message: str = "",
+        is_private: bool = False,
+        project_id: str | None = None,
+    ) -> EpisodicBrief | None:
+        """Persist a scrubbed rolling summary for the active project, skipping private turns."""
+        if is_private or self._episodic_store is None or not summary.strip():
+            return None
+        resolved_pid = project_id
+        if resolved_pid is None and self._profile_manager is not None:
+            candidate = None
+            if user_message.strip():
+                candidate = self._profile_manager.detect_project_for_query(user_message)
+            if candidate is None:
+                candidate = self._profile_manager.detect_project_for_query(summary)
+            if isinstance(candidate, str):
+                resolved_pid = candidate.strip() or None
+            elif candidate is not None:
+                resolved_pid = (
+                    getattr(candidate, "project_id", None)
+                    or getattr(candidate, "id", None)
+                )
+        if not resolved_pid:
+            return None
+        return self._episodic_store.save_session_brief(
+            resolved_pid,
+            summary,
+            is_private=is_private,
+        )
 
     @staticmethod
     def _format_profile_section(entries: Sequence[UserProfileEntry]) -> str:

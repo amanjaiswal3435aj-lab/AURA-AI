@@ -2632,7 +2632,12 @@ class MainWindow(QMainWindow):
                 conv_id = created.conversation_id
 
             final_conv: ConversationRecord | None = None
-            async for event in engine.stream_message(conv_id, user_message, spoken=is_spoken):
+            async for event in engine.stream_message(
+                conv_id,
+                user_message,
+                spoken=is_spoken,
+                is_private=chat_is_private,
+            ):
                 emit(event)
                 if event.is_final and event.turn_result is not None:
                     final_conv = event.turn_result.conversation

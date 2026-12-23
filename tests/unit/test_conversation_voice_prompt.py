@@ -123,6 +123,7 @@ def test_mainwindow_send_chat_message_forwards_spoken_flag() -> None:
             message: str,
             *,
             spoken: bool = False,
+            is_private: bool = False,
         ) -> Any:
             stream_calls.append((cid, message, spoken))
             if False:

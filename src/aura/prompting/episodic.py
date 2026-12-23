@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,7 +37,9 @@ class EpisodicStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._db_path)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -70,25 +73,31 @@ class EpisodicStore:
             open_items=open_items,
             created_at=datetime.now(UTC).isoformat(),
         )
-        self._conn.execute(
-            "INSERT INTO episodic_briefs VALUES (?, ?, ?, ?, ?)",
-            (
-                brief.episode_id,
-                brief.project_id,
-                brief.summary,
-                json.dumps(list(brief.open_items)),
-                brief.created_at,
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("EpisodicStore is closed.")
+            self._conn.execute(
+                "INSERT INTO episodic_briefs VALUES (?, ?, ?, ?, ?)",
+                (
+                    brief.episode_id,
+                    brief.project_id,
+                    brief.summary,
+                    json.dumps(list(brief.open_items)),
+                    brief.created_at,
+                ),
+            )
+            self._conn.commit()
         return brief
 
     def recent_briefs(self, project_id: str, limit: int = 2) -> list[EpisodicBrief]:
-        rows = self._conn.execute(
-            "SELECT episode_id, project_id, summary, open_items_json, created_at "
-            "FROM episodic_briefs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
-            (project_id, limit),
-        ).fetchall()
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                "SELECT episode_id, project_id, summary, open_items_json, created_at "
+                "FROM episodic_briefs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                (project_id, limit),
+            ).fetchall()
         return [
             EpisodicBrief(
                 episode_id=r[0],
@@ -100,5 +109,32 @@ class EpisodicStore:
             for r in rows
         ]
 
+    def save_session_brief(
+        self,
+        project_id: str | None,
+        summary: str,
+        *,
+        is_private: bool = False,
+        open_items: tuple[str, ...] = (),
+    ) -> EpisodicBrief | None:
+        """Persist a scrubbed project brief unless private, empty, or duplicated."""
+        if is_private or not project_id or not project_id.strip():
+            return None
+        pid = project_id.strip()
+        cleaned = _scrub_brief_text(summary, max_len=600)
+        if not cleaned:
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            latest = self.recent_briefs(pid, limit=1)
+            if latest and latest[0].summary == cleaned:
+                return None
+            return self.append_brief(pid, cleaned, open_items=open_items)
+
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._conn.close()

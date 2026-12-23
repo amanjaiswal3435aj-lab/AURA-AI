@@ -853,6 +853,12 @@ class Application:
             if getattr(self, "_managed_ollama", None) is not None:
                 await asyncio.to_thread(self._managed_ollama.stop_if_owned)
             # --- MANAGED_OLLAMA_END ---
+            episodic = getattr(self, "_episodic_store", None)
+            if episodic is not None:
+                try:
+                    episodic.close()
+                except Exception as exc:
+                    self._logger.debug("EpisodicStore close skipped: %s", exc)
 
         self._logger.info(
             "Application lifecycle entered %s state.",

@@ -425,21 +425,60 @@ class ConversationEngine:
             title=derived_title,
         )
 
+    def _persist_episodic_brief(
+        self,
+        result: SummaryUpdateResult | None,
+        *,
+        user_message: str,
+        is_private: bool,
+    ) -> None:
+        if (
+            is_private
+            or result is None
+            or not result.updated
+            or not result.conversation.summary
+            or self._prompt_context_builder is None
+        ):
+            return
+        save_fn = getattr(self._prompt_context_builder, "save_session_brief", None)
+        if not callable(save_fn):
+            return
+        try:
+            save_fn(
+                summary=result.conversation.summary,
+                user_message=user_message,
+                is_private=is_private,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Episodic brief persistence skipped for conversation %s: %s",
+                result.conversation.conversation_id,
+                exc,
+            )
+
     async def _maybe_summarize(
         self,
         conversation_id: UUID,
         *,
         provider_id: str | None,
         model_id: str,
+        user_message: str = "",
+        is_private: bool = False,
     ) -> SummaryUpdateResult | None:
         if not self._config.auto_summarize:
             return None
         try:
-            return await self._summarizer.summarize_if_needed(
+            result = await self._summarizer.summarize_if_needed(
                 conversation_id,
                 provider_id=provider_id,
                 model_id=model_id,
             )
+            self._persist_episodic_brief(
+                result,
+                user_message=user_message,
+                is_private=is_private,
+            )
+            return result
         except asyncio.CancelledError:
             raise
         except AIProviderError as exc:
@@ -463,6 +502,7 @@ class ConversationEngine:
         fallback_policy: FallbackPolicy | None = None,
         timeout_seconds: float | None = None,
         spoken: bool = False,
+        is_private: bool = False,
     ) -> ConversationTurnResult:
         """Process one non-streamed conversation turn with bounded context and persistence."""
         validated_message = self._validate_user_message(user_message)
@@ -551,6 +591,8 @@ class ConversationEngine:
                 conversation_id,
                 provider_id=response.provider_id,
                 model_id=response.model_id,
+                user_message=user_message,
+                is_private=is_private,
             )
             refreshed = await self._repository.get_conversation(conversation_id)
             return ConversationTurnResult(
@@ -580,6 +622,7 @@ class ConversationEngine:
         fallback_policy: FallbackPolicy | None = None,
         timeout_seconds: float | None = None,
         spoken: bool = False,
+        is_private: bool = False,
     ) -> AsyncIterator[ConversationStreamEvent]:
         """Stream ordered response chunks and persist the completed assistant message."""
         validated_message = self._validate_user_message(user_message)
@@ -595,6 +638,7 @@ class ConversationEngine:
             fallback_policy=fallback_policy,
             timeout_seconds=timeout_seconds,
             spoken=spoken,
+            is_private=is_private,
         )
 
     async def _stream_message_impl(
@@ -610,6 +654,7 @@ class ConversationEngine:
         fallback_policy: FallbackPolicy | None,
         timeout_seconds: float | None,
         spoken: bool = False,
+        is_private: bool = False,
     ) -> AsyncIterator[ConversationStreamEvent]:
         lock = self._get_lock(conversation_id)
 
@@ -742,6 +787,8 @@ class ConversationEngine:
                 conversation_id,
                 provider_id=final_provider_id or None,
                 model_id=final_model_id,
+                user_message=user_message,
+                is_private=is_private,
             )
             refreshed = await self._repository.get_conversation(conversation_id)
             turn_result = ConversationTurnResult(
