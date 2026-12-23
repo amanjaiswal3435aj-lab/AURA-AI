@@ -365,3 +365,73 @@ def test_mainwindow_cross_thread_mode_filter_and_status_bar() -> None:
         app.processEvents()
         sys.excepthook = prev_hook
         qInstallMessageHandler(prev_qt)
+
+def test_poll_connectivity_async_uses_configured_base_url(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from aura.ui.main_window import MainWindow
+
+    done = threading.Event()
+    captured = []
+    emitted = []
+
+    def _fake_probe(probe_url="", timeout_seconds=1.5):
+        captured.append((probe_url, timeout_seconds))
+        return True
+
+    def _fake_emit(value):
+        emitted.append(value)
+        done.set()
+
+    monkeypatch.setenv("AURA_OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setattr("aura.ai.connectivity_router.probe_internet", _fake_probe)
+
+    stub = SimpleNamespace(
+        _connectivity_mode="auto",
+        _connectivity_probe_running=False,
+        _connectivity_probed=SimpleNamespace(emit=_fake_emit),
+    )
+    MainWindow._poll_connectivity_async(stub)
+    assert done.wait(timeout=2.0)
+    assert captured == [("https://api.groq.com/openai/v1", 1.5)]
+    assert emitted == [True]
+    assert stub._connectivity_probe_running is False
+
+
+def test_apply_mode_and_filter_models_reuses_probed_online_without_probing(monkeypatch):
+    from types import SimpleNamespace
+
+    from aura.ui.main_window import MainWindow
+
+    def _must_not_probe(*_args, **_kwargs):
+        raise AssertionError("probe_internet must not run when probed_online is supplied")
+
+    monkeypatch.setattr("aura.ai.connectivity_router.probe_internet", _must_not_probe)
+
+    seen_indicators = []
+    model = SimpleNamespace(provider_id="groq", model_id="openai/gpt-oss-120b")
+    stub = SimpleNamespace(
+        _is_on_gui_thread=lambda: True,
+        _all_models=[model],
+        _connectivity_mode="auto",
+        _user_selected_models={},
+        _last_auto_selected_model=None,
+        _update_auto_mode_indicator=lambda *, is_online: seen_indicators.append(is_online),
+        _pick_preferred_model=lambda ms, _pref: ms[0] if ms else None,
+        _resolve_ai_manager=lambda: None,
+        statusBar=lambda: SimpleNamespace(showMessage=lambda *_args: None),
+    )
+    assert MainWindow._apply_mode_and_filter_models(stub, probed_online=True) is True
+    assert seen_indicators == [True]
+
+    forwarded = []
+    stub_h = SimpleNamespace(
+        _connectivity_mode="auto",
+        _last_probed_online=False,
+        _last_auto_selected_model=("ollama", "gemma3:4b"),
+        _all_models=[model],
+        _apply_mode_and_filter_models=lambda **kw: forwarded.append(kw),
+    )
+    MainWindow._handle_connectivity_probe_result(stub_h, True)
+    assert forwarded == [{"probed_online": True}]

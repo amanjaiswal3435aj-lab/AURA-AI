@@ -2370,6 +2370,8 @@ class MainWindow(QMainWindow):
     def _apply_mode_and_filter_models(
         self,
         models: list[object] | None = None,
+        *,
+        probed_online: bool | None = None,
     ) -> bool:
         """Filter model bar to online-only or offline-only and auto-select default."""
         if not self._is_on_gui_thread():
@@ -2402,11 +2404,16 @@ class MainWindow(QMainWindow):
         elif mode_str == ConnectivityMode.OFFLINE.value:
             is_online = False
         else:
-            base_url = os.environ.get(
-                "AURA_OPENAI_BASE_URL",
-                "https://api.groq.com/openai/v1",
-            )
-            is_online = bool(online_models) and probe_internet(base_url)
+            if not online_models:
+                is_online = False
+            elif probed_online is not None:
+                is_online = bool(probed_online)
+            else:
+                base_url = os.environ.get(
+                    "AURA_OPENAI_BASE_URL",
+                    "https://api.groq.com/openai/v1",
+                )
+                is_online = probe_internet(base_url)
 
         self._update_auto_mode_indicator(is_online=is_online)
 
@@ -2659,9 +2666,10 @@ class MainWindow(QMainWindow):
                 "AURA_OPENAI_BASE_URL",
                 "https://api.groq.com/openai/v1",
             )
-            _ = base_url
             try:
-                is_online = bool(probe_internet(timeout_seconds=1.5))
+                is_online = bool(
+                    probe_internet(probe_url=base_url, timeout_seconds=1.5)
+                )
             except Exception:
                 is_online = False
             finally:
@@ -2696,7 +2704,7 @@ class MainWindow(QMainWindow):
             self.refresh_models(refresh=True)
             return
 
-        self._apply_mode_and_filter_models()
+        self._apply_mode_and_filter_models(probed_online=is_online)
 
     def _build_connectivity_mode_selector(self) -> object:
         """Create a QComboBox selector for AUTO, ONLINE, and OFFLINE routing modes."""
@@ -4329,6 +4337,47 @@ class MainWindow(QMainWindow):
             import logging
 
             logging.getLogger(__name__).debug("Skipped perception snapshot stage: %s", exc)
+            return False
+
+    def capture_and_stage_active_window(
+        self,
+        *,
+        enabled: bool = False,
+        exclude_self: bool = True,
+        is_private: bool = False,
+    ) -> bool:
+        """Opt-in helper that stages a bounded, redacted active-window snapshot."""
+        if not enabled or is_private:
+            return False
+        try:
+            import os
+
+            from aura.agent.window_focus import get_active_window_info
+
+            info = get_active_window_info(
+                exclude_pid=os.getpid() if exclude_self else None,
+            )
+            if not info:
+                return False
+            title = str(info.get("title") or "").strip()
+            proc = str(info.get("process_name") or "").strip()
+            if not title:
+                return False
+            content = f"Active window: {title}" + (f" ({proc})" if proc else "")
+            return self.stage_perception_snapshot(
+                source="active_window",
+                content=content,
+                window_title=title,
+                process_name=proc,
+                is_private=False,
+            )
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "Skipped active-window perception capture: %s",
+                exc,
+            )
             return False
 
     def trigger_ask_about_screen(

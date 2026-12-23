@@ -240,3 +240,56 @@ def type_search_in_browser_window(
     if submit:
         _send_vk(_VK_RETURN, ctrl=False)
     return {"typed": True, "method": "shortcut_ctrl_l", "hwnd": hwnd}
+
+def get_active_window_info(*, exclude_pid: int | None = None) -> dict[str, Any] | None:
+    """Return foreground window HWND, PID, title, and executable name without changing focus."""
+    if sys.platform != "win32":
+        return None
+    import logging
+
+    log = logging.getLogger(__name__)
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if hwnd <= 0:
+            return None
+        hwnd_arg = wintypes.HWND(hwnd)
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd_arg, ctypes.byref(pid))
+        pid_val = int(pid.value)
+        if exclude_pid is not None and pid_val and pid_val == int(exclude_pid):
+            return None
+
+        length = int(user32.GetWindowTextLengthW(hwnd_arg))
+        if length <= 0:
+            return None
+        title_buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd_arg, title_buf, length + 1)
+        title = title_buf.value.strip()
+        if not title:
+            return None
+
+        exe_name = ""
+        if pid_val:
+            proc_handle = kernel32.OpenProcess(0x0410, False, pid_val)
+            if proc_handle:
+                try:
+                    exe_buf = ctypes.create_unicode_buffer(260)
+                    if psapi.GetModuleBaseNameW(proc_handle, None, exe_buf, 260) > 0:
+                        exe_name = exe_buf.value.strip()
+                finally:
+                    kernel32.CloseHandle(proc_handle)
+
+        return {
+            "hwnd": hwnd,
+            "pid": pid_val,
+            "title": title,
+            "process_name": exe_name,
+        }
+    except Exception as exc:
+        log.debug("Active-window lookup skipped: %s", exc)
+        return None

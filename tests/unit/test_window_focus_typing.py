@@ -49,3 +49,57 @@ def test_type_search_uses_youtube_slash_shortcut_when_uia_unavailable() -> None:
         (window_focus._VK_SLASH, False),
         (window_focus._VK_RETURN, False),
     ]
+
+def test_get_active_window_info_returns_none_off_windows():
+    from unittest.mock import patch
+
+    with patch.object(window_focus.sys, "platform", "linux"):
+        assert window_focus.get_active_window_info() is None
+
+
+def test_get_active_window_info_excludes_self_and_reads_title_and_process():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    closed = []
+
+    def _get_pid(_hwnd, pid_ref):
+        pid_ref._obj.value = 4242
+        return 1
+
+    def _get_text(_hwnd, buf, _size):
+        buf.value = "main.py - VS Code"
+        return len(buf.value)
+
+    def _get_base_name(_proc, _mod, buf, _size):
+        buf.value = "Code.exe"
+        return len(buf.value)
+
+    fake_windll = SimpleNamespace(
+        user32=SimpleNamespace(
+            GetForegroundWindow=lambda: 77,
+            GetWindowThreadProcessId=_get_pid,
+            GetWindowTextLengthW=lambda _hwnd: len("main.py - VS Code"),
+            GetWindowTextW=_get_text,
+        ),
+        kernel32=SimpleNamespace(
+            OpenProcess=lambda _access, _inherit, _pid: 123,
+            CloseHandle=lambda handle: closed.append(handle),
+        ),
+        psapi=SimpleNamespace(GetModuleBaseNameW=_get_base_name),
+    )
+
+    with (
+        patch.object(window_focus.sys, "platform", "win32"),
+        patch.object(window_focus.ctypes, "windll", fake_windll, create=True),
+    ):
+        assert window_focus.get_active_window_info(exclude_pid=4242) is None
+        info = window_focus.get_active_window_info(exclude_pid=9999)
+
+    assert info == {
+        "hwnd": 77,
+        "pid": 4242,
+        "title": "main.py - VS Code",
+        "process_name": "Code.exe",
+    }
+    assert closed == [123]

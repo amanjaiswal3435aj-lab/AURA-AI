@@ -395,3 +395,57 @@ def test_application_and_main_window_stage_perception_snapshot(tmp_path: Path) -
     finally:
         window.close()
         bridge.stop()
+
+def test_main_window_capture_and_stage_active_window_is_opt_in():
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from aura.ui.main_window import MainWindow
+
+    staged = []
+    lookup_pids = []
+
+    def _fake_info(*, exclude_pid=None):
+        lookup_pids.append(exclude_pid)
+        return {
+            "hwnd": 10,
+            "pid": 555,
+            "title": "notes.md - VS Code",
+            "process_name": "Code.exe",
+        }
+
+    stub = SimpleNamespace(
+        stage_perception_snapshot=lambda **kw: (staged.append(kw) or True),
+    )
+
+    with patch("aura.agent.window_focus.get_active_window_info", _fake_info):
+        assert MainWindow.capture_and_stage_active_window(stub) is False
+        assert MainWindow.capture_and_stage_active_window(
+            stub, enabled=True, is_private=True
+        ) is False
+        assert lookup_pids == []
+        assert staged == []
+
+        assert MainWindow.capture_and_stage_active_window(stub, enabled=True) is True
+        assert MainWindow.capture_and_stage_active_window(
+            stub, enabled=True, exclude_self=False
+        ) is True
+
+    assert lookup_pids == [os.getpid(), None]
+    assert staged == [
+        {
+            "source": "active_window",
+            "content": "Active window: notes.md - VS Code (Code.exe)",
+            "window_title": "notes.md - VS Code",
+            "process_name": "Code.exe",
+            "is_private": False,
+        },
+        {
+            "source": "active_window",
+            "content": "Active window: notes.md - VS Code (Code.exe)",
+            "window_title": "notes.md - VS Code",
+            "process_name": "Code.exe",
+            "is_private": False,
+        },
+    ]
