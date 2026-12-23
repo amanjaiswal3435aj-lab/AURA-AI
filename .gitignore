@@ -47,3 +47,6 @@ Desktop.ini
 
 # Local offline TTS / ONNX model assets
 /models/
+
+# Local evaluation and test reports
+reports/
