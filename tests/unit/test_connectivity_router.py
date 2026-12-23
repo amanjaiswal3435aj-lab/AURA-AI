@@ -291,7 +291,7 @@ def test_ask_online_ai_returns_response_and_closes_provider(monkeypatch) -> None
     assert closed["value"] is True
 
 
-def test_mainwindow_cross_thread_mode_filter_and_status_bar() -> None:
+def test_mainwindow_cross_thread_mode_filter_and_status_bar(tmp_path) -> None:
     import logging
     import sys
     import threading
@@ -312,7 +312,7 @@ def test_mainwindow_cross_thread_mode_filter_and_status_bar() -> None:
     prev_hook = sys.excepthook
     sys.excepthook = lambda et, ev, _tb: slot_errors.append(f"{et.__name__}: {ev}")
 
-    settings = Settings(_env_file=None)
+    settings = Settings(_env_file=None, data_dir=tmp_path / "aura_data")
     application = Application(settings, logging.getLogger("aura.test.connectivity"))
     bridge = AsyncBackendBridge(application)
     win = MainWindow(bridge, enable_tray=False)
@@ -365,6 +365,9 @@ def test_mainwindow_cross_thread_mode_filter_and_status_bar() -> None:
         app.processEvents()
         sys.excepthook = prev_hook
         qInstallMessageHandler(prev_qt)
+        episodic_store = getattr(application, "_episodic_store", None)
+        if episodic_store is not None:
+            episodic_store.close()
 
 def test_poll_connectivity_async_uses_configured_base_url(monkeypatch):
     import threading
