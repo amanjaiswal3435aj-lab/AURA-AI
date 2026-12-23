@@ -1,6 +1,7 @@
 """Desktop Settings page for runtime UI preferences and read-only runtime info."""
 
 import json
+import logging
 import math
 import os
 import tempfile
@@ -25,6 +26,8 @@ from PySide6.QtWidgets import (
 
 from aura.core.config import Settings
 from aura.ui.theme import ThemeMode
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +245,7 @@ class SettingsPage(QWidget):
         layout.addWidget(runtime_card)
 
         self._profile_manager: object | None = None
+        self._episodic_store: object | None = None
         prompting_card = QFrame()
         prompting_card.setProperty("role", "card")
         prompting_form = QFormLayout(prompting_card)
@@ -260,6 +264,26 @@ class SettingsPage(QWidget):
         self._context_diag_label = QLabel("No conversation turn assembled yet.")
         self._context_diag_label.setWordWrap(True)
 
+        episodic_controls_row = QHBoxLayout()
+        self._episodic_project_combo = QComboBox()
+        self._episodic_project_combo.setToolTip(
+            "Select a project to inspect recent read-only episodic briefs."
+        )
+        self._episodic_project_combo.setEnabled(False)
+        self._episodic_project_combo.currentTextChanged.connect(
+            self._refresh_episodic_briefs_preview
+        )
+        self._episodic_refresh_btn = QPushButton("Refresh")
+        self._episodic_refresh_btn.setToolTip("Reload recent episodic briefs")
+        self._episodic_refresh_btn.clicked.connect(self.refresh_episodic_briefs)
+        episodic_controls_row.addWidget(self._episodic_project_combo, 1)
+        episodic_controls_row.addWidget(self._episodic_refresh_btn)
+
+        self._episodic_briefs_list = QListWidget()
+        self._episodic_briefs_list.setMaximumHeight(96)
+        self._episodic_briefs_list.setWordWrap(True)
+        self._episodic_briefs_list.addItem("Episodic memory store not attached.")
+
         save_profile_row = QHBoxLayout()
         self._save_profile_btn = QPushButton("Save Profile Updates")
         self._save_profile_btn.clicked.connect(self.save_profile_updates)
@@ -275,6 +299,8 @@ class SettingsPage(QWidget):
         prompting_form.addRow("Learning Preferences:", self._learning_pref_label)
         prompting_form.addRow("Isolated Projects:", self._projects_list)
         prompting_form.addRow("Context Diagnostics:", self._context_diag_label)
+        prompting_form.addRow("Episodic Briefs:", episodic_controls_row)
+        prompting_form.addRow("", self._episodic_briefs_list)
         prompting_form.addRow("", save_profile_row)
 
         layout.addWidget(prompting_card)
@@ -380,9 +406,12 @@ class SettingsPage(QWidget):
         prompt_manager: object | None = None,
         profile_manager: object | None = None,
         diagnostics: object | None = None,
+        episodic_store: object | None = None,
     ) -> None:
         """Populate Prompt Management, Profile, Project, and Context Diagnostics UI."""
         self._profile_manager = profile_manager
+        if episodic_store is not None:
+            self._episodic_store = episodic_store
 
         if prompt_manager is not None and hasattr(prompt_manager, "get_active_template"):
             tpl = prompt_manager.get_active_template()
@@ -430,6 +459,63 @@ class SettingsPage(QWidget):
 
         if diagnostics is not None:
             self.update_context_diagnostics(diagnostics)
+        self.refresh_episodic_briefs()
+
+    def refresh_episodic_briefs(self) -> None:
+        """Reload read-only episodic project options and recent briefs preview."""
+        store = self._episodic_store
+        prev = self._episodic_project_combo.currentText()
+        self._episodic_project_combo.blockSignals(True)
+        try:
+            self._episodic_project_combo.clear()
+            projects: list[str] = []
+            if store is not None and hasattr(store, "list_projects"):
+                try:
+                    projects = [str(p) for p in store.list_projects() if p]
+                except Exception as exc:
+                    logger.debug("Skipped episodic project list refresh: %s", exc)
+                    projects = []
+            if projects:
+                self._episodic_project_combo.addItems(projects)
+                self._episodic_project_combo.setEnabled(True)
+                if prev in projects:
+                    self._episodic_project_combo.setCurrentText(prev)
+            else:
+                self._episodic_project_combo.setEnabled(False)
+        finally:
+            self._episodic_project_combo.blockSignals(False)
+        self._refresh_episodic_briefs_preview(self._episodic_project_combo.currentText())
+
+    def _refresh_episodic_briefs_preview(self, project_id: str) -> None:
+        """Display recent read-only episodic briefs for the selected project."""
+        self._episodic_briefs_list.clear()
+        store = self._episodic_store
+        if store is None or not hasattr(store, "recent_briefs"):
+            self._episodic_briefs_list.addItem("Episodic memory store not attached.")
+            return
+        pid = project_id.strip()
+        if not pid:
+            self._episodic_briefs_list.addItem("No episodic briefs saved yet.")
+            return
+        try:
+            briefs = list(store.recent_briefs(pid, limit=5))
+        except Exception as exc:
+            logger.debug("Skipped episodic briefs preview for %s: %s", pid, exc)
+            self._episodic_briefs_list.addItem("Unable to read episodic briefs.")
+            return
+        if not briefs:
+            self._episodic_briefs_list.addItem(f"No briefs saved for {pid}.")
+            return
+        for brief in briefs:
+            ts = str(getattr(brief, "created_at", "")).strip()
+            stamp = ts[:16].replace("T", " ") if ts else ""
+            summary = str(getattr(brief, "summary", "")).strip()
+            entry = f"[{stamp}] {summary}" if stamp else summary
+            open_items = getattr(brief, "open_items", ()) or ()
+            if open_items:
+                joined = ", ".join(str(x) for x in open_items)
+                entry = f"{entry} (Open: {joined})"
+            self._episodic_briefs_list.addItem(entry)
 
     def update_context_diagnostics(self, diagnostics: object) -> None:
         """Display latest privacy-safe context assembly diagnostics."""

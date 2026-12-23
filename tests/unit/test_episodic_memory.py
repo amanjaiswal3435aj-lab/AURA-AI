@@ -267,3 +267,13 @@ def test_conversation_engine_maybe_summarize_persists_only_non_private_updates()
         )
     )
     assert res is not None and res.updated is True
+
+def test_episodic_store_list_projects_sorted_and_safe_after_close(tmp_path: Path) -> None:
+    store = EpisodicStore(tmp_path / "episodic_projects.db")
+    assert store.list_projects() == []
+    store.save_session_brief("upsc_notes", "Reviewed Polity chapter notes.")
+    store.save_session_brief("aura_ai", "Committed Layer 2 auto-save.")
+    store.save_session_brief("aura_ai", "Added list_projects helper.")
+    assert store.list_projects() == ["aura_ai", "upsc_notes"]
+    store.close()
+    assert store.list_projects() == []

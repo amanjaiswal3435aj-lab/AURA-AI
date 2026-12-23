@@ -109,6 +109,16 @@ class EpisodicStore:
             for r in rows
         ]
 
+    def list_projects(self) -> list[str]:
+        """Return sorted distinct project IDs with stored episodic briefs."""
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                "SELECT DISTINCT project_id FROM episodic_briefs ORDER BY project_id ASC"
+            ).fetchall()
+        return [str(r[0]) for r in rows if r[0]]
+
     def save_session_brief(
         self,
         project_id: str | None,

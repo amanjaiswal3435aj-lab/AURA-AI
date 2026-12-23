@@ -1657,10 +1657,13 @@ class MainWindow(QMainWindow):
                 return
             conv_engine = getattr(app, "conversation_engine", None)
             diagnostics = getattr(conv_engine, "last_context_diagnostics", None)
+            context_builder = getattr(app, "prompt_context_builder", None)
+            episodic_store = getattr(context_builder, "episodic_store", None)
             self._settings_page.set_prompting_state(
                 prompt_manager=app.system_prompt_manager,
                 profile_manager=app.user_profile_manager,
                 diagnostics=diagnostics,
+                episodic_store=episodic_store,
             )
         except Exception as exc:
             import logging
