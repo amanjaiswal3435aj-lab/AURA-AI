@@ -19,8 +19,16 @@ _OVERRIDE_LINE_RE = re.compile(
     r"bypass approval|grant all permissions)\b.*$"
 )
 
+# strip_ephemeral_external_blocks inline guard (avoids circular import)
+_EPHEMERAL_BLOCK_RE = re.compile(
+    r"<external_content\b[^>]*\bpersist\s*=\s*[\"']false[\"'][^>]*>"
+    r"[\s\S]*?(?:</external_content>|\Z)",
+    re.IGNORECASE,
+)
+
 def _scrub_brief_text(text: str, *, max_len: int = 600) -> str:
-    cleaned = _FENCE_TAG_RE.sub("", text)
+    cleaned = _EPHEMERAL_BLOCK_RE.sub("", text)
+    cleaned = _FENCE_TAG_RE.sub("", cleaned)
     cleaned = _OVERRIDE_LINE_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:max_len]

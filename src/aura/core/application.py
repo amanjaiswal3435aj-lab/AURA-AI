@@ -474,10 +474,14 @@ class Application:
             policy_engine=self._policy_engine,
             episodic_store=self._episodic_store,
         )
+        from aura.prompting.perception import TurnScopedPerceptionBuffer
+
+        self._perception_buffer = TurnScopedPerceptionBuffer()
         self._prompt_optimizer = PromptOptimizer()
         self._conversation_engine.configure_prompting(
             context_builder=self._prompt_context_builder,
             optimizer=self._prompt_optimizer,
+            perception_buffer=self._perception_buffer,
         )
         self._services.register_instance(SystemPromptManager, self._system_prompt_manager)
         self._services.register_instance(UserProfileManager, self._user_profile_manager)
@@ -616,6 +620,11 @@ class Application:
     def prompt_context_builder(self):
         """Return the managed ContextBuilder."""
         return self._prompt_context_builder
+
+    @property
+    def perception_buffer(self):
+        """Return the turn-scoped perception snapshot buffer."""
+        return self._perception_buffer
 
     @property
     def prompt_optimizer(self):

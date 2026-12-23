@@ -40,6 +40,7 @@ from aura.conversation.summarizer import (
 if TYPE_CHECKING:
     from aura.prompting.context_builder import ContextBuilder
     from aura.prompting.optimizer import ContextDiagnostics, PromptOptimizer
+    from aura.prompting.perception import TurnScopedPerceptionBuffer
     from aura.storage.repositories import ConversationRepository
 
 _DEFAULT_SYSTEM_PROMPT = (
@@ -129,6 +130,7 @@ class ConversationEngine:
         summarizer: ConversationSummarizer | None = None,
         prompt_context_builder: ContextBuilder | None = None,
         prompt_optimizer: PromptOptimizer | None = None,
+        perception_buffer: TurnScopedPerceptionBuffer | None = None,
     ) -> None:
         self._repository = repository
         self._ai_manager = ai_manager
@@ -143,6 +145,7 @@ class ConversationEngine:
         )
         self._prompt_context_builder = prompt_context_builder
         self._prompt_optimizer = prompt_optimizer
+        self._perception_buffer = perception_buffer
         self._last_context_diagnostics: ContextDiagnostics | None = None
         self._conversation_locks: dict[UUID, asyncio.Lock] = {}
 
@@ -174,15 +177,23 @@ class ConversationEngine:
         """Return diagnostics from the most recent managed prompt assembly, if any."""
         return self._last_context_diagnostics
 
+    @property
+    def perception_buffer(self) -> TurnScopedPerceptionBuffer | None:
+        """Return the attached turn-scoped perception buffer, if any."""
+        return self._perception_buffer
+
     def configure_prompting(
         self,
         *,
         context_builder: ContextBuilder | None,
         optimizer: PromptOptimizer | None,
+        perception_buffer: TurnScopedPerceptionBuffer | None = None,
     ) -> None:
         """Attach or detach the managed Prompt Engineering & Context Management pipeline."""
         self._prompt_context_builder = context_builder
         self._prompt_optimizer = optimizer
+        if perception_buffer is not None:
+            self._perception_buffer = perception_buffer
 
     async def start(self) -> None:
         """Participate in application startup without eagerly contacting AI providers."""
@@ -337,6 +348,7 @@ class ConversationEngine:
         current_user_message: str,
         model_id: str | None = None,
         spoken: bool = False,
+        is_private: bool = False,
     ) -> ContextWindowResult:
         if self._prompt_context_builder is None or self._prompt_optimizer is None:
             return self._build_context(
@@ -362,13 +374,27 @@ class ConversationEngine:
         if self._config.system_prompt != _DEFAULT_SYSTEM_PROMPT:
             extra_notes.append(self._config.system_prompt)
 
+        external_payloads: tuple[str, ...] = ()
+        buf = getattr(self, "_perception_buffer", None)
+        if buf is not None and not is_private:
+            external_payloads = tuple(buf.consume_external_payloads())
+
         try:
-            bundle = await self._prompt_context_builder.build(
-                user_message=current_user_message,
-                model_id=model_id,
-                session_summary=conversation.summary,
-                extra_task_notes=extra_notes,
-            )
+            if external_payloads:
+                bundle = await self._prompt_context_builder.build(
+                    user_message=current_user_message,
+                    model_id=model_id,
+                    session_summary=conversation.summary,
+                    extra_task_notes=extra_notes,
+                    external_content=external_payloads,
+                )
+            else:
+                bundle = await self._prompt_context_builder.build(
+                    user_message=current_user_message,
+                    model_id=model_id,
+                    session_summary=conversation.summary,
+                    extra_task_notes=extra_notes,
+                )
             optimized = self._prompt_optimizer.optimize(
                 bundle=bundle,
                 current_user_message=current_user_message,
@@ -559,6 +585,7 @@ class ConversationEngine:
                 current_user_message=validated_message,
                 model_id=resolved_model_id,
                 spoken=spoken,
+                is_private=is_private,
             )
             effective_parameters = parameters or GenerationParameters()
             if spoken and effective_parameters.think is None:
@@ -717,6 +744,7 @@ class ConversationEngine:
                 current_user_message=user_message,
                 model_id=resolved_model_id,
                 spoken=spoken,
+                is_private=is_private,
             )
             effective_parameters = parameters or GenerationParameters()
             if spoken and effective_parameters.think is None:

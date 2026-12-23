@@ -4153,6 +4153,42 @@ class MainWindow(QMainWindow):
         self._system_tray.notify("AURA Voice", f"Voice mode: {state.voice_state.value}")
         return state
 
+    def stage_perception_snapshot(
+        self,
+        *,
+        source: str = "active_window",
+        content: str,
+        window_title: str = "",
+        process_name: str = "",
+        is_private: bool = False,
+    ) -> bool:
+        """Stage a redacted, bounded snapshot for the next non-private turn only."""
+        try:
+            from aura.multimodal.voice_vision import redact_sensitive_text
+            from aura.prompting.perception import build_perception_snapshot
+
+            app = getattr(getattr(self, "_bridge", None), "application", None)
+            buf = getattr(app, "perception_buffer", None)
+            if buf is None:
+                engine = getattr(app, "conversation_engine", None)
+                buf = getattr(engine, "perception_buffer", None)
+            if buf is None:
+                return False
+            snap = build_perception_snapshot(
+                source=source,  # type: ignore[arg-type]
+                content=content,
+                window_title=window_title,
+                process_name=process_name,
+                is_private=is_private,
+                redactor=redact_sensitive_text,
+            )
+            return bool(buf.stage(snap))
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug("Skipped perception snapshot stage: %s", exc)
+            return False
+
     def trigger_ask_about_screen(
         self,
         question: str = "Explain what is on my screen and highlight key issues.",
