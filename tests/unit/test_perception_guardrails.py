@@ -449,3 +449,136 @@ def test_main_window_capture_and_stage_active_window_is_opt_in():
             "is_private": False,
         },
     ]
+
+def test_desktop_preferences_active_window_toggle_defaults_off_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from aura.ui.widgets.settings_page import (
+        DESKTOP_PREFERENCES_FILENAME,
+        DesktopPreferences,
+        load_desktop_preferences,
+        save_desktop_preferences,
+    )
+
+    assert DesktopPreferences().active_window_perception_enabled is False
+
+    prefs_file = tmp_path / DESKTOP_PREFERENCES_FILENAME
+    for bad_value in ("true", "false", 1, 0, None, ["yes"]):
+        prefs_file.write_text(
+            json.dumps({"active_window_perception_enabled": bad_value}),
+            encoding="utf-8",
+        )
+        loaded = load_desktop_preferences(prefs_file)
+        assert loaded is not None
+        assert loaded.active_window_perception_enabled is False
+
+    opted_in = DesktopPreferences(active_window_perception_enabled=True)
+    save_desktop_preferences(prefs_file, opted_in)
+    reloaded = load_desktop_preferences(prefs_file)
+    assert reloaded == opted_in
+    assert reloaded is not None and reloaded.active_window_perception_enabled is True
+
+
+def test_settings_page_active_window_toggle_and_theme_toggle_preserve_opt_in(
+    tmp_path: Path,
+) -> None:
+    import os
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication
+
+    from aura.ui.main_window import MainWindow
+    from aura.ui.theme import ThemeMode
+    from aura.ui.widgets.settings_page import (
+        DESKTOP_PREFERENCES_FILENAME,
+        SettingsPage,
+        load_desktop_preferences,
+        save_desktop_preferences,
+    )
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _ = QApplication.instance() or QApplication([])
+    page = SettingsPage()
+    emitted = []
+    page.preferences_applied.connect(emitted.append)
+    try:
+        assert page.active_window_perception_enabled is False
+        page.set_active_window_perception_enabled(True)
+        applied = page.apply_preferences()
+        assert applied.active_window_perception_enabled is True
+        assert emitted[-1].active_window_perception_enabled is True
+
+        prefs_file = tmp_path / DESKTOP_PREFERENCES_FILENAME
+        save_desktop_preferences(prefs_file, applied)
+        hydrated = load_desktop_preferences(prefs_file)
+        assert hydrated is not None
+        assert hydrated.active_window_perception_enabled is True
+
+        persisted = []
+        stub = SimpleNamespace(
+            _theme_manager=SimpleNamespace(toggle=lambda *, target: ThemeMode.LIGHT),
+            _model_bar=SimpleNamespace(set_theme_label=lambda _label: None),
+            _settings_page=SimpleNamespace(sync_theme_mode=lambda _mode: None),
+            _preferences=hydrated,
+            _persist_preferences=persisted.append,
+            statusBar=lambda: SimpleNamespace(showMessage=lambda *_args: None),
+            _sync_theme_to_widgets=lambda: None,
+        )
+        MainWindow._on_toggle_theme(stub)
+        assert stub._preferences.theme_mode is ThemeMode.LIGHT
+        assert stub._preferences.active_window_perception_enabled is True
+        assert persisted[-1].active_window_perception_enabled is True
+    finally:
+        page.close()
+        page.deleteLater()
+
+
+def test_send_methods_pass_opt_in_and_privacy_to_active_window_capture() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from aura.ui.main_window import MainWindow
+
+    class _StopBeforeSubmit(Exception):
+        pass
+
+    def _stop(*_args, **_kwargs):
+        raise _StopBeforeSubmit()
+
+    for pref_enabled, route_private in ((False, False), (True, True), (True, False)):
+        calls = []
+        route = SimpleNamespace(
+            is_private=route_private,
+            model="gemma3:4b",
+            acknowledgment="Working on it.",
+        )
+        workspace = SimpleNamespace(
+            set_busy=lambda _busy: None,
+            append_message=lambda *_args: None,
+            begin_assistant_stream=lambda _label: None,
+            voice_controls=None,
+        )
+        stub = SimpleNamespace(
+            _chat_workspace=workspace,
+            statusBar=lambda: SimpleNamespace(showMessage=lambda *_args: None),
+            _active_conversation_id=None,
+            _active_session_id=None,
+            _get_reflex_router=lambda r=route: SimpleNamespace(decide=lambda *_a, **_kw: r),
+            _preferences=SimpleNamespace(active_window_perception_enabled=pref_enabled),
+            capture_and_stage_active_window=lambda _calls=calls, **kw: _calls.append(
+                (kw["enabled"], kw["is_private"])
+            ),
+            _desktop_voice_backend=None,
+            _set_orb_state=lambda *_args, **_kwargs: None,
+            _bridge=SimpleNamespace(submit=_stop),
+        )
+
+        with pytest.raises(_StopBeforeSubmit):
+            MainWindow.send_chat_message(stub, "hello")
+        with pytest.raises(_StopBeforeSubmit):
+            MainWindow.send_agent_task(stub, "open notepad")
+
+        assert calls == [(pref_enabled, route_private), (pref_enabled, route_private)]

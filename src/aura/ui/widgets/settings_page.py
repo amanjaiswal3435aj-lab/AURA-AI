@@ -40,6 +40,7 @@ class DesktopPreferences:
     minimize_to_tray: bool = False
     health_poll_interval_seconds: float = 60.0
     health_alert_cooldown_seconds: float = 300.0
+    active_window_perception_enabled: bool = False
 
 
 DESKTOP_PREFERENCES_FILENAME = "desktop_preferences.json"
@@ -84,6 +85,9 @@ def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
 
     notifications_enabled = bool(raw.get("notifications_enabled", True))
     minimize_to_tray = bool(raw.get("minimize_to_tray", False))
+    active_window_perception_enabled = (
+        raw.get("active_window_perception_enabled") is True
+    )
 
     health_poll_interval_seconds = _parse_bounded_float(
         raw, "health_poll_interval_seconds", 60.0, minimum=0.0, maximum=3600.0
@@ -99,6 +103,7 @@ def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
         minimize_to_tray=minimize_to_tray,
         health_poll_interval_seconds=health_poll_interval_seconds,
         health_alert_cooldown_seconds=health_alert_cooldown_seconds,
+        active_window_perception_enabled=active_window_perception_enabled,
     )
 
 
@@ -111,6 +116,9 @@ def save_desktop_preferences(path: Path, preferences: DesktopPreferences) -> Non
         "minimize_to_tray": bool(preferences.minimize_to_tray),
         "health_poll_interval_seconds": float(preferences.health_poll_interval_seconds),
         "health_alert_cooldown_seconds": float(preferences.health_alert_cooldown_seconds),
+        "active_window_perception_enabled": bool(
+            preferences.active_window_perception_enabled
+        ),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".aura_prefs_", dir=str(path.parent))
@@ -202,6 +210,18 @@ class SettingsPage(QWidget):
         )
         self._health_cooldown_spin.setValue(prefs.health_alert_cooldown_seconds)
         prefs_form.addRow("Health Alert Cooldown:", self._health_cooldown_spin)
+
+        self._active_window_checkbox = QCheckBox(
+            "Share active window title on non-private turns (bounded, redacted)"
+        )
+        self._active_window_checkbox.setToolTip(
+            "Opt-in only. Captures foreground window title and process name "
+            "(excluding AURA) for one turn. Skipped on private turns."
+        )
+        self._active_window_checkbox.setChecked(
+            prefs.active_window_perception_enabled
+        )
+        prefs_form.addRow("Active Window Context:", self._active_window_checkbox)
 
         apply_row = QHBoxLayout()
         apply_row.addStretch(1)
@@ -324,6 +344,15 @@ class SettingsPage(QWidget):
         """Set the health alert cooldown spinbox value without emitting signals."""
         self._health_cooldown_spin.setValue(min(86400.0, max(0.0, float(seconds))))
 
+    @property
+    def active_window_perception_enabled(self) -> bool:
+        """Return whether opt-in active-window capture is enabled."""
+        return bool(self._active_window_checkbox.isChecked())
+
+    def set_active_window_perception_enabled(self, enabled: bool) -> None:
+        """Set the active-window perception checkbox without emitting signals."""
+        self._active_window_checkbox.setChecked(bool(enabled))
+
     def current_preferences(self) -> DesktopPreferences:
         """Build a DesktopPreferences snapshot from current form controls."""
         return DesktopPreferences(
@@ -333,6 +362,7 @@ class SettingsPage(QWidget):
             minimize_to_tray=self._tray_checkbox.isChecked(),
             health_poll_interval_seconds=float(self._health_poll_spin.value()),
             health_alert_cooldown_seconds=float(self._health_cooldown_spin.value()),
+            active_window_perception_enabled=self._active_window_checkbox.isChecked(),
         )
 
     def set_preferences(self, prefs: DesktopPreferences) -> None:
@@ -347,6 +377,9 @@ class SettingsPage(QWidget):
         self._tray_checkbox.setChecked(prefs.minimize_to_tray)
         self.set_health_poll_interval_seconds(prefs.health_poll_interval_seconds)
         self.set_health_alert_cooldown_seconds(prefs.health_alert_cooldown_seconds)
+        self.set_active_window_perception_enabled(
+            prefs.active_window_perception_enabled
+        )
 
     def sync_theme_mode(self, mode: ThemeMode) -> None:
         """Sync the theme selector without re-emitting preferences_applied."""

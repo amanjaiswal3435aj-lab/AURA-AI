@@ -1097,6 +1097,9 @@ class MainWindow(QMainWindow):
             minimize_to_tray=self._preferences.minimize_to_tray,
             health_poll_interval_seconds=self._preferences.health_poll_interval_seconds,
             health_alert_cooldown_seconds=self._preferences.health_alert_cooldown_seconds,
+            active_window_perception_enabled=(
+                self._preferences.active_window_perception_enabled
+            ),
         )
         self._persist_preferences(self._preferences)
         self.statusBar().showMessage(f"Switched to {new_mode.value} theme", 3000)
@@ -2766,6 +2769,13 @@ class MainWindow(QMainWindow):
         )
         chat_route = self._get_reflex_router().decide(user_message, is_online=False)
         chat_is_private = bool(chat_route.is_private)
+        chat_prefs = getattr(self, "_preferences", None)
+        self.capture_and_stage_active_window(
+            enabled=bool(
+                getattr(chat_prefs, "active_window_perception_enabled", False)
+            ),
+            is_private=chat_is_private,
+        )
         stream_backend = getattr(self, "_desktop_voice_backend", None)
         use_stream_tts = bool(
             is_spoken
@@ -2871,6 +2881,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Planning agent task...")
         agent_started = time.perf_counter()
         agent_route = self._get_reflex_router().decide(user_request, is_online=False)
+        agent_prefs = getattr(self, "_preferences", None)
+        self.capture_and_stage_active_window(
+            enabled=bool(
+                getattr(agent_prefs, "active_window_perception_enabled", False)
+            ),
+            is_private=bool(agent_route.is_private),
+        )
         self._set_orb_state("acting", detail=agent_route.model)
         agent_vc = getattr(self._chat_workspace, "voice_controls", None)
         agent_tts_fn = getattr(agent_vc, "is_tts_enabled", None)
