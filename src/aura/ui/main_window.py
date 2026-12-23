@@ -801,7 +801,11 @@ class MainWindow(QMainWindow):
         main_col_layout.addWidget(self._notification_banner)
 
         self._model_bar = ModelSelectorBar()
+        import threading as _ollama_threading
+
         self._active_ollama_model: str | None = None
+        self._ollama_switch_seq: int = 0
+        self._ollama_op_lock = _ollama_threading.Lock()
         from PySide6.QtWidgets import QApplication
 
         qt_app = QApplication.instance()
@@ -1517,42 +1521,136 @@ class MainWindow(QMainWindow):
             on_failed=self._show_error,
         )
 
-    def _warmup_default_ollama_model(self, model_id: str = "gemma3:4b") -> None:
-        """Set gemma3:4b as default and warm it in the background without blocking UI."""
-        if not self._is_bridge_available():
-            return
-        ai_manager = getattr(self._bridge.application, "ai_manager", None)
-        if ai_manager is not None and hasattr(ai_manager, "set_default_model"):
+    def _resolve_ollama_settings(self) -> tuple[str, float, int | None]:
+        """Resolve local Ollama base URL, read timeout, and optional num_ctx from Settings."""
+        base_url = "http://127.0.0.1:11434"
+        read_timeout = 120.0
+        num_ctx: int | None = None
+        bridge = getattr(self, "_bridge", None)
+        app = getattr(bridge, "application", None)
+        settings = getattr(app, "settings", None)
+        if settings is None and app is not None and hasattr(app, "resolve_service"):
             try:
-                ai_manager.set_default_model("ollama", model_id)
-                if hasattr(ai_manager, "select_model"):
-                    ai_manager.select_model("ollama", model_id)
+                settings = app.resolve_service(Settings)
             except Exception as exc:
                 import logging
 
-                logging.getLogger(__name__).debug("Ollama warmup step skipped: %s", exc)
-        self._active_ollama_model = model_id
+                logging.getLogger(__name__).debug("Using default Ollama settings: %s", exc)
+        if settings is not None:
+            raw_url = str(getattr(settings, "ollama_base_url", "") or "").strip()
+            if raw_url:
+                base_url = raw_url
+            raw_timeout = getattr(settings, "ollama_read_timeout_seconds", None)
+            if raw_timeout is not None:
+                read_timeout = max(5.0, float(raw_timeout))
+            raw_ctx = getattr(settings, "ollama_num_ctx", None)
+            if raw_ctx is not None:
+                num_ctx = int(raw_ctx)
+        return base_url, read_timeout, num_ctx
 
-        async def _warm(_emit: ProgressEmitter) -> None:
-            import json
-            import urllib.request
+    def _run_ollama_switch_and_load(
+        self,
+        *,
+        prev_model: str | None,
+        target_model: str,
+        seq: int,
+    ) -> bool:
+        """Evict non-target models, wait for /api/ps to clear, then preload target as Forever."""
+        import contextlib
+        import logging
 
-            payload = json.dumps(
-                {"model": model_id, "prompt": "", "keep_alive": -1}
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                "http://127.0.0.1:11434/api/generate",
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
+        from aura.routing.reflex_router import (
+            load_ollama_model,
+            switch_ollama_model,
+            wait_for_ollama_eviction,
+        )
+
+        log = logging.getLogger(__name__)
+        lock = getattr(self, "_ollama_op_lock", None)
+        guard = lock if lock is not None else contextlib.nullcontext()
+        base_url, read_timeout, num_ctx = self._resolve_ollama_settings()
+        target = target_model.strip()
+
+        with guard:
+            if getattr(self, "_ollama_switch_seq", seq) != seq:
+                log.debug(
+                    "Skipped superseded Ollama switch seq=%s for %s",
+                    seq,
+                    target or "<cloud>",
+                )
+                return False
+            switch_ollama_model(prev_model, target, base_url=base_url)
+            if not target:
+                return True
+            evicted_clean = wait_for_ollama_eviction(target, base_url=base_url, timeout=5.0)
+            if not evicted_clean:
+                log.warning(
+                    "Previous Ollama model still listed in /api/ps after 5.0s; "
+                    "relying on server limit"
+                )
+            if getattr(self, "_ollama_switch_seq", seq) != seq or getattr(
+                self, "_force_closing", False
+            ):
+                log.debug("Skipped stale/closing Ollama preload seq=%s for %s", seq, target)
+                return False
+            return load_ollama_model(
+                target,
+                base_url=base_url,
+                keep_alive=-1,
+                timeout=read_timeout,
+                num_ctx=num_ctx,
             )
-            try:
-                with urllib.request.urlopen(req, timeout=15.0):
-                    return
-            except Exception:
-                return
 
-        self._bridge.submit(_warm)
+    def _warmup_default_ollama_model(self, model_id: str | None = None) -> None:
+        """Set default Ollama model and preload it as Forever off the GUI and event loop threads."""
+        import asyncio
+        import logging
+        import os
+
+        if not self._is_bridge_available():
+            return
+        target = (
+            model_id
+            or os.environ.get("AURA_OLLAMA_MODEL", "")
+            or "gemma3:4b"
+        ).strip()
+        if not target:
+            return
+        log = logging.getLogger(__name__)
+        ai_manager = getattr(self._bridge.application, "ai_manager", None)
+        if ai_manager is not None and hasattr(ai_manager, "set_default_model"):
+            try:
+                ai_manager.set_default_model("ollama", target)
+                if hasattr(ai_manager, "select_model"):
+                    ai_manager.select_model("ollama", target)
+            except Exception as exc:
+                log.debug("Ollama warmup model selection skipped: %s", exc)
+        self._active_ollama_model = target
+        self._last_auto_selected_model = ("ollama", target)
+        seq = int(getattr(self, "_ollama_switch_seq", 0)) + 1
+        self._ollama_switch_seq = seq
+
+        async def _warm(_emit: ProgressEmitter) -> bool:
+            return await asyncio.to_thread(
+                self._run_ollama_switch_and_load,
+                prev_model=None,
+                target_model=target,
+                seq=seq,
+            )
+
+        self._bridge.submit(
+            _warm,
+            on_succeeded=lambda ok: (
+                log.info("Startup Ollama warmup ready for %s", target)
+                if ok
+                else log.warning("Startup Ollama warmup did not load %s", target)
+            ),
+            on_failed=lambda err: log.warning(
+                "Startup Ollama warmup failed for %s: %s",
+                target,
+                err,
+            ),
+        )
 
     def _unload_ollama_on_exit(self) -> None:
         """Evict loaded Ollama models only when the app exits completely."""
@@ -1645,6 +1743,21 @@ class MainWindow(QMainWindow):
                     else None
                 ),
             )
+            import os as _os
+
+            if (
+                not _os.environ.get("PYTEST_CURRENT_TEST")
+                and getattr(self, "_ollama_switch_seq", 0) == 0
+                and getattr(self, "_last_auto_selected_model", None) is None
+            ):
+                _StudioBadgeTimer.singleShot(
+                    0,
+                    lambda: (
+                        self._warmup_default_ollama_model()
+                        if not self._force_closing and self._is_bridge_available()
+                        else None
+                    ),
+                )
         self.statusBar().showMessage("Ready")
 
     def _sync_prompting_settings(self) -> None:
@@ -1732,12 +1845,25 @@ class MainWindow(QMainWindow):
         prev_ollama = getattr(self, "_active_ollama_model", None)
         next_ollama = model_id if provider_id == "ollama" else None
         self._active_ollama_model = next_ollama
+        seq = int(getattr(self, "_ollama_switch_seq", 0)) + 1
+        self._ollama_switch_seq = seq
 
         async def _select(_emit: ProgressEmitter) -> str:
-            from aura.routing.reflex_router import switch_ollama_model
+            import asyncio
+            import logging
 
-            switch_ollama_model(prev_ollama, next_ollama or "")
-            self._bridge.application.ai_manager.select_model(provider_id, model_id)
+            if getattr(self, "_ollama_switch_seq", seq) == seq:
+                self._bridge.application.ai_manager.select_model(provider_id, model_id)
+            loaded = await asyncio.to_thread(
+                self._run_ollama_switch_and_load,
+                prev_model=prev_ollama,
+                target_model=next_ollama or "",
+                seq=seq,
+            )
+            if next_ollama and not loaded and getattr(self, "_ollama_switch_seq", seq) == seq:
+                logging.getLogger(__name__).warning(
+                    "Ollama preload did not complete for %s", next_ollama
+                )
             return f"{provider_id} / {model_id}"
 
         self._bridge.submit(

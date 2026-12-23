@@ -222,3 +222,168 @@ def test_unload_ollama_on_exit_evicts_outside_pytest(
 
     assert all_timeouts == [2.0, 2.0]
     assert fallback_calls == [("gemma3:4b", 2.0)]
+
+def test_load_ollama_model_posts_forever_payload_and_logs_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[str, dict[str, Any], float]] = []
+
+    def fake_urlopen(req: Any, timeout: float = 120.0) -> io.BytesIO:
+        captured.append((req.full_url, json.loads(req.data.decode("utf-8")), timeout))
+        return _json_response({"done": True})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    assert reflex_router.load_ollama_model("") is False
+    ok = reflex_router.load_ollama_model(
+        "gemma3:4b",
+        base_url="http://127.0.0.1:11434/",
+        keep_alive=-1,
+        timeout=90.0,
+        num_ctx=4096,
+    )
+    assert ok is True
+    assert captured == [
+        (
+            "http://127.0.0.1:11434/api/generate",
+            {
+                "model": "gemma3:4b",
+                "prompt": "",
+                "stream": False,
+                "keep_alive": -1,
+                "options": {"num_ctx": 4096},
+            },
+            90.0,
+        )
+    ]
+
+    def failing_urlopen(req: Any, timeout: float = 120.0) -> io.BytesIO:
+        raise OSError(f"boom: {req.full_url} ({timeout}s)")
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing_urlopen)
+    assert reflex_router.load_ollama_model("gemma3:4b") is False
+
+
+def test_wait_for_ollama_eviction_polls_until_cleared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshots = iter(
+        [
+            ["gemma3:4b"],
+            ["gemma3:4b"],
+            ["qwen2.5-coder:7b"],
+        ]
+    )
+
+    monkeypatch.setattr(
+        reflex_router,
+        "list_loaded_ollama_models",
+        lambda base_url="http://127.0.0.1:11434", timeout=3.0: next(snapshots, []),
+    )
+    assert (
+        reflex_router.wait_for_ollama_eviction(
+            "qwen2.5-coder:7b",
+            timeout=2.0,
+            poll_interval=0.01,
+        )
+        is True
+    )
+
+    monkeypatch.setattr(
+        reflex_router,
+        "list_loaded_ollama_models",
+        lambda base_url="http://127.0.0.1:11434", timeout=3.0: ["gemma3:4b"],
+    )
+    assert (
+        reflex_router.wait_for_ollama_eviction(
+            "qwen2.5-coder:7b",
+            timeout=0.03,
+            poll_interval=0.01,
+        )
+        is False
+    )
+
+
+def test_main_window_switch_and_load_orders_evict_wait_preload_and_skips_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        reflex_router,
+        "switch_ollama_model",
+        lambda prev, target, base_url="http://127.0.0.1:11434": (
+            events.append(f"evict:{prev}->{target}@{base_url}") or target
+        ),
+    )
+    monkeypatch.setattr(
+        reflex_router,
+        "wait_for_ollama_eviction",
+        lambda excluded="", base_url="http://127.0.0.1:11434", timeout=5.0: (
+            events.append(f"wait:{excluded}") or True
+        ),
+    )
+    def _fake_load(
+        model: str,
+        base_url: str = "http://127.0.0.1:11434",
+        keep_alive: int | str = -1,
+        timeout: float = 120.0,
+        num_ctx: int | None = None,
+    ) -> bool:
+        events.append(f"load:{model}:ka={keep_alive}:t={timeout}:ctx={num_ctx}@{base_url}")
+        return True
+
+    monkeypatch.setattr(reflex_router, "load_ollama_model", _fake_load)
+
+    stub = SimpleNamespace(
+        _ollama_op_lock=threading.Lock(),
+        _ollama_switch_seq=1,
+        _force_closing=False,
+        _resolve_ollama_settings=lambda: ("http://127.0.0.1:11434", 75.0, 4096),
+    )
+
+    # Normal Ollama switch: evict -> wait -> preload Forever with num_ctx
+    assert (
+        MainWindow._run_ollama_switch_and_load(
+            stub,  # type: ignore[arg-type]
+            prev_model="gemma3:4b",
+            target_model="qwen2.5-coder:7b",
+            seq=1,
+        )
+        is True
+    )
+    assert events == [
+        "evict:gemma3:4b->qwen2.5-coder:7b@http://127.0.0.1:11434",
+        "wait:qwen2.5-coder:7b",
+        "load:qwen2.5-coder:7b:ka=-1:t=75.0:ctx=4096@http://127.0.0.1:11434",
+    ]
+
+    # Cloud target evicts and skips preload
+    events.clear()
+    stub._ollama_switch_seq = 2
+    assert (
+        MainWindow._run_ollama_switch_and_load(
+            stub,  # type: ignore[arg-type]
+            prev_model="qwen2.5-coder:7b",
+            target_model="",
+            seq=2,
+        )
+        is True
+    )
+    assert events == ["evict:qwen2.5-coder:7b->@http://127.0.0.1:11434"]
+
+    # Stale sequence aborts without touching Ollama
+    events.clear()
+    stub._ollama_switch_seq = 3
+    assert (
+        MainWindow._run_ollama_switch_and_load(
+            stub,  # type: ignore[arg-type]
+            prev_model="qwen2.5-coder:7b",
+            target_model="qwen3-vl:8b-instruct",
+            seq=2,
+        )
+        is False
+    )
+    assert events == []

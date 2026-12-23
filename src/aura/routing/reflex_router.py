@@ -417,3 +417,72 @@ def unload_all_ollama_models(
         if unload_ollama_model(name, base_url=base_url, timeout=timeout):
             unloaded.append(name)
     return unloaded
+
+def wait_for_ollama_eviction(
+    excluded_model: str = "",
+    base_url: str = "http://127.0.0.1:11434",
+    *,
+    timeout: float = 5.0,
+    poll_interval: float = 0.1,
+) -> bool:
+    """Poll /api/ps until no model other than excluded_model remains resident."""
+    import time
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    probe_timeout = min(3.0, max(0.5, timeout if timeout > 0 else 1.0))
+    while True:
+        loaded = list_loaded_ollama_models(base_url=base_url, timeout=probe_timeout)
+        remaining = [name for name in loaded if name != excluded_model]
+        if not remaining:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(max(0.02, poll_interval))
+
+
+def load_ollama_model(
+    model: str,
+    base_url: str = "http://127.0.0.1:11434",
+    *,
+    keep_alive: int | str = -1,
+    timeout: float = 120.0,
+    num_ctx: int | None = None,
+) -> bool:
+    """Preload a local Ollama model into RAM/VRAM with keep_alive=-1 (Forever)."""
+    import json
+    import logging
+    import urllib.request
+
+    log = logging.getLogger(__name__)
+    cleaned = model.strip()
+    if not cleaned:
+        return False
+
+    body: dict[str, object] = {
+        "model": cleaned,
+        "prompt": "",
+        "stream": False,
+        "keep_alive": keep_alive,
+    }
+    if num_ctx is not None:
+        body["options"] = {"num_ctx": int(num_ctx)}
+
+    payload = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            log.info("Preloaded Ollama model %s (keep_alive=%s)", cleaned, keep_alive)
+            return True
+    except Exception as exc:
+        log.warning(
+            "Failed to preload Ollama model %s at %s: %s",
+            cleaned,
+            base_url,
+            exc,
+        )
+        return False
