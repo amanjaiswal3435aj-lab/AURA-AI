@@ -102,6 +102,9 @@ def test_bridge_stop_does_not_clear_thread_or_emit_stopped_when_join_times_out(
     finally:
         release_thread.set()
         blocker_thread.join(timeout=2.0)
+        episodic_store = getattr(app, "_episodic_store", None)
+        if episodic_store is not None:
+            episodic_store.close()
 
 
 @pytest.mark.asyncio
