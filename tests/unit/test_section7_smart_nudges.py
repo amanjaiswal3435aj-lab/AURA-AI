@@ -64,3 +64,23 @@ def test_tracker_persists_nudges_respects_cooldown_snooze_and_completion(tmp_pat
     current = current + timedelta(hours=3)
     tracker.complete_commitment(cmt_id)
     assert tracker.collect_due_nudges(lead_window=timedelta(hours=12)) == []
+
+def test_follow_up_tracker_closes_sqlite_connections_without_resource_warning(
+    tmp_path: Path,
+) -> None:
+    import gc
+    import warnings
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        tracker = FollowUpTracker(tmp_path / "clean_nudges.db", clock=lambda: now)
+        rec = tracker.add_commitment("Send report", now + timedelta(hours=1))
+        tracker.collect_due_nudges(lead_window=timedelta(hours=2))
+        tracker.complete_commitment(rec.commitment_id)
+        del tracker
+        gc.collect()
+
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == []

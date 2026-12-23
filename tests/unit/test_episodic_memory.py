@@ -277,3 +277,27 @@ def test_episodic_store_list_projects_sorted_and_safe_after_close(tmp_path: Path
     assert store.list_projects() == ["aura_ai", "upsc_notes"]
     store.close()
     assert store.list_projects() == []
+
+def test_episodic_store_connects_lazily_without_idle_resource_warning(tmp_path: Path) -> None:
+    import gc
+    import warnings
+
+    db_path = tmp_path / "lazy_episodic.db"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        idle_store = EpisodicStore(db_path)
+        assert idle_store.list_projects() == []
+        assert idle_store.recent_briefs("aura") == []
+        assert not db_path.exists()
+        del idle_store
+        gc.collect()
+
+    assert [w for w in caught if issubclass(w.category, ResourceWarning)] == []
+
+    active_store = EpisodicStore(db_path)
+    try:
+        active_store.append_brief("aura", "Lazy write initializes schema")
+        assert db_path.exists()
+        assert active_store.list_projects() == ["aura"]
+    finally:
+        active_store.close()

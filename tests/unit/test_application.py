@@ -233,25 +233,28 @@ async def test_application_bootstrap_reports_shutdown_failure(
 
     application.register_component(FailingStopComponent())
 
-    with caplog.at_level(logging.ERROR, logger=logger.name):
-        exit_code = await _run_application(application, logger)
+    try:
+        with caplog.at_level(logging.ERROR, logger=logger.name):
+            exit_code = await _run_application(application, logger)
 
-    assert exit_code == 1
-    assert application.state is LifecycleState.FAILED
+        assert exit_code == 1
+        assert application.state is LifecycleState.FAILED
 
-    pending_names = application._lifecycle.pending_cleanup_component_names
+        pending_names = application._lifecycle.pending_cleanup_component_names
 
-    # A failed component must remain pending together with its dependencies.
-    assert len(pending_names) > 1
-    assert "event_bus" in pending_names
-    assert pending_names[-1] == "database"
+        # A failed component must remain pending together with its dependencies.
+        assert len(pending_names) > 1
+        assert "event_bus" in pending_names
+        assert pending_names[-1] == "database"
 
-    assert events == [
-        "database.start",
-        "database.stop",
-    ]
+        assert events == [
+            "database.start",
+            "database.stop",
+        ]
 
-    assert "AURA shutdown failed" in caplog.text
+        assert "AURA shutdown failed" in caplog.text
+    finally:
+        await application.database_manager.stop()
 
 
 def test_application_registers_core_services(

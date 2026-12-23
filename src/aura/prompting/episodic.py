@@ -44,14 +44,24 @@ class EpisodicBrief:
 class EpisodicStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._init_schema()
+        self._conn: sqlite3.Connection | None = None
 
-    def _init_schema(self) -> None:
-        self._conn.execute(
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            try:
+                self._init_schema(conn)
+            except Exception:
+                conn.close()
+                raise
+            self._conn = conn
+        return self._conn
+
+    def _init_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS episodic_briefs (
                 episode_id TEXT PRIMARY KEY,
@@ -62,11 +72,11 @@ class EpisodicStore:
             )
             """
         )
-        self._conn.execute(
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_epi_proj_time "
             "ON episodic_briefs(project_id, created_at DESC)"
         )
-        self._conn.commit()
+        conn.commit()
 
     def append_brief(
         self,
@@ -84,7 +94,8 @@ class EpisodicStore:
         with self._lock:
             if self._closed:
                 raise RuntimeError("EpisodicStore is closed.")
-            self._conn.execute(
+            conn = self._ensure_conn()
+            conn.execute(
                 "INSERT INTO episodic_briefs VALUES (?, ?, ?, ?, ?)",
                 (
                     brief.episode_id,
@@ -94,14 +105,17 @@ class EpisodicStore:
                     brief.created_at,
                 ),
             )
-            self._conn.commit()
+            conn.commit()
         return brief
 
     def recent_briefs(self, project_id: str, limit: int = 2) -> list[EpisodicBrief]:
         with self._lock:
             if self._closed:
                 return []
-            rows = self._conn.execute(
+            if self._conn is None and not self._db_path.exists():
+                return []
+            conn = self._ensure_conn()
+            rows = conn.execute(
                 "SELECT episode_id, project_id, summary, open_items_json, created_at "
                 "FROM episodic_briefs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
                 (project_id, limit),
@@ -122,7 +136,10 @@ class EpisodicStore:
         with self._lock:
             if self._closed:
                 return []
-            rows = self._conn.execute(
+            if self._conn is None and not self._db_path.exists():
+                return []
+            conn = self._ensure_conn()
+            rows = conn.execute(
                 "SELECT DISTINCT project_id FROM episodic_briefs ORDER BY project_id ASC"
             ).fetchall()
         return [str(r[0]) for r in rows if r[0]]
@@ -155,4 +172,6 @@ class EpisodicStore:
             if self._closed:
                 return
             self._closed = True
-            self._conn.close()
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
