@@ -519,10 +519,8 @@ class SystemPromptManager:
         parts: list[str] = [active.content]
         applied_fragment_ids: list[str] = []
 
-        if response_mode is not None:
-            directive = _RESPONSE_MODE_DIRECTIVES[response_mode]
-            parts.append(f"## ACTIVE RESPONSE MODE\n{directive}")
-
+        # Keep static fragments and model formatting adapter before the turn-varying
+        # response mode so local Ollama KV-cache prefixes stay stable across turns.
         combined_fragments: dict[str, PromptFragment] = {
             item.fragment_id: item for item in self._fragments.values() if item.enabled
         }
@@ -551,6 +549,10 @@ class SystemPromptManager:
                     f"## MODEL FORMATTING ADAPTER ({adapter.adapter_id})\n" + "\n".join(hints)
                 )
                 applied_adapter_id = adapter.adapter_id
+
+        if response_mode is not None:
+            directive = _RESPONSE_MODE_DIRECTIVES[response_mode]
+            parts.append(f"## ACTIVE RESPONSE MODE\n{directive}")
 
         system_text = "\n\n".join(parts)
         return AssembledSystemPrompt(

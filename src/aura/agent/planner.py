@@ -1710,7 +1710,11 @@ class PlanningEngine:
                         Message(role=MessageRole.USER, content=user_msg),
                     ),
                     response_model=_StructuredPlanProposal,
-                    parameters=GenerationParameters(temperature=0.0, max_tokens=320),
+                    parameters=GenerationParameters(
+                        temperature=0.0,
+                        max_tokens=320,
+                        think=False,
+                    ),
                 ),
                 provider_id=resolved_provider,
             )

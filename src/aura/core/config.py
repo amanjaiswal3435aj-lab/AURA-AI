@@ -102,6 +102,7 @@ class Settings(BaseSettings):
     agent_react_max_history_steps: int = Field(default=6, ge=1, le=20)
     agent_react_max_tool_catalog: int = Field(default=12, ge=4, le=60)
     agent_react_max_observation_chars: int = Field(default=1200, ge=200, le=8000)
+    agent_react_auto_finish_single_tool: bool = True
 
     browser_allowed_domains: Annotated[frozenset[str], NoDecode] = frozenset()
     browser_blocked_domains: Annotated[frozenset[str], NoDecode] = frozenset()
@@ -451,6 +452,7 @@ class Settings(BaseSettings):
             react_max_history_steps=self.agent_react_max_history_steps,
             react_max_tool_catalog=self.agent_react_max_tool_catalog,
             react_max_observation_chars=self.agent_react_max_observation_chars,
+            react_auto_finish_single_tool=self.agent_react_auto_finish_single_tool,
         )
 
     def to_workflow_config(self) -> Any:

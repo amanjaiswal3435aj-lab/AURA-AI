@@ -15,8 +15,19 @@ from aura.conversation.context import (
 )
 from aura.conversation.contracts import ConversationMessage
 from aura.prompting.context_builder import BuiltContextBundle, ContextSection, RequestDomain
-from aura.prompting.contracts import ResponseMode
+from aura.prompting.contracts import ContextBlockKind, ResponseMode
 from aura.prompting.exceptions import ContextBudgetError
+
+_KV_STABILITY_ORDER: dict[ContextBlockKind, int] = {
+    ContextBlockKind.USER_PROFILE: 1,
+    ContextBlockKind.PROJECT_CONTEXT: 2,
+    ContextBlockKind.SESSION_SUMMARY: 3,
+    ContextBlockKind.RETRIEVED_MEMORY: 4,
+    ContextBlockKind.AVAILABLE_TOOLS: 5,
+    ContextBlockKind.SYSTEM_INSTRUCTIONS: 6,
+    ContextBlockKind.EXTERNAL_CONTENT: 7,
+    ContextBlockKind.TOOL_RESULT: 8,
+}
 
 
 class ModelContextBudget(BaseModel):
@@ -199,18 +210,28 @@ class PromptOptimizer:
         included_sections: list[str] = [sec.section_id for sec in critical]
         dropped_sections: list[str] = []
 
-        # 3. Greedily pack optional sections by priority (4 -> 8).
-        included_data_blocks: list[str] = []
+        # 3. Greedily pack optional sections by priority (4 -> 8), then render
+        # stable blocks before volatile per-turn blocks to maximize KV-cache reuse.
+        selected_optional: list[ContextSection] = []
         data_overhead = 4
         for sec in optional:
             sec_tokens = max(1, self._estimator(sec.content)) + 2
-            extra_cost = sec_tokens + (data_overhead if not included_data_blocks else 0)
+            extra_cost = sec_tokens + (data_overhead if not selected_optional else 0)
             if used_tokens + extra_cost <= available:
-                included_data_blocks.append(sec.content)
+                selected_optional.append(sec)
                 included_sections.append(sec.section_id)
                 used_tokens += extra_cost
             else:
                 dropped_sections.append(sec.section_id)
+
+        selected_optional.sort(
+            key=lambda sec: (
+                _KV_STABILITY_ORDER.get(sec.kind, 9),
+                sec.priority,
+                sec.section_id,
+            )
+        )
+        included_data_blocks = [sec.content for sec in selected_optional]
 
         # 4. Pack recent conversation history (newest first), skipping summarized turns.
         eligible_history = [

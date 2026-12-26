@@ -146,6 +146,7 @@ class AgentEngineConfig(BaseModel):
     react_max_tool_catalog: int = Field(default=12, ge=4, le=60)
     react_max_observation_chars: int = Field(default=1200, ge=200, le=8000)
     react_max_consecutive_failures: int = Field(default=3, ge=1, le=10)
+    react_auto_finish_single_tool: bool = True
 
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,59 @@ _CORE_VIRTUAL_HUMAN_TOOLS: tuple[str, ...] = (
     "control_media_playback",
     "multimodal_analyze_screenshot",
 )
+
+
+_REACT_MULTI_STEP_CUE_RE = re.compile(
+    r"\b(?:and|then|after|before|next|also|verify|confirm|recover|retry|compare|summarize)\b|;",
+    re.IGNORECASE,
+)
+
+_REACT_PRECURSOR_TOOLS: frozenset[str] = frozenset(
+    {
+        "browser_inspect_page",
+        "browser_extract_text",
+        "inspect_window_ui",
+        "search_files",
+        "read_clipboard",
+        "list_windows",
+        "discover_installed_apps",
+    }
+)
+
+
+def _can_auto_finish_react_single_tool(
+    goal: TaskGoal,
+    tool_name: str,
+    result: ToolExecutionResult,
+    gaps: Sequence[str],
+) -> bool:
+    """Return True when a clean single-step ReAct tool call can skip the extra finish LLM turn."""
+    if result.status is not ToolExecutionStatus.SUCCEEDED:
+        return False
+    if result.truncated or gaps:
+        return False
+    if goal.needs_summarization:
+        return False
+    if tool_name in _REACT_PRECURSOR_TOOLS:
+        return False
+    if _REACT_MULTI_STEP_CUE_RE.search(goal.raw_request):
+        return False
+    return True
+
+
+def _extend_stable_react_shortlist(
+    shortlist: list[Any],
+    specs_by_name: dict[str, Any],
+    tool_name: str,
+    max_items: int,
+) -> list[Any]:
+    """Keep earlier shortlist order immutable for KV-cache reuse while ensuring tool visibility."""
+    if any(getattr(s, "name", None) == tool_name for s in shortlist):
+        return shortlist
+    spec = specs_by_name.get(tool_name)
+    if spec is None or len(shortlist) >= max_items:
+        return shortlist
+    return [*shortlist, spec]
 
 
 def _tokenize_query(text: str) -> set[str]:
@@ -1482,14 +1536,16 @@ class AgentEngine:
         else:
             history_parts.append("(No actions executed yet. Start by observing or acting.)")
 
+        # Place static goal + stable tool catalog + append-only observations first,
+        # and move changing step counters to the tail so Ollama reuses the KV prefix.
         user_prompt = (
             f"User goal: {goal.raw_request}\n"
-            f"Step: {step_index} | Remaining steps: {remaining_steps} | "
-            f"Remaining tool calls: {remaining_tool_calls}\n"
             f"Available tools:\n{catalog_text}\n\n"
             "Recent observations:\n"
             + "\n".join(history_parts)
-            + "\n\nDecide the next single action or finish."
+            + f"\n\nStep: {step_index} | Remaining steps: {remaining_steps} | "
+            f"Remaining tool calls: {remaining_tool_calls}\n"
+            "Decide the next single action or finish."
         )
 
         try:
@@ -1501,7 +1557,11 @@ class AgentEngine:
                         Message(role=MessageRole.USER, content=user_prompt),
                     ),
                     response_model=_ReactNextAction,
-                    parameters=GenerationParameters(temperature=0.0, max_tokens=256),
+                    parameters=GenerationParameters(
+                        temperature=0.0,
+                        max_tokens=256,
+                        think=False,
+                    ),
                 ),
                 provider_id=resolved_provider,
             )
@@ -1552,6 +1612,13 @@ class AgentEngine:
         finished_explicitly = False
         synthesis_text = ""
 
+        stable_shortlist = _select_react_tools(
+            goal.raw_request,
+            specs,
+            recent_tool_names=(),
+            limit=self._config.react_max_tool_catalog,
+        )
+
         try:
             async with asyncio.timeout(self._limits.max_task_duration_seconds):
                 for step_num in range(1, max_steps + 1):
@@ -1571,12 +1638,7 @@ class AgentEngine:
                         on_progress,
                     )
 
-                    shortlist = _select_react_tools(
-                        goal.raw_request,
-                        specs,
-                        recent_tool_names=recent_tool_names,
-                        limit=self._config.react_max_tool_catalog,
-                    )
+                    shortlist = stable_shortlist
                     proposal = await self._propose_react_action(
                         goal=goal,
                         shortlist=shortlist,
@@ -1709,6 +1771,12 @@ class AgentEngine:
                     )
                     all_tool_results.append(result)
                     recent_tool_names.append(resolved_name)
+                    stable_shortlist = _extend_stable_react_shortlist(
+                        stable_shortlist,
+                        spec_by_name,
+                        resolved_name,
+                        self._config.react_max_tool_catalog,
+                    )
                     observations.append(
                         _format_react_observation(
                             step_id,
@@ -1760,6 +1828,52 @@ class AgentEngine:
                             completed_at=datetime.now(UTC),
                         )
                     )
+
+                    if (
+                        self._config.react_auto_finish_single_tool
+                        and step_num == 1
+                        and tool_calls_used == 1
+                        and _can_auto_finish_react_single_tool(
+                            goal,
+                            resolved_name,
+                            result,
+                            gaps,
+                        )
+                    ):
+                        finished_explicitly = True
+                        direct_summary = _format_direct_tool_response(result)
+                        if not direct_summary and isinstance(result.output, dict):
+                            raw_msg = result.output.get("summary") or result.output.get("message")
+                            if isinstance(raw_msg, str) and raw_msg.strip():
+                                direct_summary = raw_msg.strip()
+                        synthesis_text = direct_summary or self._build_deterministic_report(
+                            goal=goal,
+                            step_records=step_records,
+                            all_tool_results=all_tool_results,
+                            sources=_extract_sources(all_tool_results),
+                            gaps=gaps,
+                        )
+                        finish_id = f"react-{step_num + 1}"
+                        executed_plan_steps.append(
+                            PlanStep(
+                                step_id=finish_id,
+                                description="Auto-finished single-step tool execution.",
+                                kind=PlanStepKind.SYNTHESIZE,
+                                depends_on=(step_id,),
+                            )
+                        )
+                        step_records.append(
+                            StepExecutionRecord(
+                                step_id=finish_id,
+                                description="Auto-finished single-step tool execution.",
+                                kind=PlanStepKind.SYNTHESIZE,
+                                status=StepStatus.SUCCEEDED,
+                                note="Bypassed extra ReAct finish LLM turn on clean single tool.",
+                                started_at=datetime.now(UTC),
+                                completed_at=datetime.now(UTC),
+                            )
+                        )
+                        break
 
                     if consecutive_failures >= self._config.react_max_consecutive_failures:
                         gaps.append(
