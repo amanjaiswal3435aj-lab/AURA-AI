@@ -33,6 +33,7 @@ from aura.integrations.service import ExternalIntegrationManager
 
 
 class IntegrationsView(QWidget):
+    extension_revoked = Signal(str)
     """UI widget for connecting, inspecting permissions/audits, and revoking integrations."""
 
     connect_requested = Signal(str, str, str, str)
@@ -355,3 +356,4 @@ class IntegrationsView(QWidget):
             audit_logger=getattr(self, "_audit_logger", None),
         )
         self.refresh_external_extensions()
+        self.extension_revoked.emit(source_id)

@@ -31,6 +31,8 @@ def test_integrations_view_one_click_revoke() -> None:
     registry.register(OFFICIAL_MCP_MANIFESTS["context7_mcp"])
 
     view = IntegrationsView()
+    revoked_signals: list[str] = []
+    view.extension_revoked.connect(revoked_signals.append)
     view.set_external_governance(registry)
 
     table = view.findChild(QTableWidget, "externalExtensionsTable")
@@ -51,3 +53,4 @@ def test_integrations_view_one_click_revoke() -> None:
     assert refreshed_btn is not None
     assert not refreshed_btn.isEnabled()
     assert refreshed_btn.text() == "Revoked"
+    assert revoked_signals == ["github_mcp"]
