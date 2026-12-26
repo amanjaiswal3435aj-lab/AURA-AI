@@ -846,3 +846,13 @@ async def extract_document(
     if extractor is None:
         raise KnowledgeExtractionError(f"Unsupported document format: {format_kind}")
     return await asyncio.to_thread(extractor, path)
+
+
+def _try_markitdown_extract(file_path: Path) -> str | None:
+    """Optional base MarkItDown extraction with automatic fallback to existing logic."""
+    try:
+        from aura.knowledge.markitdown_extractor import extract_markdown_with_markitdown
+    except ImportError:
+        return None
+    extracted = extract_markdown_with_markitdown(file_path)
+    return extracted.markdown if extracted is not None else None
