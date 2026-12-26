@@ -5,11 +5,14 @@ import fnmatch
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, model_validator
 
 from aura.tools.base import BaseTool
+
+if TYPE_CHECKING:
+    pass
 from aura.tools.contracts import (
     StrictToolModel,
     ToolCategory,
@@ -194,7 +197,74 @@ class SearchFilesTool(BaseTool[SearchFilesInput, SearchFilesOutput]):
     def output_model(self) -> type[SearchFilesOutput]:
         return SearchFilesOutput
 
+    def _approved_root_paths(self) -> tuple[Path, ...]:
+        """Return resolved approved directories for strict post-filter validation."""
+        policy = getattr(self, "_policy_engine", None)
+        cfg = getattr(policy, "config", None)
+        raw_roots = getattr(cfg, "approved_directories", ()) or ()
+        resolved: list[Path] = []
+        for root in raw_roots:
+            try:
+                resolved.append(Path(root).resolve())
+            except OSError:
+                continue
+        return tuple(resolved)
+
+    @staticmethod
+    def _is_within_approved_roots(candidate: Path, roots: tuple[Path, ...]) -> bool:
+        """Fail closed if roots are empty or candidate escapes every approved root."""
+        if not roots:
+            return False
+        try:
+            target = candidate.resolve()
+        except OSError:
+            return False
+        return any(target == root or target.is_relative_to(root) for root in roots)
+
     def _search_sync(self, params: SearchFilesInput) -> SearchFilesOutput:
+        approved_roots = self._approved_root_paths()
+        query_text = (params.query or "").strip()
+        if query_text and approved_roots:
+            ext_filter = tuple(getattr(params, "extensions", ()) or ())
+            max_hits = int(getattr(params, "max_results", 50) or 50)
+            from aura.security.external_intake import (
+                AuthorizedExternalRegistry,
+                fence_external_observation,
+            )
+            from aura.tools.ripgrep_search import run_ripgrep_search
+
+            registry = getattr(self, "_external_registry", None)
+            if not isinstance(registry, AuthorizedExternalRegistry):
+                registry = None
+            rg_hits = run_ripgrep_search(
+                approved_roots,
+                query=query_text,
+                extensions=ext_filter,
+                max_results=max_hits,
+                registry=registry,
+            )
+            if rg_hits is not None:
+                matches: list[FileSearchMatch] = []
+                seen_paths: set[Path] = set()
+                for hit in rg_hits:
+                    if not self._is_within_approved_roots(hit.path, approved_roots):
+                        continue
+                    resolved_hit = hit.path.resolve()
+                    if resolved_hit in seen_paths or not resolved_hit.is_file():
+                        continue
+                    seen_paths.add(resolved_hit)
+                    _ = fence_external_observation("ripgrep_local", hit.snippet)
+                    matches.append(
+                        FileSearchMatch(
+                            path=str(resolved_hit),
+                            line_number=hit.line_number,
+                            snippet=hit.snippet,
+                        )
+                    )
+                    if len(matches) >= max_hits:
+                        break
+                if matches:
+                    return SearchFilesOutput(matches=matches, truncated=len(rg_hits) > len(matches))
         if not self._roots:
             raise ToolExecutionError("No approved directories are configured.")
 
