@@ -25,7 +25,7 @@ from aura.agent.planner import (
     PlanStepKind,
     TaskGoal,
     TaskInterpreter,
-    _is_direct_website_open,
+    _is_deterministic_fast_path,
 )
 from aura.agent.policy import (
     SENSITIVE_LOCAL_DATA_TOOLS,
@@ -137,12 +137,13 @@ class AgentEngineConfig(BaseModel):
 
     use_llm_planner: bool = False
     use_llm_synthesis: bool = True
+    fast_synthesis_for_direct_tools: bool = True
     synthesis_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
     synthesis_max_tokens: int = Field(default=512, ge=64, le=4096)
     max_tracked_tasks: int = Field(default=100, ge=10, le=1000)
     use_react_loop: bool = False
     react_max_history_steps: int = Field(default=6, ge=1, le=20)
-    react_max_tool_catalog: int = Field(default=24, ge=4, le=60)
+    react_max_tool_catalog: int = Field(default=12, ge=4, le=60)
     react_max_observation_chars: int = Field(default=1200, ge=200, le=8000)
     react_max_consecutive_failures: int = Field(default=3, ge=1, le=10)
 
@@ -269,8 +270,8 @@ def _format_compact_tool_catalog(specs: Sequence[Any]) -> str:
             req_tag = "*" if pname in required else ""
             params.append(f"{pname}{req_tag}:{ptype}")
         desc = str(getattr(spec, "description", "") or "").strip()
-        if len(desc) > 105:
-            desc = desc[:102].rstrip() + "..."
+        if len(desc) > 80:
+            desc = desc[:77].rstrip() + "..."
         sig = ", ".join(params)
         lines.append(f"- {spec.name}({sig}): {desc}")
     return "\n".join(lines)
@@ -299,6 +300,286 @@ def _format_react_observation(
     if len(raw) > max_chars:
         raw = raw[: max(120, max_chars - 15)] + "...[truncated]"
     return f"<untrusted_observation>{raw}</untrusted_observation>"
+
+
+def _format_direct_tool_response(result: ToolExecutionResult) -> str | None:
+    """Return a concise, natural human-readable summary for single direct tool outputs."""
+    out = result.output if isinstance(result.output, dict) else {}
+    tool = result.tool_name
+
+    if tool == "get_battery_status":
+        if not out.get("present", True):
+            return str(out.get("note") or "No battery was detected on this system.")
+        pct = out.get("percent")
+        plugged = out.get("power_plugged")
+        secs = out.get("seconds_left")
+        pct_str = f"{pct:.0f}%" if isinstance(pct, (int, float)) else "unknown"
+        power_str = (
+            "plugged in"
+            if plugged is True
+            else ("on battery" if plugged is False else "power state unknown")
+        )
+        rem_str = ""
+        if plugged is False and isinstance(secs, (int, float)) and secs > 0:
+            hours, rem = divmod(int(secs) // 60, 60)
+            rem_str = f", ~{hours}h {rem}m remaining" if hours else f", ~{rem}m remaining"
+        return f"Battery is at {pct_str} ({power_str}{rem_str})."
+
+    if tool == "get_resource_usage":
+        cpu = out.get("cpu_percent")
+        mem_pct = out.get("memory_percent")
+        mem_used = out.get("memory_used_bytes")
+        mem_total = out.get("memory_total_bytes")
+        parts: list[str] = []
+        if isinstance(cpu, (int, float)):
+            parts.append(f"CPU: {cpu:.1f}%")
+        if isinstance(mem_pct, (int, float)):
+            if (
+                isinstance(mem_used, (int, float))
+                and isinstance(mem_total, (int, float))
+                and mem_total > 0
+            ):
+                used_gb = mem_used / (1024**3)
+                total_gb = mem_total / (1024**3)
+                parts.append(f"RAM: {mem_pct:.1f}% ({used_gb:.1f}/{total_gb:.1f} GB)")
+            else:
+                parts.append(f"RAM: {mem_pct:.1f}%")
+        if parts:
+            return " | ".join(parts) + "."
+
+    if tool == "get_system_info":
+        os_name = out.get("os_name") or "OS"
+        os_rel = out.get("os_release") or ""
+        host = out.get("hostname") or ""
+        logical = out.get("cpu_logical_cores")
+        header = f"{os_name} {os_rel}".strip()
+        extra = [f"Host: {host}"] if host else []
+        if logical:
+            extra.append(f"CPU cores: {logical}")
+        suffix = f" ({', '.join(extra)})" if extra else ""
+        return f"System info: {header}{suffix}."
+
+    if tool == "get_disk_usage":
+        disks = out.get("disks")
+        if isinstance(disks, list) and disks:
+            items: list[str] = []
+            for d in disks[:6]:
+                if not isinstance(d, dict):
+                    continue
+                mp = d.get("mount_point") or d.get("mountpoint") or d.get("device") or "Drive"
+                free_b = d.get("free_bytes")
+                total_b = d.get("total_bytes")
+                pct = (
+                    d.get("percent_used")
+                    if d.get("percent_used") is not None
+                    else d.get("percent")
+                )
+                if (
+                    isinstance(free_b, (int, float))
+                    and isinstance(total_b, (int, float))
+                    and total_b > 0
+                ):
+                    free_gb = free_b / (1024**3)
+                    total_gb = total_b / (1024**3)
+                    pct_part = f" ({pct:.0f}% used)" if isinstance(pct, (int, float)) else ""
+                    items.append(f"{mp} {free_gb:.1f}/{total_gb:.1f} GB free{pct_part}")
+            if items:
+                return "Disk usage: " + "; ".join(items) + "."
+
+    if tool == "get_network_status":
+        active = out.get("active_interface_count", 0)
+        ifaces = out.get("interfaces") or []
+        ips: list[str] = []
+        for iface in ifaces:
+            if not isinstance(iface, dict) or not iface.get("is_up"):
+                continue
+            v4_list = iface.get("ipv4_addresses")
+            first_v4 = (
+                v4_list[0]
+                if isinstance(v4_list, list) and v4_list
+                else iface.get("ipv4")
+            )
+            if first_v4:
+                ips.append(f"{iface.get('name')}: {first_v4}")
+        detail = f" ({', '.join(ips[:4])})" if ips else ""
+        return f"Network status: {active} active interface(s){detail}."
+
+    if tool in {"get_system_volume", "set_system_volume"}:
+        vol = out.get("volume_percent")
+        muted = out.get("muted")
+        if isinstance(vol, (int, float)):
+            state = "muted" if muted else "unmuted"
+            verb = "Volume set to" if tool == "set_system_volume" else "Current volume is"
+            return f"{verb} {int(vol)}% ({state})."
+
+    if tool in {"get_screen_brightness", "set_screen_brightness"}:
+        bright = out.get("brightness_percent")
+        if isinstance(bright, (int, float)):
+            verb = (
+                "Screen brightness set to"
+                if tool == "set_screen_brightness"
+                else "Current screen brightness is"
+            )
+            return f"{verb} {int(bright)}%."
+
+    if tool in {"get_night_light_status", "set_night_light"}:
+        enabled = out.get("enabled")
+        strength = out.get("strength_percent")
+        if enabled is not None:
+            state = "ON" if enabled else "OFF"
+            extra = f" ({int(strength)}% warmth)" if isinstance(strength, (int, float)) else ""
+            return f"Night Light is {state}{extra}."
+
+    if tool == "launch_application":
+        app_name = out.get("app_name") or "application"
+        pid = out.get("pid")
+        pid_part = f" (PID {pid})" if isinstance(pid, int) and pid > 0 else ""
+        return f"Opened {app_name}{pid_part}."
+
+    if tool == "browser_open_tab":
+        url = out.get("url") or out.get("final_url") or ""
+        return f"Opened browser tab: {url}." if url else "Opened browser tab."
+
+    if tool == "control_media_playback":
+        action = out.get("action") or "media action"
+        return f"Executed media control: {action}."
+
+    if tool == "list_windows":
+        windows = out.get("windows")
+        if isinstance(windows, list):
+            titles = [
+                str(w.get("title") or "").strip()
+                for w in windows
+                if isinstance(w, dict) and str(w.get("title") or "").strip()
+            ]
+            preview = "; ".join(titles[:8])
+            more = f" (+{len(titles) - 8} more)" if len(titles) > 8 else ""
+            return (
+                f"Found {len(windows)} open window(s): {preview}{more}."
+                if preview
+                else f"Found {len(windows)} open window(s)."
+            )
+
+    if tool == "list_power_plans":
+        active_plan = out.get("active_plan_name") or "Unknown"
+        plans = out.get("plans") or []
+        return f"Active power plan: {active_plan} ({len(plans)} plan(s) available)."
+
+    if tool == "set_power_plan":
+        name = out.get("name") or "requested plan"
+        return f"Switched active power plan to {name}."
+
+    if tool == "system_power_action":
+        msg = str(out.get("message") or "").strip()
+        return msg or f"Power action '{out.get('action', 'done')}' executed."
+
+    if tool == "knowledge_status":
+        docs = out.get("document_count", 0)
+        chunks = out.get("chunk_count", 0)
+        return f"Knowledge base status: {docs} indexed document(s), {chunks} chunk(s)."
+
+    if tool == "proactive_list_tasks":
+        data = out.get("data") if isinstance(out.get("data"), dict) else out
+        tasks = data.get("tasks")
+        if isinstance(tasks, list):
+            if not tasks:
+                return "You have no scheduled reminders or proactive tasks."
+            names = [
+                str(t.get("title") or t.get("name") or "task")
+                for t in tasks[:6]
+                if isinstance(t, dict)
+            ]
+            return f"Scheduled tasks ({len(tasks)}): " + "; ".join(names) + "."
+
+    if tool == "proactive_list_notifications":
+        data = out.get("data") if isinstance(out.get("data"), dict) else out
+        notifs = data.get("notifications")
+        if isinstance(notifs, list):
+            if not notifs:
+                return "You have no proactive notifications."
+            titles = [
+                str(n.get("title") or n.get("message") or "notification")
+                for n in notifs[:6]
+                if isinstance(n, dict)
+            ]
+            return f"Notifications ({len(notifs)}): " + "; ".join(titles) + "."
+
+    if tool == "list_wireless_status":
+        wifi = out.get("wifi_state") or "unknown"
+        bt = out.get("bluetooth_state") or "unknown"
+        ap = "ON" if out.get("airplane_mode") else "OFF"
+        return f"Wireless status: Wi-Fi={wifi}, Bluetooth={bt}, Airplane Mode={ap}."
+
+    if tool == "set_wireless_radio":
+        radio = out.get("radio") or "radio"
+        state = "ON" if out.get("enabled") else "OFF"
+        return f"Set {radio} to {state}."
+
+    if tool == "list_audio_devices":
+        devices = out.get("devices")
+        if isinstance(devices, list):
+            names = [
+                str(d.get("name") or "device")
+                for d in devices[:6]
+                if isinstance(d, dict)
+            ]
+            detail = f": {'; '.join(names)}" if names else ""
+            return f"Found {len(devices)} audio device(s){detail}."
+
+    if tool == "find_unresponsive_processes":
+        procs = out.get("processes")
+        if isinstance(procs, list):
+            if not procs:
+                return "No unresponsive or frozen applications detected."
+            names = [
+                str(p.get("name") or "process")
+                for p in procs[:6]
+                if isinstance(p, dict)
+            ]
+            return (
+                f"Found {len(procs)} unresponsive process(es): "
+                + ", ".join(names)
+                + "."
+            )
+
+    if tool == "git_inspect_repo":
+        branch = out.get("branch") or "HEAD"
+        clean = out.get("is_clean")
+        staged = len(out.get("staged_files") or ())
+        unstaged = len(out.get("unstaged_files") or ())
+        untracked = len(out.get("untracked_files") or ())
+        if clean:
+            return f"Git branch '{branch}' is clean."
+        return (
+            f"Git branch '{branch}': {staged} staged, "
+            f"{unstaged} unstaged, {untracked} untracked."
+        )
+
+    summary = out.get("summary")
+    if isinstance(summary, str) and summary.strip():
+        return summary.strip()
+
+    return None
+
+
+def _is_direct_fast_synthesis_eligible(
+    goal: TaskGoal,
+    all_tool_results: list[ToolExecutionResult],
+    gaps: list[str],
+) -> bool:
+    """Return True when a single succeeded direct tool can bypass LLM synthesis safely."""
+    if goal.task_kind is not AgentTaskKind.TOOL_ACTION:
+        return False
+    if goal.needs_summarization:
+        return False
+    if gaps or len(all_tool_results) != 1:
+        return False
+    res = all_tool_results[0]
+    if res.status is not ToolExecutionStatus.SUCCEEDED:
+        return False
+    if res.tool_name == "read_clipboard":
+        return False
+    return True
 
 
 _SYNTHESIS_SYSTEM_PROMPT = (
@@ -551,6 +832,21 @@ class AgentEngine:
         model_id: str | None,
     ) -> str:
         """Produce a grounded response citing verified outputs and explicit gaps."""
+        if (
+            self._config.fast_synthesis_for_direct_tools
+            and _is_direct_fast_synthesis_eligible(goal, all_tool_results, gaps)
+        ):
+            direct_text = _format_direct_tool_response(all_tool_results[0])
+            if direct_text:
+                return direct_text
+            return self._build_deterministic_report(
+                goal=goal,
+                step_records=step_records,
+                all_tool_results=all_tool_results,
+                sources=sources,
+                gaps=gaps,
+            )
+
         can_use_llm = (
             use_llm_synthesis
             and self._ai_manager is not None
@@ -686,6 +982,9 @@ class AgentEngine:
         """Interpret, plan, execute tools under policy, and return a verified report."""
         resolved_task_id = task_id or uuid4()
         started_monotonic = time.monotonic()
+        plan_ms = 0
+        tool_ms = 0
+        synth_ms = 0
 
         await self._emit_progress(
             AgentProgressEvent(
@@ -738,7 +1037,7 @@ class AgentEngine:
                 react_mode
                 and self._ai_manager is not None
                 and specs
-                and not _is_direct_website_open(goal)
+                and not _is_deterministic_fast_path(goal, specs)
             ):
                 synth_mode_react = (
                     self._config.use_llm_synthesis
@@ -768,8 +1067,10 @@ class AgentEngine:
                 use_llm=planner_mode,
                 provider_id=provider_id,
                 model_id=model_id,
+                specs=specs,
             )
 
+        plan_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
         total_steps = len(active_plan.steps)
         step_records: list[StepExecutionRecord] = []
         records_by_id: dict[str, StepExecutionRecord] = {}
@@ -951,6 +1252,7 @@ class AgentEngine:
                         continue
 
                     # SYNTHESIZE step
+                    synth_started = time.monotonic()
                     sources = _extract_sources(all_tool_results)
                     synthesis_text = await self._synthesize_response(
                         goal=goal,
@@ -962,6 +1264,7 @@ class AgentEngine:
                         provider_id=provider_id,
                         model_id=model_id,
                     )
+                    synth_ms += max(0, int((time.monotonic() - synth_started) * 1000))
                     rec = StepExecutionRecord(
                         step_id=step.step_id,
                         description=step.description,
@@ -1033,7 +1336,18 @@ class AgentEngine:
         else:
             final_status = AgentTaskStatus.COMPLETED
 
+        tool_ms = sum(max(0, int(r.duration_ms)) for r in all_tool_results)
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+        logger.info(
+            "AgentEngine run completed: status=%s tool_calls=%d total_ms=%d "
+            "plan_ms=%d tool_ms=%d synth_ms=%d",
+            final_status.value,
+            tool_calls_used,
+            duration_ms,
+            plan_ms,
+            tool_ms,
+            synth_ms,
+        )
         await self._emit_progress(
             AgentProgressEvent(
                 task_id=resolved_task_id,
@@ -1187,7 +1501,7 @@ class AgentEngine:
                         Message(role=MessageRole.USER, content=user_prompt),
                     ),
                     response_model=_ReactNextAction,
-                    parameters=GenerationParameters(temperature=0.0, max_tokens=384),
+                    parameters=GenerationParameters(temperature=0.0, max_tokens=256),
                 ),
                 provider_id=resolved_provider,
             )
@@ -1550,7 +1864,15 @@ class AgentEngine:
         else:
             final_status = AgentTaskStatus.COMPLETED
 
+        tool_ms = sum(max(0, int(r.duration_ms)) for r in all_tool_results)
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+        logger.info(
+            "AgentEngine ReAct completed: status=%s tool_calls=%d total_ms=%d tool_ms=%d",
+            final_status.value,
+            tool_calls_used,
+            duration_ms,
+            tool_ms,
+        )
         await self._emit_progress(
             AgentProgressEvent(
                 task_id=task_id,

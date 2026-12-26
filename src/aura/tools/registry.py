@@ -28,6 +28,8 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        self._specs: dict[str, ToolSpec] = {}
+        self._all_specs_cache: tuple[ToolSpec, ...] | None = None
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -59,12 +61,16 @@ class ToolRegistry:
             )
 
         self._tools[metadata.name] = tool
+        self._specs[metadata.name] = build_tool_spec(tool)
+        self._all_specs_cache = None
 
     def unregister(self, tool_name: str) -> None:
         """Remove a registered tool by name."""
         if tool_name not in self._tools:
             raise ToolNotFoundError(tool_name)
         del self._tools[tool_name]
+        self._specs.pop(tool_name, None)
+        self._all_specs_cache = None
 
     def get(self, tool_name: str) -> Tool:
         """Return a registered tool or raise ToolNotFoundError."""
@@ -97,7 +103,15 @@ class ToolRegistry:
         allowed_names: Collection[str] | None = None,
         max_risk: ToolRiskLevel | None = None,
     ) -> tuple[ToolSpec, ...]:
-        """Export planner-facing ToolSpec JSON schemas for registered tools."""
+        """Export cached planner-facing ToolSpec JSON schemas for registered tools."""
+        if allowed_names is None and max_risk is None:
+            if self._all_specs_cache is None:
+                self._all_specs_cache = tuple(
+                    self._specs.get(name) or build_tool_spec(tool)
+                    for name, tool in self._tools.items()
+                )
+            return self._all_specs_cache
+
         allowed_set = set(allowed_names) if allowed_names is not None else None
         max_rank = risk_level_rank(max_risk) if max_risk is not None else None
         specs: list[ToolSpec] = []
@@ -106,7 +120,11 @@ class ToolRegistry:
                 continue
             if max_rank is not None and risk_level_rank(tool.metadata.risk_level) > max_rank:
                 continue
-            specs.append(build_tool_spec(tool))
+            spec = self._specs.get(name)
+            if spec is None:
+                spec = build_tool_spec(tool)
+                self._specs[name] = spec
+            specs.append(spec)
         return tuple(specs)
 
     def validate_arguments(

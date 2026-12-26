@@ -2412,11 +2412,20 @@ class MainWindow(QMainWindow):
             elif probed_online is not None:
                 is_online = bool(probed_online)
             else:
-                base_url = os.environ.get(
-                    "AURA_OPENAI_BASE_URL",
-                    "https://api.groq.com/openai/v1",
-                )
-                is_online = probe_internet(base_url)
+                last_online = getattr(self, "_last_probed_online", None)
+                last_ts = getattr(self, "_last_probed_monotonic", None)
+                if (
+                    isinstance(last_online, bool)
+                    and isinstance(last_ts, (int, float))
+                    and (time.monotonic() - float(last_ts)) <= 15.0
+                ):
+                    is_online = last_online
+                else:
+                    base_url = os.environ.get(
+                        "AURA_OPENAI_BASE_URL",
+                        "https://api.groq.com/openai/v1",
+                    )
+                    is_online = probe_internet(base_url)
 
         self._update_auto_mode_indicator(is_online=is_online)
 
@@ -2602,17 +2611,27 @@ class MainWindow(QMainWindow):
             return None
 
         resolved_mode = getattr(self, "_connectivity_mode", mode)
+        cached_online: bool | None = None
+        last_online = getattr(self, "_last_probed_online", None)
+        last_ts = getattr(self, "_last_probed_monotonic", None)
+        if (
+            isinstance(last_online, bool)
+            and isinstance(last_ts, (int, float))
+            and (time.monotonic() - float(last_ts)) <= 15.0
+        ):
+            cached_online = last_online
         decision = resolve_online_offline_route(
             mode=resolved_mode,
             online_provider_id=online_choice.provider_id,
             online_model_id=online_choice.model_id,
             offline_provider_id=offline_choice.provider_id,
             offline_model_id=offline_choice.model_id,
+            online_reachable=cached_online,
         )
         select_model(decision.provider_id, decision.model_id)
         if hasattr(ai_manager, "_default_fallback_policy"):
             ai_manager._default_fallback_policy = decision.fallback_policy
-        self._apply_mode_and_filter_models(models)
+        self._apply_mode_and_filter_models(models, probed_online=decision.is_online)
         self._last_routing_decision = decision
         return decision
 
@@ -2694,6 +2713,7 @@ class MainWindow(QMainWindow):
         if str(getattr(self, "_connectivity_mode", "auto")) != "auto":
             return
         prev = getattr(self, "_last_probed_online", None)
+        self._last_probed_monotonic = time.monotonic()
         if prev is is_online:
             return
         self._last_probed_online = is_online

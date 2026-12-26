@@ -97,9 +97,10 @@ class Settings(BaseSettings):
     agent_max_retries_per_tool_call: int = Field(default=2, ge=0, le=5)
     agent_use_llm_planner: bool = False
     agent_use_llm_synthesis: bool = True
+    agent_fast_synthesis_for_direct_tools: bool = True
     agent_use_react_loop: bool = False
     agent_react_max_history_steps: int = Field(default=6, ge=1, le=20)
-    agent_react_max_tool_catalog: int = Field(default=24, ge=4, le=60)
+    agent_react_max_tool_catalog: int = Field(default=12, ge=4, le=60)
     agent_react_max_observation_chars: int = Field(default=1200, ge=200, le=8000)
 
     browser_allowed_domains: Annotated[frozenset[str], NoDecode] = frozenset()
@@ -445,6 +446,7 @@ class Settings(BaseSettings):
         return AgentEngineConfig(
             use_llm_planner=self.agent_use_llm_planner,
             use_llm_synthesis=self.agent_use_llm_synthesis,
+            fast_synthesis_for_direct_tools=self.agent_fast_synthesis_for_direct_tools,
             use_react_loop=self.agent_use_react_loop,
             react_max_history_steps=self.agent_react_max_history_steps,
             react_max_tool_catalog=self.agent_react_max_tool_catalog,

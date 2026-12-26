@@ -479,6 +479,243 @@ def _infer_system_tool_name(lowered: str, tool_names: set[str]) -> str | None:
     return None
 
 
+_CHAINED_MULTI_STEP_RE = re.compile(
+    r"\b(?:and\s+then|then|after\s+that)\b|;",
+    re.IGNORECASE,
+)
+_PERCENT_NUMBER_RE = re.compile(r"\b(100|[1-9]?\d)\s*%?")
+_APP_LAUNCH_PREFIX_RE = re.compile(
+    r"^(?:please\s+)?(?:open|launch|start|run)\s+(.+?)(?:\s+app(?:lication)?)?[.!?]*$",
+    re.IGNORECASE,
+)
+_REFLEX_APP_ALIASES: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "calc": "calc.exe",
+    "calculator": "calc.exe",
+    "paint": "mspaint.exe",
+    "mspaint": "mspaint.exe",
+    "vs code": "code.exe",
+    "vscode": "code.exe",
+    "visual studio code": "code.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "msedge": "msedge.exe",
+    "firefox": "firefox.exe",
+    "mozilla firefox": "firefox.exe",
+    "terminal": "wt.exe",
+    "windows terminal": "wt.exe",
+    "powershell": "powershell.exe",
+    "cmd": "cmd.exe",
+    "command prompt": "cmd.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+}
+_POWER_PLAN_ALIASES: tuple[tuple[str, str], ...] = (
+    ("high performance", "High Performance"),
+    ("power saver", "Power Saver"),
+    ("balanced", "Balanced"),
+    ("ultimate performance", "Ultimate Performance"),
+)
+
+
+def _extract_reflex_tool_call(
+    raw_request: str,
+    tool_names: set[str],
+) -> tuple[str, dict[str, Any]] | None:
+    """Resolve high-frequency single-step OS/media/app/git commands with zero LLM calls."""
+    cleaned = raw_request.strip()
+    if not cleaned or _CHAINED_MULTI_STEP_RE.search(cleaned):
+        return None
+    lowered = cleaned.lower()
+
+    if " and " in lowered and not _extract_website_open_target(cleaned):
+        return None
+
+    # 1. Master audio volume / mute
+    if "set_system_volume" in tool_names:
+        if re.search(r"\bunmute\b", lowered):
+            return ("set_system_volume", {"muted": False})
+        if re.search(r"\bmute\b", lowered) and "unmute" not in lowered:
+            return ("set_system_volume", {"muted": True})
+        if re.search(
+            r"\b(?:set|change|adjust|put|make|turn)\b.*\bvolume\b|^volume\s+\d+",
+            lowered,
+        ):
+            m = _PERCENT_NUMBER_RE.search(lowered)
+            if m:
+                return ("set_system_volume", {"volume_percent": int(m.group(1))})
+
+    if "get_system_volume" in tool_names and re.search(
+        r"\b(?:check|get|show|what(?:'s|\s+is)|current)\b.*\bvolume\b|\bvolume\s+level\b",
+        lowered,
+    ):
+        return ("get_system_volume", {})
+
+    # 2. Screen brightness
+    if "set_screen_brightness" in tool_names and re.search(
+        r"\b(?:set|change|adjust|dim|brighten|make|put)\b.*\bbrightness\b"
+        r"|^brightness\s+\d+",
+        lowered,
+    ):
+        m = _PERCENT_NUMBER_RE.search(lowered)
+        if m:
+            return ("set_screen_brightness", {"brightness_percent": int(m.group(1))})
+
+    if "get_screen_brightness" in tool_names and re.search(
+        r"\b(?:check|get|show|what(?:'s|\s+is)|current)\b.*\bbrightness\b"
+        r"|\bbrightness\s+level\b",
+        lowered,
+    ):
+        return ("get_screen_brightness", {})
+
+    # 3. Night Light
+    if "night light" in lowered or "nightlight" in lowered:
+        if "set_night_light" in tool_names:
+            m = _PERCENT_NUMBER_RE.search(lowered)
+            if re.search(r"\b(?:turn\s+on|enable|activate|switch\s+on)\b", lowered):
+                args: dict[str, Any] = {"enabled": True}
+                if m:
+                    args["strength_percent"] = int(m.group(1))
+                return ("set_night_light", args)
+            if re.search(r"\b(?:turn\s+off|disable|deactivate|switch\s+off)\b", lowered):
+                return ("set_night_light", {"enabled": False})
+            if m and re.search(r"\b(?:set|strength|warmth)\b", lowered):
+                return ("set_night_light", {"strength_percent": int(m.group(1))})
+        if "get_night_light_status" in tool_names and re.search(
+            r"\b(?:status|check|is|show|get)\b",
+            lowered,
+        ):
+            return ("get_night_light_status", {})
+
+    # 4. Media playback & relative volume keys
+    if "control_media_playback" in tool_names:
+        if re.search(
+            r"\b(?:play\s*/?\s*pause|pause\s+(?:music|media|song|video|playback)|"
+            r"resume\s+(?:music|media|song|playback))\b",
+            lowered,
+        ):
+            return ("control_media_playback", {"action": "play_pause"})
+        if re.search(r"\b(?:next|skip)\s+(?:track|song|music)\b", lowered):
+            return ("control_media_playback", {"action": "next_track"})
+        if re.search(r"\b(?:prev|previous)\s+(?:track|song|music)\b", lowered):
+            return ("control_media_playback", {"action": "previous_track"})
+        if re.search(r"\bstop\s+(?:music|media|playback)\b", lowered):
+            return ("control_media_playback", {"action": "stop"})
+        if re.search(
+            r"\b(?:volume\s+up|turn\s+(?:the\s+)?volume\s+up|increase\s+volume|louder)\b",
+            lowered,
+        ):
+            return ("control_media_playback", {"action": "volume_up"})
+        if re.search(
+            r"\b(?:volume\s+down|turn\s+(?:the\s+)?volume\s+down|"
+            r"decrease\s+volume|lower\s+volume)\b",
+            lowered,
+        ):
+            return ("control_media_playback", {"action": "volume_down"})
+
+    # 5. Power plans & power actions (still strictly policy/approval gated by ToolExecutor)
+    if "list_power_plans" in tool_names and re.search(
+        r"\b(?:list|show|check|current|what(?:'s|\s+is))\b.*\bpower\s+plans?\b",
+        lowered,
+    ):
+        return ("list_power_plans", {})
+
+    if "set_power_plan" in tool_names and "power plan" in lowered:
+        for key, canonical in _POWER_PLAN_ALIASES:
+            if key in lowered:
+                return ("set_power_plan", {"plan": canonical})
+
+    if "system_power_action" in tool_names:
+        if re.search(r"\block\s+(?:screen|pc|computer|workstation|windows)\b", lowered):
+            return ("system_power_action", {"action": "lock"})
+        if re.search(
+            r"\b(?:sleep\s+(?:pc|computer)|put\s+(?:pc|computer)\s+to\s+sleep)\b",
+            lowered,
+        ):
+            return ("system_power_action", {"action": "sleep"})
+        if re.search(r"\bhibernate\s+(?:pc|computer|windows)\b", lowered):
+            return ("system_power_action", {"action": "hibernate"})
+        if re.search(r"\bcancel\s+shutdown\b", lowered):
+            return ("system_power_action", {"action": "cancel_shutdown"})
+
+    # 6. Wireless radios & audio devices
+    if "set_wireless_radio" in tool_names:
+        turn_on = bool(re.search(r"\b(?:turn\s+on|enable|switch\s+on)\b", lowered))
+        turn_off = bool(re.search(r"\b(?:turn\s+off|disable|switch\s+off)\b", lowered))
+        if turn_on != turn_off:
+            if re.search(r"\b(?:wi-?fi)\b", lowered):
+                return ("set_wireless_radio", {"radio": "wifi", "enabled": turn_on})
+            if re.search(r"\bbluetooth\b", lowered):
+                return ("set_wireless_radio", {"radio": "bluetooth", "enabled": turn_on})
+            if re.search(r"\bairplane\s+mode\b", lowered):
+                return ("set_wireless_radio", {"radio": "airplane_mode", "enabled": turn_on})
+
+    if "list_wireless_status" in tool_names and re.search(
+        r"\b(?:wireless|bluetooth|airplane\s+mode)\s+status\b|"
+        r"\bcheck\s+(?:wireless|bluetooth|airplane\s+mode)\b",
+        lowered,
+    ):
+        return ("list_wireless_status", {})
+
+    if "list_audio_devices" in tool_names and re.search(
+        r"\b(?:list|show)\s+(?:audio\s+devices|speakers|microphones|audio\s+outputs|"
+        r"audio\s+inputs)\b",
+        lowered,
+    ):
+        direction = "all"
+        if "microphone" in lowered or "input" in lowered:
+            direction = "input"
+        elif "speaker" in lowered or "output" in lowered:
+            direction = "output"
+        return ("list_audio_devices", {"direction": direction})
+
+    if "find_unresponsive_processes" in tool_names and re.search(
+        r"\b(?:unresponsive|frozen|hung)\s+(?:apps?|applications?|processes?|programs?)\b",
+        lowered,
+    ):
+        return ("find_unresponsive_processes", {})
+
+    # 7. Quick Git inspection
+    if "git_inspect_repo" in tool_names and re.search(
+        r"^(?:check\s+|show\s+)?git\s+(?:status|diff|log)\b|\binspect\s+git\s+repo\b",
+        lowered,
+    ):
+        diff_mode = "full" if "diff" in lowered else "stat"
+        return ("git_inspect_repo", {"diff_mode": diff_mode})
+
+    # 8. Common single-app launch (only when NOT a website target)
+    if "launch_application" in tool_names and _extract_website_open_target(cleaned) is None:
+        m = _APP_LAUNCH_PREFIX_RE.match(cleaned)
+        if m:
+            candidate = re.sub(r"\s+", " ", m.group(1).strip().lower())
+            exe = _REFLEX_APP_ALIASES.get(candidate)
+            if exe is not None:
+                return ("launch_application", {"app_name": exe})
+
+    return None
+
+
+def _is_deterministic_fast_path(
+    goal: TaskGoal,
+    specs: Sequence[ToolSpec] = (),
+) -> bool:
+    """Return True when the goal resolves unambiguously to a zero-LLM deterministic tool call."""
+    if _is_direct_website_open(goal):
+        return True
+    if goal.task_kind is not AgentTaskKind.TOOL_ACTION or not goal.requested_tool_name:
+        return False
+    tool_names = {s.name for s in specs} if specs else {goal.requested_tool_name}
+    if goal.requested_tool_name not in tool_names:
+        return False
+    if _extract_reflex_tool_call(goal.raw_request, tool_names) is not None:
+        return True
+    if _infer_system_tool_name(goal.raw_request.lower(), tool_names) == goal.requested_tool_name:
+        return True
+    return False
+
+
 class TaskInterpreter:
     """Interpret a natural-language request into an immutable TaskGoal."""
 
@@ -508,7 +745,9 @@ class TaskInterpreter:
                 website_tool = website_target[0]
             elif "browser_open_tab" in tool_names:
                 website_tool = "browser_open_tab"
-        matched_tool = explicit_tool or inferred_tool or website_tool
+        reflex_match = _extract_reflex_tool_call(cleaned, tool_names)
+        reflex_tool = reflex_match[0] if reflex_match is not None else None
+        matched_tool = explicit_tool or inferred_tool or website_tool or reflex_tool
         wants_search = any(trigger in lowered for trigger in _SEARCH_TRIGGERS)
         wants_summary = any(trigger in lowered for trigger in _SUMMARY_TRIGGERS)
         query = self._extract_search_query(cleaned)
@@ -610,20 +849,26 @@ class PlanningEngine:
         use_llm: bool = False,
         provider_id: str | None = None,
         model_id: str | None = None,
+        specs: tuple[ToolSpec, ...] | None = None,
     ) -> ExecutionPlan:
         """Build a validated ExecutionPlan using deterministic or LLM-structured planning."""
-        specs = self._registry.list_specs()
-        if use_llm and self._ai_manager is not None and specs and not _is_direct_website_open(goal):
+        resolved_specs = specs if specs is not None else self._registry.list_specs()
+        if (
+            use_llm
+            and self._ai_manager is not None
+            and resolved_specs
+            and not _is_deterministic_fast_path(goal, resolved_specs)
+        ):
             llm_plan = await self._try_llm_plan(
                 goal,
-                specs,
+                resolved_specs,
                 provider_id=provider_id,
                 model_id=model_id,
             )
             if llm_plan is not None:
                 return self.validate_plan(llm_plan)
 
-        plan = self._build_deterministic_plan(goal, specs)
+        plan = self._build_deterministic_plan(goal, resolved_specs)
         return self.validate_plan(plan)
 
     def _build_deterministic_plan(
@@ -649,6 +894,13 @@ class PlanningEngine:
                 elif goal.requested_tool_name == "launch_application" and w_app is not None:
                     args["app_name"] = w_app
                     args["arguments"] = [w_url]
+            if not args:
+                reflex_match = _extract_reflex_tool_call(
+                    goal.raw_request,
+                    set(spec_by_name),
+                )
+                if reflex_match is not None and reflex_match[0] == goal.requested_tool_name:
+                    args.update(reflex_match[1])
             if not args and "query" in schema_props:
                 args["query"] = goal.search_query or goal.raw_request
             if not args and "question" in schema_props:
@@ -1163,7 +1415,7 @@ class PlanningEngine:
                     if field_name in v:
                         entry[field_name] = v[field_name]
                 if "description" in v:
-                    entry["description"] = str(v["description"])[:100]
+                    entry["description"] = str(v["description"])[:72]
                 compact_props[k] = entry
         out: dict[str, Any] = {"type": "object", "properties": compact_props}
         if schema.get("required"):
@@ -1403,13 +1655,13 @@ class PlanningEngine:
         if resolved_model is None:
             return None
 
-        candidate_specs = self._select_relevant_specs(goal, specs, max_tools=8)
+        candidate_specs = self._select_relevant_specs(goal, specs, max_tools=5)
         spec_by_name = {s.name: s for s in specs}
         tools_json = json.dumps(
             [
                 {
                     "name": s.name,
-                    "description": s.description[:140],
+                    "description": s.description[:100],
                     "risk_level": s.risk_level.value,
                     "input_schema": self._compact_schema(s.input_schema),
                 }
@@ -1458,7 +1710,7 @@ class PlanningEngine:
                         Message(role=MessageRole.USER, content=user_msg),
                     ),
                     response_model=_StructuredPlanProposal,
-                    parameters=GenerationParameters(temperature=0.0, max_tokens=768),
+                    parameters=GenerationParameters(temperature=0.0, max_tokens=320),
                 ),
                 provider_id=resolved_provider,
             )

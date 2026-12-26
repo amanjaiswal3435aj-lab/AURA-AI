@@ -263,7 +263,65 @@ class WindowsOSControlBackend:
 
         return self._with_endpoint_volume(_write_and_verify)
 
+    def _get_brightness_com(self) -> int | None:
+        """Read laptop screen brightness via native COM WMI (avoids ~2.5s PowerShell startup)."""
+        try:
+            import comtypes
+            import comtypes.client
+        except Exception:
+            return None
+
+        comtypes.CoInitialize()
+        try:
+            locator = comtypes.client.CreateObject("WbemScripting.SWbemLocator")
+            svc = locator.ConnectServer(".", r"root\WMI")
+            items = svc.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness")
+            for item in items:
+                val = item.Properties_("CurrentBrightness").Value
+                if val is not None:
+                    return max(0, min(100, int(val)))
+            return None
+        except Exception:
+            return None
+        finally:
+            comtypes.CoUninitialize()
+
+    def _set_brightness_com(self, level: int) -> int | None:
+        """Update laptop screen brightness via native COM WMI without PowerShell overhead."""
+        try:
+            import comtypes
+            import comtypes.client
+        except Exception:
+            return None
+
+        comtypes.CoInitialize()
+        try:
+            locator = comtypes.client.CreateObject("WbemScripting.SWbemLocator")
+            svc = locator.ConnectServer(".", r"root\WMI")
+            methods = svc.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods")
+            updated = False
+            for item in methods:
+                item.WmiSetBrightness(1, int(level))
+                updated = True
+                break
+            if not updated:
+                return None
+            items = svc.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness")
+            for item in items:
+                val = item.Properties_("CurrentBrightness").Value
+                if val is not None:
+                    return max(0, min(100, int(val)))
+            return int(level)
+        except Exception:
+            return None
+        finally:
+            comtypes.CoUninitialize()
+
     def get_brightness(self) -> int:
+        fast_level = self._get_brightness_com()
+        if fast_level is not None:
+            return fast_level
+
         res = subprocess.run(
             [
                 "powershell",
@@ -287,6 +345,10 @@ class WindowsOSControlBackend:
 
     def set_brightness(self, brightness_percent: int) -> int:
         level = max(0, min(100, int(brightness_percent)))
+        fast_level = self._set_brightness_com(level)
+        if fast_level is not None:
+            return fast_level
+
         cmd = (
             "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
             "| Select-Object -First 1; "
