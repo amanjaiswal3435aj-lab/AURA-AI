@@ -2665,7 +2665,7 @@ class MainWindow(QMainWindow):
             self._connectivity_probed.connect(self._handle_connectivity_probe_result)
             self._connectivity_signal_connected = True
         timer = QTimer(self)
-        timer.setInterval(2000)
+        timer.setInterval(8000)
         timer.timeout.connect(self._poll_connectivity_async)
         timer.start()
         self._connectivity_timer = timer
@@ -3191,6 +3191,43 @@ class MainWindow(QMainWindow):
             return self._active_task_handle.cancel()
         return False
 
+    def _set_background_ui_timers_paused(self, paused: bool) -> None:
+        """Pause visual telemetry and connectivity timers while hidden or minimized."""
+        self._ui_timers_paused = bool(paused)
+        tel_timer = getattr(self, "_studio_telemetry_timer", None)
+        conn_timer = getattr(self, "_connectivity_timer", None)
+        if paused:
+            if tel_timer is not None and tel_timer.isActive():
+                tel_timer.stop()
+            if conn_timer is not None and conn_timer.isActive():
+                conn_timer.stop()
+            return
+
+        app_obj = getattr(getattr(self, "_bridge", None), "application", None)
+        env_name = getattr(getattr(app_obj, "settings", None), "environment", None)
+        if tel_timer is not None and env_name != "testing" and not tel_timer.isActive():
+            tel_timer.start()
+        if (
+            conn_timer is not None
+            and str(getattr(self, "_connectivity_mode", "auto")) == "auto"
+            and not conn_timer.isActive()
+        ):
+            conn_timer.start()
+
+    def hideEvent(self, event: object) -> None:  # noqa: N802 - Qt override
+        self._set_background_ui_timers_paused(True)
+        super().hideEvent(event)  # type: ignore[arg-type]
+
+    def showEvent(self, event: object) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)  # type: ignore[arg-type]
+        if not self.isMinimized():
+            self._set_background_ui_timers_paused(False)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._set_background_ui_timers_paused(self.isMinimized() or not self.isVisible())
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Minimize to tray when configured, otherwise shut down cleanly."""
         keep_in_tray = bool(
@@ -3218,6 +3255,9 @@ class MainWindow(QMainWindow):
         conn_timer = getattr(self, "_connectivity_timer", None)
         if conn_timer is not None:
             conn_timer.stop()
+        tel_timer = getattr(self, "_studio_telemetry_timer", None)
+        if tel_timer is not None:
+            tel_timer.stop()
         self._section7_runner = None
         self._follow_up_tracker = None
         self._hybrid_router = None

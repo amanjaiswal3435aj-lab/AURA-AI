@@ -1174,9 +1174,11 @@ class RichTranscriptView(QScrollArea):
         self._bubbles: list[MessageBubbleWidget] = []
         self._tool_cards: list[ToolExecutionCard] = []
         self._streaming_bubble: MessageBubbleWidget | None = None
+        self._stream_chunks: list[str] = []
+        self._scroll_pending: bool = False
         self._stream_flush_timer = QTimer(self)
         self._stream_flush_timer.setSingleShot(True)
-        self._stream_flush_timer.setInterval(60)
+        self._stream_flush_timer.setInterval(33)
         self._stream_flush_timer.timeout.connect(self._flush_stream_render)
 
         self.apply_theme(False)
@@ -1211,6 +1213,8 @@ class RichTranscriptView(QScrollArea):
         self._bubbles.clear()
         self._tool_cards.clear()
         self._streaming_bubble = None
+        self._stream_chunks.clear()
+        self._scroll_pending = False
         while self._layout.count():
             item = self._layout.takeAt(0)
             widget = item.widget()
@@ -1221,21 +1225,34 @@ class RichTranscriptView(QScrollArea):
         self._layout.addStretch(1)
 
     def set_entries(self, entries: Sequence[tuple[str, str]]) -> None:
-        self.clear_transcript()
-        for speaker, content in entries:
-            self.append_entry(speaker, content)
+        self._container.setUpdatesEnabled(False)
+        try:
+            self.clear_transcript()
+            for speaker, content in entries:
+                self.append_entry(speaker, content, auto_scroll=False)
+        finally:
+            self._container.setUpdatesEnabled(True)
+        if entries:
+            self._scroll_to_bottom(force=True)
 
     def set_branch_nodes(self, items: Sequence[BranchRenderItem]) -> None:
         """Render a full active conversation path with node IDs and 1 / N switchers."""
-        self.clear_transcript()
-        for item in items:
-            self.append_entry(
-                item.speaker,
-                item.content,
-                node_id=item.node_id,
-                branch_index=item.branch_index,
-                branch_total=item.branch_total,
-            )
+        self._container.setUpdatesEnabled(False)
+        try:
+            self.clear_transcript()
+            for item in items:
+                self.append_entry(
+                    item.speaker,
+                    item.content,
+                    node_id=item.node_id,
+                    branch_index=item.branch_index,
+                    branch_total=item.branch_total,
+                    auto_scroll=False,
+                )
+        finally:
+            self._container.setUpdatesEnabled(True)
+        if items:
+            self._scroll_to_bottom(force=True)
 
     def append_entry(
         self,
@@ -1245,6 +1262,7 @@ class RichTranscriptView(QScrollArea):
         node_id: str | None = None,
         branch_index: int = 1,
         branch_total: int = 1,
+        auto_scroll: bool = True,
     ) -> MessageBubbleWidget:
         self._placeholder.setVisible(False)
         self._entries.append((speaker, content))
@@ -1265,7 +1283,8 @@ class RichTranscriptView(QScrollArea):
         self._bubbles.append(bubble)
         insert_pos = max(0, self._layout.count() - 1)
         self._layout.insertWidget(insert_pos, bubble)
-        self._scroll_to_bottom()
+        if auto_scroll:
+            self._scroll_to_bottom(force=True)
         return bubble
 
     def begin_stream(
@@ -1276,6 +1295,7 @@ class RichTranscriptView(QScrollArea):
         branch_index: int = 1,
         branch_total: int = 1,
     ) -> MessageBubbleWidget:
+        self._stream_chunks.clear()
         bubble = self.append_entry(
             speaker,
             "",
@@ -1286,44 +1306,58 @@ class RichTranscriptView(QScrollArea):
         self._streaming_bubble = bubble
         return bubble
 
+    def _materialize_stream_text(self) -> str:
+        """Join buffered stream chunks into the active entry once per flush or read."""
+        if not self._entries:
+            return ""
+        speaker, existing = self._entries[-1]
+        if self._stream_chunks:
+            existing = existing + "".join(self._stream_chunks)
+            self._stream_chunks.clear()
+            self._entries[-1] = (speaker, existing)
+        return existing
+
     def _flush_stream_render(self) -> None:
         if self._streaming_bubble is None or not self._entries:
             return
-        _, current_text = self._entries[-1]
+        current_text = self._materialize_stream_text()
         self._streaming_bubble.set_streaming_text(current_text)
-        self._scroll_to_bottom()
+        self._scroll_to_bottom(force=False)
 
     def append_stream_delta(self, delta: str) -> None:
         if not delta:
             return
         if self._streaming_bubble is None:
             self.begin_stream("AURA")
-        speaker, existing = self._entries[-1]
-        self._entries[-1] = (speaker, existing + delta)
+        self._stream_chunks.append(delta)
         if not self._stream_flush_timer.isActive():
             self._stream_flush_timer.start()
 
     def finish_stream(self, final_text: str | None = None) -> None:
         self._stream_flush_timer.stop()
         if self._streaming_bubble is not None and self._entries:
-            speaker, existing = self._entries[-1]
+            existing = self._materialize_stream_text()
+            speaker, _ = self._entries[-1]
             resolved = final_text if final_text is not None else existing
             self._entries[-1] = (speaker, resolved)
             self._streaming_bubble.set_content(resolved)
+        self._stream_chunks.clear()
         self._streaming_bubble = None
-        self._scroll_to_bottom()
+        self._scroll_to_bottom(force=True)
 
     def abort_stream(self, notice: str = "[Generation cancelled]") -> None:
         self._stream_flush_timer.stop()
         if self._streaming_bubble is not None and self._entries:
-            speaker, existing = self._entries[-1]
+            existing = self._materialize_stream_text()
+            speaker, _ = self._entries[-1]
             updated = f"{existing}\n{notice}".strip() if existing else notice
             self._entries[-1] = (speaker, updated)
             self._streaming_bubble.set_content(updated)
         else:
             self.append_entry("System", notice)
+        self._stream_chunks.clear()
         self._streaming_bubble = None
-        self._scroll_to_bottom()
+        self._scroll_to_bottom(force=True)
 
     def add_tool_card(
         self,
@@ -1354,6 +1388,8 @@ class RichTranscriptView(QScrollArea):
 
     def plain_text(self) -> str:
         """Return a deterministic plain-text transcript compatible with tests and search."""
+        if self._stream_chunks and self._entries:
+            self._materialize_stream_text()
         parts = [f"{speaker}:\n{content}" for speaker, content in self._entries]
         return "\n\n".join(parts)
 
@@ -1361,7 +1397,22 @@ class RichTranscriptView(QScrollArea):
         """Alias for plain_text() so existing transcript callers stay compatible."""
         return self.plain_text()
 
-    def _scroll_to_bottom(self) -> None:
+    def _is_near_bottom(self, threshold_px: int = 80) -> bool:
+        bar = self.verticalScrollBar()
+        if bar is None:
+            return True
+        return (bar.maximum() - bar.value()) <= threshold_px
+
+    def _perform_scroll_to_bottom(self) -> None:
+        self._scroll_pending = False
         bar = self.verticalScrollBar()
         if bar is not None:
-            QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+            bar.setValue(bar.maximum())
+
+    def _scroll_to_bottom(self, *, force: bool = True) -> None:
+        if not force and not self._is_near_bottom():
+            return
+        if self._scroll_pending:
+            return
+        self._scroll_pending = True
+        QTimer.singleShot(0, self._perform_scroll_to_bottom)

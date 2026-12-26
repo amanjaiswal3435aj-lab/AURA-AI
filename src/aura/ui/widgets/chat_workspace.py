@@ -117,6 +117,7 @@ class ChatWorkspace(QWidget):
         super().__init__(parent)
         self._entries: list[tuple[str, str]] = []
         self._streaming_index: int | None = None
+        self._stream_chunks: list[str] = []
         self._attachments: list[tuple[Path, str]] = []
         self._busy = False
         self._is_dark = True
@@ -841,6 +842,7 @@ class ChatWorkspace(QWidget):
     def begin_assistant_stream(self, speaker: str = "AURA") -> None:
         """Start a streaming assistant message slot on the active branch."""
         self._pending_branch_prompt = None
+        self._stream_chunks.clear()
         node = self._branch_tree.append_entry(speaker, "")
         info = self._branch_tree.branch_info_for(node.node_id)
         self._entries.append((speaker, ""))
@@ -853,25 +855,25 @@ class ChatWorkspace(QWidget):
         )
 
     def append_stream_delta(self, delta: str) -> None:
-        """Append a streamed text token to the active assistant message."""
+        """Buffer streamed text tokens in O(1) and delegate coalesced painting."""
+        if not delta:
+            return
         if self._streaming_index is None:
             self.begin_assistant_stream()
-        idx = self._streaming_index
-        if idx is None:
+        if self._streaming_index is None:
             return
-        speaker, existing = self._entries[idx]
-        updated = existing + delta
-        self._entries[idx] = (speaker, updated)
-        self._branch_tree.update_active_leaf(updated)
+        self._stream_chunks.append(delta)
         self._rich_transcript.append_stream_delta(delta)
 
     def finish_assistant_stream(self, final_text: str | None = None) -> None:
         """Finalize the active streaming slot cleanly."""
         if self._streaming_index is not None:
             speaker, existing = self._entries[self._streaming_index]
-            resolved = final_text if final_text is not None else existing
+            accumulated = existing + "".join(self._stream_chunks)
+            resolved = final_text if final_text is not None else accumulated
             self._entries[self._streaming_index] = (speaker, resolved)
             self._branch_tree.update_active_leaf(resolved)
+        self._stream_chunks.clear()
         self._streaming_index = None
         self._rich_transcript.finish_stream(final_text)
         self._persist_active_branches()
@@ -880,9 +882,11 @@ class ChatWorkspace(QWidget):
         """Mark an aborted streaming slot visibly without keeping dangling state."""
         if self._streaming_index is not None:
             speaker, existing = self._entries[self._streaming_index]
-            updated = f"{existing}\n{notice}".strip()
+            accumulated = existing + "".join(self._stream_chunks)
+            updated = f"{accumulated}\n{notice}".strip()
             self._entries[self._streaming_index] = (speaker, updated)
             self._branch_tree.update_active_leaf(updated)
+        self._stream_chunks.clear()
         self._streaming_index = None
         self._rich_transcript.abort_stream(notice)
         self._persist_active_branches()
