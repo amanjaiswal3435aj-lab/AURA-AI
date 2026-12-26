@@ -272,3 +272,86 @@ class IntegrationsView(QWidget):
                 count = len(allowed_map.get(plat, ()))
                 counts.append(f"{plat.value}={count}")
             self._bridge_status_label.setText("Messaging Bridge: " + ", ".join(counts))
+
+
+    def set_external_governance(
+        self,
+        registry: object,
+        *,
+        mcp_registry: object | None = None,
+        audit_logger: object | None = None,
+    ) -> None:
+        """Attach governance registries and populate the authorized extensions table."""
+        self._external_registry = registry
+        self._mcp_registry = mcp_registry
+        self._audit_logger = audit_logger
+        self._ensure_external_extensions_table()
+        self.refresh_external_extensions()
+
+    def _ensure_external_extensions_table(self) -> None:
+        if getattr(self, "_external_extensions_table", None) is not None:
+            return
+        from PySide6.QtWidgets import QHeaderView, QLabel, QTableWidget, QVBoxLayout
+
+        layout = getattr(self, "_layout", None) or self.layout()
+        if layout is None:
+            layout = QVBoxLayout(self)
+            self.setLayout(layout)
+
+        heading = QLabel("Authorized External Extensions")
+        table = QTableWidget(0, 5, self)
+        table.setObjectName("externalExtensionsTable")
+        table.setHorizontalHeaderLabels(["Extension", "License", "Risk", "Status", "Action"])
+        header = table.horizontalHeader()
+        if header is not None:
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+
+        layout.addWidget(heading)
+        layout.addWidget(table)
+        self._external_extensions_table = table
+
+    def refresh_external_extensions(self) -> None:
+        """Reload rows from AuthorizedExternalRegistry and wire 1-click Revoke buttons."""
+        table = getattr(self, "_external_extensions_table", None)
+        registry = getattr(self, "_external_registry", None)
+        if table is None or registry is None:
+            return
+
+        from PySide6.QtWidgets import QPushButton, QTableWidgetItem
+
+        from aura.integrations.extension_status import list_extension_rows
+
+        rows = list_extension_rows(registry)  # type: ignore[arg-type]
+        table.setRowCount(len(rows))
+        for row_idx, ext in enumerate(rows):
+            table.setItem(row_idx, 0, QTableWidgetItem(f"{ext.display_name} ({ext.source_id})"))
+            table.setItem(row_idx, 1, QTableWidgetItem(ext.license_status))
+            table.setItem(row_idx, 2, QTableWidgetItem(ext.risk_tier))
+            reason = ext.revocation_reason or "disabled"
+            status_text = "Authorized" if ext.authorized else f"Revoked: {reason}"
+            table.setItem(row_idx, 3, QTableWidgetItem(status_text))
+
+            btn = QPushButton("Revoke" if ext.authorized else "Revoked", table)
+            btn.setObjectName(f"revoke_{ext.source_id}")
+            btn.setEnabled(ext.authorized)
+            if ext.authorized:
+                source_id = ext.source_id
+                btn.clicked.connect(
+                    lambda _checked=False, sid=source_id: self._on_revoke_extension(sid)
+                )
+            table.setCellWidget(row_idx, 4, btn)
+
+    def _on_revoke_extension(self, source_id: str) -> None:
+        registry = getattr(self, "_external_registry", None)
+        if registry is None:
+            return
+        from aura.integrations.extension_status import revoke_extension
+
+        revoke_extension(
+            source_id,
+            registry=registry,  # type: ignore[arg-type]
+            mcp_registry=getattr(self, "_mcp_registry", None),
+            reason="Revoked from IntegrationsView",
+            audit_logger=getattr(self, "_audit_logger", None),
+        )
+        self.refresh_external_extensions()
