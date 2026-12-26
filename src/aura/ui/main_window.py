@@ -4901,3 +4901,26 @@ def should_route_to_agent(
     if _AGENT_QUESTION_PREFIX_RE.match(cleaned) and not _AGENT_MULTI_STEP_RE.search(cleaned):
         return False
     return bool(_AGENT_ACTION_VERB_RE.match(cleaned) or _AGENT_MULTI_STEP_RE.search(cleaned))
+
+
+    def _on_external_extension_revoked(self, source_id: str) -> None:
+        """Update status bar and active tool indicators after an extension is revoked."""
+        status_bar = getattr(self, "statusBar", None)
+        if callable(status_bar):
+            bar = status_bar()
+            if bar is not None:
+                bar.showMessage(f"Extension revoked: {source_id}", 5000)
+
+        badge = getattr(self, "_active_tools_label", None) or getattr(
+            self, "active_tools_label", None
+        )
+        if badge is not None and hasattr(badge, "setText"):
+            current = badge.text() if hasattr(badge, "text") else ""
+            if source_id in current:
+                badge.setText(current.replace(source_id, "").strip(" ,|"))
+
+        refresh_fn = getattr(self, "refresh_active_tool_indicators", None) or getattr(
+            self, "_refresh_status_indicators", None
+        )
+        if callable(refresh_fn):
+            refresh_fn()
