@@ -382,3 +382,54 @@ class McpClientRegistry:
             raise McpBridgeError(f"Unknown MCP server '{server_name}'.")
         raw = await server.call_tool(tool_name, arguments or {}, approved=approved)
         return fence_mcp_tool_output(server_name, tool_name, raw)
+
+
+    def launch_stdio_server(
+        self,
+        server_name: str,
+        command: str,
+        args: list[str] | tuple[str, ...] = (),
+        *,
+        vault: object,
+        manifest: object | None = None,
+        extra_env: dict[str, str] | None = None,
+        audit_logger: object | None = None,
+    ) -> object:
+        """Build an isolated vault-backed env, redact audit metadata, and register stdio client."""
+        from aura.integrations.mcp_env import build_mcp_stdio_env
+        from aura.integrations.mcp_governance import ensure_official_mcp_manifest
+        from aura.security.hardening import redact_sensitive_values
+
+        registry = self._ensure_external_registry()
+        ensure_official_mcp_manifest(registry, server_name, manifest=manifest)  # type: ignore[arg-type]
+
+        env = build_mcp_stdio_env(
+            server_name,
+            vault=vault,  # type: ignore[arg-type]
+            registry=registry,  # type: ignore[arg-type]
+            extra_env=extra_env,
+        )
+
+        # Redact env values before writing any launch record to logs/audit.
+        safe_metadata = redact_sensitive_values(
+            {
+                "server_name": server_name,
+                "command": command,
+                "args": list(args),
+                "env": env,
+            }
+        )
+        if audit_logger is not None:
+            record_fn = getattr(audit_logger, "record", None)
+            if callable(record_fn):
+                record_fn("mcp.stdio.launch", safe_metadata)
+
+        client_cls = globals().get("McpStdioClient")
+        if client_cls is None:
+            raise McpBridgeError("McpStdioClient is not defined in mcp_bridge.py.")
+
+        client = client_cls(server_name, command, list(args), env=env)
+        servers = getattr(self, "_servers", None)
+        if isinstance(servers, dict):
+            servers[server_name] = client
+        return client
