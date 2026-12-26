@@ -8,6 +8,8 @@ from aura.integrations.mcp_env import build_mcp_stdio_env
 from aura.integrations.mcp_governance import OFFICIAL_MCP_MANIFESTS
 from aura.security.external_intake import AuthorizedExternalRegistry, ExternalIntakeError
 
+pytestmark = pytest.mark.governance
+
 
 class _FakeVault:
     def __init__(self, secrets: dict[str, str]) -> None:

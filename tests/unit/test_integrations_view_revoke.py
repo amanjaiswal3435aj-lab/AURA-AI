@@ -11,6 +11,8 @@ from aura.integrations.mcp_bridge import McpClientRegistry, McpLocalServer
 from aura.integrations.mcp_governance import OFFICIAL_MCP_MANIFESTS
 from aura.security.external_intake import AuthorizedExternalRegistry, ExternalIntakeError
 
+pytestmark = pytest.mark.governance
+
 
 class _FakeAuditLogger:
     def __init__(self) -> None:

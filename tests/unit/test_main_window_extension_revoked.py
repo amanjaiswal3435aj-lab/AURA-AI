@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QLabel, QMainWindow  # noqa: E402
@@ -11,6 +13,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QMainWindow  # noqa: E402
 from aura.integrations.mcp_governance import OFFICIAL_MCP_MANIFESTS  # noqa: E402
 from aura.security.external_intake import AuthorizedExternalRegistry  # noqa: E402
 from aura.ui.widgets.integrations_view import IntegrationsView  # noqa: E402
+
+pytestmark = pytest.mark.governance
 
 
 class _TestShell(QMainWindow):

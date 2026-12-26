@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from aura.integrations import mcp_bridge
 from aura.integrations.mcp_bridge import McpClientRegistry
+
+pytestmark = pytest.mark.governance
 
 
 class _FakeVault:
