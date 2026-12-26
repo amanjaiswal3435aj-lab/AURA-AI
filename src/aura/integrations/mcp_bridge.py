@@ -320,3 +320,65 @@ class McpClientRegistry:
                 res = close_fn()
                 if hasattr(res, "__await__"):
                     await res
+
+
+    def _ensure_external_registry(self) -> object:
+        reg = getattr(self, "_external_registry", None)
+        if reg is None:
+            from aura.security.external_intake import AuthorizedExternalRegistry
+
+            reg = AuthorizedExternalRegistry()
+            self._external_registry = reg
+        return reg
+
+    def register_authorized_server(
+        self,
+        server: object,
+        *,
+        manifest: object | None = None,
+    ) -> None:
+        """Validate server authorization before registering on McpClientRegistry."""
+        from aura.integrations.mcp_governance import ensure_official_mcp_manifest
+
+        name = getattr(server, "server_name", None)
+        if not name:
+            raise McpBridgeError("MCP server must define a non-empty server_name.")
+        registry = self._ensure_external_registry()
+        ensure_official_mcp_manifest(registry, str(name), manifest=manifest)  # type: ignore[arg-type]
+        servers = getattr(self, "_servers", None)
+        if isinstance(servers, dict):
+            servers[str(name)] = server
+
+    def revoke_server(self, server_name: str, *, reason: str = "Revoked by user") -> None:
+        """Revoke an MCP server in AuthorizedExternalRegistry so calls fail closed."""
+        registry = self._ensure_external_registry()
+        registry.revoke(server_name, reason=reason)  # type: ignore[attr-defined]
+
+    async def call_authorized_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, object] | None = None,
+        *,
+        approved: bool = False,
+        requires_approval: bool = False,
+    ) -> str:
+        """Gate server authorization + approval, then fence external tool output."""
+        from aura.integrations.mcp_governance import fence_mcp_tool_output
+        from aura.security.external_intake import ExternalIntakeError
+
+        registry = self._ensure_external_registry()
+        if not registry.is_authorized(server_name):  # type: ignore[attr-defined]
+            raise ExternalIntakeError(
+                f"MCP server '{server_name}' is not authorized or has been revoked."
+            )
+        if requires_approval and not approved:
+            raise McpBridgeError(
+                f"MCP tool '{tool_name}' on '{server_name}' requires explicit approval."
+            )
+        servers = getattr(self, "_servers", None)
+        server = servers.get(server_name) if isinstance(servers, dict) else None
+        if server is None:
+            raise McpBridgeError(f"Unknown MCP server '{server_name}'.")
+        raw = await server.call_tool(tool_name, arguments or {}, approved=approved)
+        return fence_mcp_tool_output(server_name, tool_name, raw)
