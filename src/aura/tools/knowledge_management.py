@@ -1,5 +1,9 @@
 """Controlled Phase 9 Personal Knowledge Management tools backed by KnowledgeService."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from pydantic import Field
 
 from aura.knowledge.contracts import (
@@ -14,7 +18,6 @@ from aura.knowledge.contracts import (
     SearchHit,
     SearchMode,
 )
-from aura.knowledge.service import KnowledgeService
 from aura.tools.base import BaseTool
 from aura.tools.contracts import (
     StrictToolModel,
@@ -23,6 +26,9 @@ from aura.tools.contracts import (
     ToolRiskLevel,
 )
 from aura.tools.exceptions import ToolExecutionError
+
+if TYPE_CHECKING:
+    from aura.knowledge.service import KnowledgeService
 
 # ---------------------------------------------------------------------------
 # Strict Input / Output Models
