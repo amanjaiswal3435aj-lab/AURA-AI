@@ -285,7 +285,7 @@ class McpStdioClient:
                 try:
                     await stderr_task
                 except asyncio.CancelledError:
-                    pass
+                    logger.debug("MCP stderr drain task cancelled during close.")
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
             try:
@@ -321,12 +321,12 @@ class McpStdioClient:
                     try:
                         await stderr_task
                     except asyncio.CancelledError:
-                        pass
+                        logger.debug("MCP stderr drain task cancelled after timeout.")
             else:
                 try:
                     stderr_task.result()
                 except asyncio.CancelledError:
-                    pass
+                    logger.debug("MCP stderr drain task was already cancelled.")
         transport = getattr(proc, "_transport", None)
         if transport is not None:
             is_closing = getattr(transport, "is_closing", None)
