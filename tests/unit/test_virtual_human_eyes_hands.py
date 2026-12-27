@@ -262,8 +262,7 @@ class _FakeWindowsEyesBackend:
 @pytest.mark.asyncio
 async def test_inspect_window_ui_tool_registered_and_returns_controls() -> None:
     tools = {
-        t.metadata.name: t
-        for t in create_windows_app_tools(backend=_FakeWindowsEyesBackend())
+        t.metadata.name: t for t in create_windows_app_tools(backend=_FakeWindowsEyesBackend())
     }
     assert "inspect_window_ui" in tools
     tool = tools["inspect_window_ui"]

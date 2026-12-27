@@ -76,9 +76,7 @@ class DesktopVoiceBackend:
                     router = getattr(tts_provider, "_router", None)
                     provider_mode = getattr(router, "mode", None)
                 self._voice_mode = (
-                    resolve_voice_mode(provider_mode)
-                    if isinstance(provider_mode, str)
-                    else "auto"
+                    resolve_voice_mode(provider_mode) if isinstance(provider_mode, str) else "auto"
                 )
         else:
             self._tts_provider, self._voice_mode = build_hybrid_tts_provider(
@@ -286,7 +284,7 @@ class DesktopVoiceBackend:
         voice = self._resolve_effective_voice(is_private=is_private)
         self._stop_event.clear()
         self._streamer.replace(cleaned, voice=voice, is_private=is_private)
-        self._speech_thread = getattr(self._streamer, '_worker', None)
+        self._speech_thread = getattr(self._streamer, "_worker", None)
 
     def speak(self, text: str, *, is_private: bool = False) -> None:
         """Synthesize and play assistant text in a background worker without blocking Qt UI."""
@@ -299,7 +297,7 @@ class DesktopVoiceBackend:
             self._stream_active = False
         self._stop_event.clear()
         self._streamer.replace(cleaned, voice=voice, is_private=is_private)
-        self._speech_thread = getattr(self._streamer, '_worker', None)
+        self._speech_thread = getattr(self._streamer, "_worker", None)
 
     def shutdown_stream(self) -> None:
         """Interrupt speech and stop the background TTS queue worker cleanly."""

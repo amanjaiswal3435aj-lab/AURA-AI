@@ -113,6 +113,7 @@ class ChatWorkspace(QWidget):
     model_menu_requested = Signal()
 
     screen_capture_requested = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._entries: list[tuple[str, str]] = []

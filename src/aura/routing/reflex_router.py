@@ -407,6 +407,7 @@ def switch_ollama_model(
             unload_ollama_model(loaded, base_url=base_url)
     return target_model
 
+
 def unload_all_ollama_models(
     base_url: str = "http://127.0.0.1:11434",
     timeout: float = 2.0,
@@ -417,6 +418,7 @@ def unload_all_ollama_models(
         if unload_ollama_model(name, base_url=base_url, timeout=timeout):
             unloaded.append(name)
     return unloaded
+
 
 def wait_for_ollama_eviction(
     excluded_model: str = "",

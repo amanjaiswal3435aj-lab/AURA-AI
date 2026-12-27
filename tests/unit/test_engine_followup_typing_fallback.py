@@ -91,6 +91,7 @@ def test_followup_falls_back_to_resolve_or_focus_when_typed_false(
     assert len(typing_calls) == 1
     assert focus_calls == [{"app_name": "chrome.exe", "stored_hwnd": 55123}]
 
+
 def test_agent_engine_run_stubbed_followup_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

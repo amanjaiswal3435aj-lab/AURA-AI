@@ -43,9 +43,7 @@ _STOPWORDS = frozenset(
 
 def _tokenize(text: str) -> set[str]:
     return {
-        tok
-        for tok in _TOKEN_RE.findall(text.lower())
-        if len(tok) > 1 and tok not in _STOPWORDS
+        tok for tok in _TOKEN_RE.findall(text.lower()) if len(tok) > 1 and tok not in _STOPWORDS
     }
 
 

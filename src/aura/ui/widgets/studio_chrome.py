@@ -301,8 +301,10 @@ class _StudioNavRow(QFrame):
         emerald_bg = "#0E261F" if self._is_dark else "#ECFDF5"
         emerald_border = "#1A5240" if self._is_dark else "#6EE7B7"
         emerald_fg = "#34D399" if self._is_dark else "#047857"
-        pill_bg = "#133B2E" if (self._active and self._is_dark) else (
-            "#D1FAE5" if self._active else p.elevated_bg
+        pill_bg = (
+            "#133B2E"
+            if (self._active and self._is_dark)
+            else ("#D1FAE5" if self._active else p.elevated_bg)
         )
         pill_fg = emerald_fg if self._active else p.text_muted
 

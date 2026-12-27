@@ -163,9 +163,7 @@ class TurnScopedPerceptionBuffer:
         self._entries: list[tuple[float, PerceptionSnapshot]] = []
 
     def _prune_locked(self, now: float) -> None:
-        self._entries = [
-            (ts, snap) for ts, snap in self._entries if (now - ts) < self._ttl_seconds
-        ]
+        self._entries = [(ts, snap) for ts, snap in self._entries if (now - ts) < self._ttl_seconds]
 
     def stage(self, snapshot: PerceptionSnapshot) -> bool:
         """Stage a non-private, non-empty snapshot for consumption by the next turn."""
@@ -192,9 +190,7 @@ class TurnScopedPerceptionBuffer:
 
     def consume_external_payloads(self) -> tuple[str, ...]:
         """Consume snapshots formatted for ContextBuilder external_content input."""
-        return tuple(
-            format_snapshot_for_prompt_payload(snap) for snap in self.consume_for_turn()
-        )
+        return tuple(format_snapshot_for_prompt_payload(snap) for snap in self.consume_for_turn())
 
     def pending_count(self) -> int:
         """Return count of currently staged, unexpired snapshots without consuming them."""
@@ -206,6 +202,7 @@ class TurnScopedPerceptionBuffer:
         """Drop all staged snapshots immediately."""
         with self._lock:
             self._entries.clear()
+
 
 _EPHEMERAL_EXT_BLOCK_RE = re.compile(
     r"<external_content\b[^>]*\bpersist\s*=\s*[\"']false[\"'][^>]*>"

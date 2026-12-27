@@ -194,9 +194,7 @@ def test_native_voice_mode_resolution_skips_probe_and_keeps_privacy_gate(monkeyp
 def test_application_wires_shared_resolve_voice_mode() -> None:
     app_src = Path("src/aura/core/application.py").read_text(encoding="utf-8")
     tree = ast.parse(app_src)
-    top_names = {
-        n.name for n in tree.body if isinstance(n, ast.FunctionDef)
-    }
+    top_names = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     assert "_resolve_voice_mode" not in top_names
     assert "_build_hybrid_tts_from_env" not in top_names
     assert "from aura.voice.router import resolve_voice_mode" in app_src

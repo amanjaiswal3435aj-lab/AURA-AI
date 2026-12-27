@@ -52,6 +52,7 @@ def test_companion_orb_widget_cadence_resets_on_interrupt() -> None:
         orb.close()
         orb.deleteLater()
 
+
 def test_queued_tts_streamer_emits_cadence_and_suppresses_private_mode() -> None:
     pulses: list[float] = []
     spoken: list[str] = []

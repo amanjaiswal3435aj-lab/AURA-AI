@@ -274,7 +274,6 @@ class IntegrationsView(QWidget):
                 counts.append(f"{plat.value}={count}")
             self._bridge_status_label.setText("Messaging Bridge: " + ", ".join(counts))
 
-
     def set_external_governance(
         self,
         registry: object,

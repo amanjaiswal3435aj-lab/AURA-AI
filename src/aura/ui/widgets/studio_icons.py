@@ -229,8 +229,14 @@ def render_studio_icon(
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(color), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         for dx, dy in (
-            (0, -1.0), (0, 1.0), (-1.0, 0), (1.0, 0),
-            (-0.71, -0.71), (0.71, 0.71), (-0.71, 0.71), (0.71, -0.71),
+            (0, -1.0),
+            (0, 1.0),
+            (-1.0, 0),
+            (1.0, 0),
+            (-0.71, -0.71),
+            (0.71, 0.71),
+            (-0.71, 0.71),
+            (0.71, -0.71),
         ):
             p.drawLine(
                 QPointF(s * (0.50 + dx * 0.30), s * (0.50 + dy * 0.30)),

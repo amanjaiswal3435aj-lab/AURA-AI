@@ -137,8 +137,10 @@ class _TimelineStepWidget(QFrame):
         else:
             self.setStyleSheet("_TimelineStepWidget { background: transparent; border: none; }")
             title_fg = p.text_primary if self._state != "queued" else p.text_secondary
-            sub_fg = "#34D399" if (self._state in {"success", "completed"} and is_dark) else (
-                "#047857" if self._state in {"success", "completed"} else p.text_muted
+            sub_fg = (
+                "#34D399"
+                if (self._state in {"success", "completed"} and is_dark)
+                else ("#047857" if self._state in {"success", "completed"} else p.text_muted)
             )
             self._title_label.setStyleSheet(
                 f"color: {title_fg}; font-size: 12px; font-weight: 500;"

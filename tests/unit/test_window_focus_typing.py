@@ -50,6 +50,7 @@ def test_type_search_uses_youtube_slash_shortcut_when_uia_unavailable() -> None:
         (window_focus._VK_RETURN, False),
     ]
 
+
 def test_get_active_window_info_returns_none_off_windows():
     from unittest.mock import patch
 

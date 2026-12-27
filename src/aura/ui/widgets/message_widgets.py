@@ -383,9 +383,7 @@ class CodeBlockCard(QFrame):
             self,
         )
         self._line_numbers.setFont(font)
-        self._line_numbers.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
-        )
+        self._line_numbers.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self._line_numbers.setFixedWidth(34)
         code_body.addWidget(self._line_numbers)
 

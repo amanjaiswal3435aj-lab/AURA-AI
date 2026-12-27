@@ -223,6 +223,7 @@ def test_unload_ollama_on_exit_evicts_outside_pytest(
     assert all_timeouts == [2.0, 2.0]
     assert fallback_calls == [("gemma3:4b", 2.0)]
 
+
 def test_load_ollama_model_posts_forever_payload_and_logs_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -325,6 +326,7 @@ def test_main_window_switch_and_load_orders_evict_wait_preload_and_skips_stale(
             events.append(f"wait:{excluded}") or True
         ),
     )
+
     def _fake_load(
         model: str,
         base_url: str = "http://127.0.0.1:11434",
@@ -387,6 +389,7 @@ def test_main_window_switch_and_load_orders_evict_wait_preload_and_skips_stale(
         is False
     )
     assert events == []
+
 
 def test_main_window_switch_and_load_evicts_if_closing_mid_load(
     monkeypatch: pytest.MonkeyPatch,

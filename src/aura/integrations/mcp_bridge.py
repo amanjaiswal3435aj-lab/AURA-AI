@@ -140,7 +140,7 @@ class McpStdioClient:
                     self._stderr_tail.append(text[:500])
                     if len(self._stderr_tail) > 50:
                         del self._stderr_tail[:-50]
-        except (asyncio.CancelledError, OSError):
+        except asyncio.CancelledError, OSError:
             return
 
     async def start(self) -> None:
@@ -199,9 +199,7 @@ class McpStdioClient:
 
             if not line_bytes:
                 await self.close()
-                raise McpBridgeError(
-                    f"MCP server '{self.server_name}' closed stdout unexpectedly."
-                )
+                raise McpBridgeError(f"MCP server '{self.server_name}' closed stdout unexpectedly.")
 
             try:
                 response = json.loads(line_bytes.decode("utf-8"))
@@ -392,7 +390,6 @@ class McpClientRegistry:
                 if hasattr(res, "__await__"):
                     await res
 
-
     def _ensure_external_registry(self) -> object:
         reg = getattr(self, "_external_registry", None)
         if reg is None:
@@ -453,7 +450,6 @@ class McpClientRegistry:
             raise McpBridgeError(f"Unknown MCP server '{server_name}'.")
         raw = await server.call_tool(tool_name, arguments or {}, approved=approved)
         return fence_mcp_tool_output(server_name, tool_name, raw)
-
 
     def launch_stdio_server(
         self,

@@ -96,6 +96,8 @@ async def test_open_website_with_search_query_builds_search_url(tmp_path: Path) 
         }
     finally:
         await app.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_direct_website_open_bypasses_react_loop(
     tmp_path: Path,

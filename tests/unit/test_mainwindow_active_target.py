@@ -61,6 +61,7 @@ def test_on_engine_run_completed_refreshes_target() -> None:
     window.on_engine_run_completed()
     assert "cloudlens audit" in window.active_target_label.text
 
+
 class _FakeSignal:
     def __init__(self) -> None:
         self.callbacks: list[object] = []
@@ -93,6 +94,7 @@ def test_bind_engine_signals_connects_completion_hooks() -> None:
     window.session_context = _FakeSession(last_search_query="turn sync")
     worker.turn_completed.emit({"ok": True})
     assert "turn sync" in window.active_target_label.text
+
 
 def test_bind_engine_signals_skips_duplicate_worker_binding() -> None:
     class _CountingSignal:
@@ -128,6 +130,7 @@ def test_bind_engine_signals_skips_duplicate_worker_binding() -> None:
     window.bind_engine_signals(worker, force=True)
     assert worker.finished.connect_calls == 2
 
+
 def test_mainwindow_offscreen_reset_button_click_updates_target_label(
     monkeypatch,
 ) -> None:
@@ -149,9 +152,7 @@ def test_mainwindow_offscreen_reset_button_click_updates_target_label(
     status_bar.addWidget(window.active_target_label)
     status_bar.addPermanentWidget(window.reset_target_button)
     window.setStatusBar(status_bar)
-    window.reset_target_button.clicked.connect(
-        lambda: window.on_reset_active_target_clicked()
-    )
+    window.reset_target_button.clicked.connect(lambda: window.on_reset_active_target_clicked())
 
     ctx = SimpleNamespace(
         active_hwnd=98765,

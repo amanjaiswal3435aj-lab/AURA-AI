@@ -355,9 +355,7 @@ def test_mainwindow_cross_thread_mode_filter_and_status_bar(tmp_path) -> None:
             app.processEvents()
             assert win.statusBar().currentMessage() == "Worker thread status test"
 
-        thread_warnings = [
-            w for w in qt_warnings if "different thread" in w or "startTimer" in w
-        ]
+        thread_warnings = [w for w in qt_warnings if "different thread" in w or "startTimer" in w]
         assert not slot_errors, f"Unexpected slot errors: {slot_errors}"
         assert not thread_warnings, f"Qt thread warnings: {thread_warnings}"
     finally:
@@ -368,6 +366,7 @@ def test_mainwindow_cross_thread_mode_filter_and_status_bar(tmp_path) -> None:
         episodic_store = getattr(application, "_episodic_store", None)
         if episodic_store is not None:
             episodic_store.close()
+
 
 def test_poll_connectivity_async_uses_configured_base_url(monkeypatch):
     import threading

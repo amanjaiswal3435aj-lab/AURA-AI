@@ -1237,8 +1237,19 @@ class Win32ApplicationBackend:
             max_nodes = 260
             max_depth = 6
             interesting_types = {
-                50000, 50002, 50003, 50004, 50005, 50007, 50011,
-                50013, 50015, 50018, 50019, 50024, 50030,
+                50000,
+                50002,
+                50003,
+                50004,
+                50005,
+                50007,
+                50011,
+                50013,
+                50015,
+                50018,
+                50019,
+                50024,
+                50030,
             }
 
             while queue and visited < max_nodes:
@@ -1263,8 +1274,10 @@ class Win32ApplicationBackend:
                         logger.debug("Skipping unreadable UIA element: %s", exc)
                         continue
 
-                    if not offscreen and (name or auto_id) and (
-                        ctype in interesting_types or bool(name)
+                    if (
+                        not offscreen
+                        and (name or auto_id)
+                        and (ctype in interesting_types or bool(name))
                     ):
                         total_found += 1
                         if len(controls) < max_controls:
@@ -2214,9 +2227,7 @@ class InspectWindowUITool(BaseTool[InspectWindowUIInput, InspectWindowUIOutput])
 
         inspect_fn = getattr(self._backend, "inspect_window_ui", None)
         if not callable(inspect_fn):
-            raise ToolExecutionError(
-                "Active WindowsAppBackend does not support inspect_window_ui."
-            )
+            raise ToolExecutionError("Active WindowsAppBackend does not support inspect_window_ui.")
         mode, raw_controls, total_found = inspect_fn(
             target.hwnd,
             max_controls=params.max_controls,

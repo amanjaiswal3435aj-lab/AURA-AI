@@ -101,6 +101,7 @@ def list_extension_rows(registry: AuthorizedExternalRegistry) -> list[ExternalEx
         )
     return sorted(rows, key=lambda r: r.source_id)
 
+
 def revoke_extension(
     source_id: str,
     *,

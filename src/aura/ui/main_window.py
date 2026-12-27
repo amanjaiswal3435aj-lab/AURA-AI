@@ -153,6 +153,7 @@ def reset_active_session_target(session_ctx: object) -> None:
         if hasattr(session_ctx, attr):
             setattr(session_ctx, attr, None)
 
+
 class MainWindow(QMainWindow):
     quit_requested = Signal()
     notification_requested = Signal(str, str)
@@ -232,6 +233,7 @@ class MainWindow(QMainWindow):
 
         if connected:
             bound_ids.add(worker_id)
+
     def on_reset_active_target_clicked(self, *, clear_bound_engines: bool = False) -> None:
         """One-click reset for active browser window and project path state."""
         session_ctx = getattr(self, "session_context", None) or getattr(self, "_session_ctx", None)
@@ -260,6 +262,7 @@ class MainWindow(QMainWindow):
                 bound_ids.clear()
 
         self.refresh_active_target_indicator()
+
     def __init__(
         self,
         bridge: AsyncBackendBridge,
@@ -945,12 +948,8 @@ class MainWindow(QMainWindow):
         self._studio_title_bar.maximize_requested.connect(self._toggle_maximize_window)
         self._studio_title_bar.close_requested.connect(self.close)
         self._studio_top_bar.search_clicked.connect(self.open_command_palette)
-        self._studio_sidebar_footer.settings_requested.connect(
-            lambda: self.select_page("settings")
-        )
-        self._chat_workspace.screen_capture_requested.connect(
-            self._on_tray_ask_about_screen
-        )
+        self._studio_sidebar_footer.settings_requested.connect(lambda: self.select_page("settings"))
+        self._chat_workspace.screen_capture_requested.connect(self._on_tray_ask_about_screen)
         self._studio_sidebar_footer.theme_toggle_requested.connect(self._on_toggle_theme)
         self._studio_inspector.stop_requested.connect(self.cancel_active_task)
         self._studio_inspector.health_check_requested.connect(self._on_tray_health_check)
@@ -1097,9 +1096,7 @@ class MainWindow(QMainWindow):
             minimize_to_tray=self._preferences.minimize_to_tray,
             health_poll_interval_seconds=self._preferences.health_poll_interval_seconds,
             health_alert_cooldown_seconds=self._preferences.health_alert_cooldown_seconds,
-            active_window_perception_enabled=(
-                self._preferences.active_window_perception_enabled
-            ),
+            active_window_perception_enabled=(self._preferences.active_window_perception_enabled),
         )
         self._persist_preferences(self._preferences)
         self.statusBar().showMessage(f"Switched to {new_mode.value} theme", 3000)
@@ -1621,11 +1618,7 @@ class MainWindow(QMainWindow):
 
         if not self._is_bridge_available():
             return
-        target = (
-            model_id
-            or os.environ.get("AURA_OLLAMA_MODEL", "")
-            or "gemma3:4b"
-        ).strip()
+        target = (model_id or os.environ.get("AURA_OLLAMA_MODEL", "") or "gemma3:4b").strip()
         if not target:
             return
         log = logging.getLogger(__name__)
@@ -2345,7 +2338,7 @@ class MainWindow(QMainWindow):
         """Return True when executing on this window's Qt GUI thread."""
         try:
             obj_thread = self.thread()
-        except (AttributeError, RuntimeError):
+        except AttributeError, RuntimeError:
             return True
         if obj_thread is None:
             return True
@@ -2689,9 +2682,7 @@ class MainWindow(QMainWindow):
                 "https://api.groq.com/openai/v1",
             )
             try:
-                is_online = bool(
-                    probe_internet(probe_url=base_url, timeout_seconds=1.5)
-                )
+                is_online = bool(probe_internet(probe_url=base_url, timeout_seconds=1.5))
             except Exception:
                 is_online = False
             finally:
@@ -2791,9 +2782,7 @@ class MainWindow(QMainWindow):
         chat_is_private = bool(chat_route.is_private)
         chat_prefs = getattr(self, "_preferences", None)
         self.capture_and_stage_active_window(
-            enabled=bool(
-                getattr(chat_prefs, "active_window_perception_enabled", False)
-            ),
+            enabled=bool(getattr(chat_prefs, "active_window_perception_enabled", False)),
             is_private=chat_is_private,
         )
         stream_backend = getattr(self, "_desktop_voice_backend", None)
@@ -2858,8 +2847,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Response complete{self._routing_mode_label()}", 3000)
             self._chat_workspace.set_last_latency(time.perf_counter() - turn_started)
             is_talking = bool(
-                stream_backend is not None
-                and getattr(stream_backend, "is_speaking", False)
+                stream_backend is not None and getattr(stream_backend, "is_speaking", False)
             )
             if not is_talking:
                 self._set_orb_state("idle")
@@ -2903,9 +2891,7 @@ class MainWindow(QMainWindow):
         agent_route = self._get_reflex_router().decide(user_request, is_online=False)
         agent_prefs = getattr(self, "_preferences", None)
         self.capture_and_stage_active_window(
-            enabled=bool(
-                getattr(agent_prefs, "active_window_perception_enabled", False)
-            ),
+            enabled=bool(getattr(agent_prefs, "active_window_perception_enabled", False)),
             is_private=bool(agent_route.is_private),
         )
         self._set_orb_state("acting", detail=agent_route.model)
@@ -2922,7 +2908,7 @@ class MainWindow(QMainWindow):
                 agent_route.acknowledgment,
                 is_private=agent_route.is_private,
             )
-        if hasattr(self, 'bind_engine_signals') and hasattr(self, 'agent_engine'):
+        if hasattr(self, "bind_engine_signals") and hasattr(self, "agent_engine"):
             self.bind_engine_signals(self.agent_engine)
 
         conv_id = self._active_conversation_id
@@ -4837,11 +4823,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_web_watcher_poll_tick(self) -> None:
-        if (
-            self._force_closing
-            or self._web_watcher_paused
-            or not self._is_bridge_available()
-        ):
+        if self._force_closing or self._web_watcher_paused or not self._is_bridge_available():
             return
         try:
             self.trigger_web_watcher_check(force_all=False)
@@ -4861,8 +4843,6 @@ class MainWindow(QMainWindow):
         self.set_web_watcher_paused(not self._web_watcher_paused)
         state_label = "paused" if self._web_watcher_paused else "resumed"
         self._on_automation_status_message(f"Web watcher {state_label}.")
-
-
 
 
 _AGENT_ACTION_VERB_RE = re.compile(
@@ -4901,7 +4881,6 @@ def should_route_to_agent(
     if _AGENT_QUESTION_PREFIX_RE.match(cleaned) and not _AGENT_MULTI_STEP_RE.search(cleaned):
         return False
     return bool(_AGENT_ACTION_VERB_RE.match(cleaned) or _AGENT_MULTI_STEP_RE.search(cleaned))
-
 
     def _on_external_extension_revoked(self, source_id: str) -> None:
         """Update status bar and active tool indicators after an extension is revoked."""

@@ -30,8 +30,11 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Install Python 3.14.10
+        run: uv python install 3.14.10
+
       - name: Sync locked environment
-        run: uv sync --locked --group dev
+        run: uv sync --locked --group dev --python 3.14.10
 
       - name: Run governance gate
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_governance.ps1

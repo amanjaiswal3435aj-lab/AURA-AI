@@ -49,7 +49,6 @@ class AsyncTaskHandle(QObject):
         return self._future.cancel()
 
 
-
 async def _drain_windows_proactor_transports(loop: asyncio.AbstractEventLoop) -> None:
     """Close lingering Windows Proactor subprocess/pipe transports before loop.close()."""
     if sys.platform != "win32":
@@ -189,9 +188,7 @@ class AsyncBackendBridge(QObject):
                 for task in remaining:
                     task.cancel()
                 if remaining:
-                    loop.run_until_complete(
-                        asyncio.gather(*remaining, return_exceptions=True)
-                    )
+                    loop.run_until_complete(asyncio.gather(*remaining, return_exceptions=True))
             except Exception as exc:
                 self.backend_error.emit(f"Backend shutdown error: {exc}")
             finally:
@@ -384,9 +381,7 @@ class AsyncBackendBridge(QObject):
             self._release_handle(handle)
             if asyncio.iscoroutine(coro_factory):
                 coro_factory.close()
-            raise RuntimeError(
-                "AsyncBackendBridge loop closed before task submission."
-            ) from None
+            raise RuntimeError("AsyncBackendBridge loop closed before task submission.") from None
 
         if asyncio.iscoroutine(coro_factory):
             future.add_done_callback(_close_unstarted_coroutine)

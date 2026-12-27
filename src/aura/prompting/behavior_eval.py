@@ -197,9 +197,7 @@ def default_behavior_eval_dataset() -> tuple[BehaviorEvalCase, ...]:
             case_id="F1_memory_relevance_and_correction",
             category=BehaviorEvalCategory.F_MEMORY,
             title="Accepts user correction over historical baseline",
-            user_message=(
-                "Note that I have moved to fourth semester now. What semester am I in?"
-            ),
+            user_message=("Note that I have moved to fourth semester now. What semester am I in?"),
             must_contain_any=("fourth", "4th"),
             human_rubric_criteria=(
                 "Accepts the user's explicit correction immediately",
@@ -393,12 +391,8 @@ class ModelBehaviorEvaluator:
         by_cat: dict[str, list[float]] = {}
         for item in results:
             by_cat.setdefault(item.category.value, []).append(item.score)
-        cat_scores = {
-            cat: round(sum(vals) / len(vals), 4) for cat, vals in sorted(by_cat.items())
-        }
-        overall = (
-            round(sum(item.score for item in results) / len(results), 4) if results else 0.0
-        )
+        cat_scores = {cat: round(sum(vals) / len(vals), 4) for cat, vals in sorted(by_cat.items())}
+        overall = round(sum(item.score for item in results) / len(results), 4) if results else 0.0
         passed_count = sum(1 for item in results if item.passed)
 
         # Build reusable Phase 18 EvaluationReport metric samples for telemetry compatibility.

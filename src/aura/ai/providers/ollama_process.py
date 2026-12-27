@@ -22,7 +22,7 @@ def _is_ollama_reachable(base_url: str, timeout: float = 0.5) -> bool:
     try:
         with _NO_PROXY_OPENER.open(tags_url, timeout=timeout) as resp:
             return 200 <= resp.status < 300
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except urllib.error.URLError, TimeoutError, OSError:
         return False
 
 

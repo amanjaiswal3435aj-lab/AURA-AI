@@ -11,8 +11,7 @@ def test_should_route_action_commands_from_chat() -> None:
     assert should_route_to_agent("Please click the play button", mode="chat") is True
     assert should_route_to_agent("switch to VS Code", mode="chat") is True
     assert (
-        should_route_to_agent("search for lofi beats and open the first video", mode="chat")
-        is True
+        should_route_to_agent("search for lofi beats and open the first video", mode="chat") is True
     )
 
 
@@ -24,9 +23,7 @@ def test_should_keep_conversational_questions_in_chat() -> None:
 
 def test_should_respect_explicit_agent_mode_and_auto_route_toggle() -> None:
     assert should_route_to_agent("What is an AVL tree rotation?", mode="agent") is True
-    assert (
-        should_route_to_agent("open Chrome", mode="chat", auto_route=False) is False
-    )
+    assert should_route_to_agent("open Chrome", mode="chat", auto_route=False) is False
     assert should_route_to_agent("", mode="chat", auto_route=True) is False
 
 

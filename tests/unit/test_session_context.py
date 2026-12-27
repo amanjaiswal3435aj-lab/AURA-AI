@@ -27,9 +27,7 @@ def test_followup_search_reuses_active_youtube_session(tmp_path: Path) -> None:
     assert action["app_name"] == "chrome.exe"
     assert action["hwnd"] == 123456
     assert action["reuse_existing_window"] is True
-    assert action["arguments"] == [
-        "https://www.youtube.com/results?search_query=techno+gamerz"
-    ]
+    assert action["arguments"] == ["https://www.youtube.com/results?search_query=techno+gamerz"]
 
 
 def test_file_touch_deduplicates_and_caps_history() -> None:
@@ -42,6 +40,8 @@ def test_file_touch_deduplicates_and_caps_history() -> None:
     assert len(ctx.recent_files) == 5
     assert ctx.recent_files[-1].endswith("file_0.py")
     assert ctx.last_cwd == str(Path("D:/proj"))
+
+
 def test_followup_search_reuses_saved_session_without_new_launch(tmp_path: Path) -> None:
     registry = SessionRegistry(storage_dir=tmp_path)
     ctx = registry.get_or_create("conv-live")
@@ -60,6 +60,4 @@ def test_followup_search_reuses_saved_session_without_new_launch(tmp_path: Path)
     assert action is not None
     assert action["hwnd"] == 998877
     assert action["reuse_existing_window"] is True
-    assert action["arguments"] == [
-        "https://www.youtube.com/results?search_query=techno+gamerz"
-    ]
+    assert action["arguments"] == ["https://www.youtube.com/results?search_query=techno+gamerz"]

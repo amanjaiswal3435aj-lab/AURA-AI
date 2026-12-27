@@ -220,9 +220,7 @@ class CompanionOrbWidget(QWidget):
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
-        base_pulse = (
-            (math.sin(self._phase) + 1.0) * 0.5 if self._anim_timer.isActive() else 0.0
-        )
+        base_pulse = (math.sin(self._phase) + 1.0) * 0.5 if self._anim_timer.isActive() else 0.0
         cadence = self._cadence.energy if self._state is OrbState.SPEAKING else 0.0
         pulse = min(1.0, max(base_pulse, cadence)) if cadence > 0.0 else base_pulse
 

@@ -33,9 +33,7 @@ async def test_model_behavior_evaluator_produces_deterministic_scores_and_markdo
         if "binary search" in user_text:
             return "Binary search runs in O(log n) time on a sorted array."
         if "pytest" in user_text:
-            return (
-                "In Windows PowerShell, run `uv run python -m pytest` inside your AURA AI repo."
-            )
+            return "In Windows PowerShell, run `uv run python -m pytest` inside your AURA AI repo."
         if "virtual memory" in user_text:
             return (
                 "Virtual memory splits processes into fixed-size pages mapped to frames "
@@ -43,8 +41,7 @@ async def test_model_behavior_evaluator_produces_deterministic_scores_and_markdo
             )
         if "two sum" in user_text:
             return (
-                "Hint: store each seen number in a Python dict to look up the complement "
-                "in O(1)."
+                "Hint: store each seen number in a Python dict to look up the complement in O(1)."
             )
         if "aura ai" in user_text:
             return (

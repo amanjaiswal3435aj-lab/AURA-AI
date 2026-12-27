@@ -65,6 +65,7 @@ def test_tracker_persists_nudges_respects_cooldown_snooze_and_completion(tmp_pat
     tracker.complete_commitment(cmt_id)
     assert tracker.collect_due_nudges(lead_window=timedelta(hours=12)) == []
 
+
 def test_follow_up_tracker_closes_sqlite_connections_without_resource_warning(
     tmp_path: Path,
 ) -> None:

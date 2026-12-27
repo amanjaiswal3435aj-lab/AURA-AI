@@ -122,4 +122,3 @@ def test_settings_to_knowledge_config_wires_vision_options() -> None:
     assert kc.vision_model == "qwen3-vl:8b-instruct"
     assert kc.ollama_num_ctx == 4096
     assert kc.vision_timeout_seconds == s.ollama_read_timeout_seconds
-

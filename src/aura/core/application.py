@@ -399,9 +399,7 @@ class Application:
         for tool in create_windows_app_tools(
             allowed_applications=policy_config.allowed_applications,
             protected_processes=policy_config.protected_processes,
-            allow_unrestricted_applications=(
-                policy_config.allow_unrestricted_applications
-            ),
+            allow_unrestricted_applications=(policy_config.allow_unrestricted_applications),
         ):
             self._tool_registry.register(tool)
         for tool in create_desktop_ops_tools(settings.agent_approved_directories):
@@ -927,5 +925,3 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception:
         _report_startup_failure(logger)
         return 1
-
-

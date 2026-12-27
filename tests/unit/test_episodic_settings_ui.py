@@ -11,8 +11,7 @@ from aura.ui.widgets.settings_page import SettingsPage
 
 def _list_texts(page: SettingsPage) -> list[str]:
     return [
-        page._episodic_briefs_list.item(i).text()
-        for i in range(page._episodic_briefs_list.count())
+        page._episodic_briefs_list.item(i).text() for i in range(page._episodic_briefs_list.count())
     ]
 
 
@@ -85,6 +84,7 @@ def test_settings_page_episodic_preview_handles_unattached_empty_and_switching(
         page.deleteLater()
         store.close()
         profile_mgr.close()
+
 
 def test_main_window_settings_tab_auto_refreshes_episodic_briefs(tmp_path: Path) -> None:
     import logging

@@ -972,8 +972,7 @@ class BrowserInspectPageTool(BaseTool[BrowserInspectPageInput, BrowserInspectPag
         except BrowserError as exc:
             raise ToolExecutionError(str(exc)) from exc
         elements = [
-            BrowserInteractiveElement.model_validate(item)
-            for item in data.get("elements", [])
+            BrowserInteractiveElement.model_validate(item) for item in data.get("elements", [])
         ]
         return BrowserInspectPageOutput(
             tab_id=str(data.get("tab_id") or ""),

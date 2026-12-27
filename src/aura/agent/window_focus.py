@@ -86,6 +86,8 @@ def resolve_or_focus_browser_hwnd(
     if discovered is not None and focus_window_hwnd(discovered):
         return {"focused": True, "hwnd": discovered, "source": "discovered"}
     return {"focused": False, "hwnd": None, "source": "none"}
+
+
 _INPUT_KEYBOARD = 1
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
@@ -240,6 +242,7 @@ def type_search_in_browser_window(
     if submit:
         _send_vk(_VK_RETURN, ctrl=False)
     return {"typed": True, "method": "shortcut_ctrl_l", "hwnd": hwnd}
+
 
 def get_active_window_info(*, exclude_pid: int | None = None) -> dict[str, Any] | None:
     """Return foreground window HWND, PID, title, and executable name without changing focus."""

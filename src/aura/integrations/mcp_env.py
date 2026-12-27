@@ -86,9 +86,7 @@ def build_mcp_stdio_env(
 
     source = base_env if base_env is not None else os.environ
     env: dict[str, str] = {
-        key: source[key]
-        for key in _SAFE_BASE_ENV_KEYS
-        if key in source and source[key]
+        key: source[key] for key in _SAFE_BASE_ENV_KEYS if key in source and source[key]
     }
     # Enforce no-telemetry defaults for child MCP processes.
     env["DO_NOT_TRACK"] = "1"

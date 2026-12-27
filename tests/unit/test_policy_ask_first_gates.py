@@ -16,10 +16,13 @@ from aura.agent.policy import (
 def test_requires_ask_first_gate_classifier() -> None:
     assert requires_ask_first_gate("send_email", {"to": "team@example.com"}) is not None
     assert requires_ask_first_gate("checkout_cart", {"item": "gpu"}) is not None
-    assert requires_ask_first_gate(
-        "launch_application",
-        {"app_name": "chrome.exe", "arguments": ["reset password"]},
-    ) is not None
+    assert (
+        requires_ask_first_gate(
+            "launch_application",
+            {"app_name": "chrome.exe", "arguments": ["reset password"]},
+        )
+        is not None
+    )
     assert requires_ask_first_gate("delete_file", {"path": "D:/temp/notes.txt"}) is not None
     assert (
         requires_ask_first_gate(

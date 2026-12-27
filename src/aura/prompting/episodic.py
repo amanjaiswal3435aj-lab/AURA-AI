@@ -26,12 +26,14 @@ _EPHEMERAL_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+
 def _scrub_brief_text(text: str, *, max_len: int = 600) -> str:
     cleaned = _EPHEMERAL_BLOCK_RE.sub("", text)
     cleaned = _FENCE_TAG_RE.sub("", cleaned)
     cleaned = _OVERRIDE_LINE_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:max_len]
+
 
 @dataclass(frozen=True)
 class EpisodicBrief:
@@ -40,6 +42,7 @@ class EpisodicBrief:
     summary: str
     open_items: tuple[str, ...] = ()
     created_at: str = ""
+
 
 class EpisodicStore:
     def __init__(self, db_path: Path) -> None:

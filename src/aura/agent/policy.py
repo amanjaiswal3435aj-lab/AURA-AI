@@ -396,7 +396,6 @@ def _extract_string_candidates(
     return candidates
 
 
-
 _ASK_FIRST_TOOL_PREFIXES: tuple[str, ...] = (
     "send_",
     "email_",
@@ -458,6 +457,7 @@ def requires_ask_first_gate(
         return "Ask-First gate triggered by destructive shell command."
 
     return None
+
 
 class PolicyEngine:
     """Deterministic permission evaluator independent of AI model output."""
@@ -977,10 +977,7 @@ class PolicyEngine:
                 if act == "type" and raw_sel and is_sensitive_form_field(str(raw_sel)):
                     return PolicyDecision(
                         decision=PolicyDecisionKind.DENY,
-                        reason=(
-                            f"Sensitive selector '{raw_sel}' is blocked for "
-                            f"tool '{name}'."
-                        ),
+                        reason=(f"Sensitive selector '{raw_sel}' is blocked for tool '{name}'."),
                         tool_name=name,
                         risk_level=risk,
                     )
@@ -1053,10 +1050,7 @@ class PolicyEngine:
         ):
             return PolicyDecision(
                 decision=PolicyDecisionKind.ALLOW,
-                reason=(
-                    f"Reversible tool '{name}' permitted under autonomous "
-                    "execution policy."
-                ),
+                reason=(f"Reversible tool '{name}' permitted under autonomous execution policy."),
                 tool_name=name,
                 risk_level=risk,
             )

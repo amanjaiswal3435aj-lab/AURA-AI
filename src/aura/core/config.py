@@ -185,6 +185,7 @@ class Settings(BaseSettings):
     @property
     def effective_local_model(self) -> str:
         return self.ai_default_model or self.router_local_model
+
     router_cloud_model: str = Field(default="gpt-4o", min_length=1, max_length=200)
     router_cloud_enabled: bool = True
     router_complexity_char_threshold: int = Field(default=240, ge=40, le=10000)

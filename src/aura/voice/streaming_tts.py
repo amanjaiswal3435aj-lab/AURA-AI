@@ -159,9 +159,7 @@ class SentenceStreamChunker:
     def _drain_ready(self, *, force: bool) -> list[str]:
         results: list[str] = []
         min_len = (
-            self._first_sentence_min_chars
-            if self._emitted_count == 0
-            else self._min_sentence_chars
+            self._first_sentence_min_chars if self._emitted_count == 0 else self._min_sentence_chars
         )
 
         search_from = 0
@@ -381,9 +379,7 @@ class QueuedTtsStreamer:
                 self._speaking = True
             self._emit_state("speaking")
             cadence_level = (
-                0.0
-                if job.is_private
-                else min(1.0, 0.35 + (min(len(job.text), 120) / 185.0))
+                0.0 if job.is_private else min(1.0, 0.35 + (min(len(job.text), 120) / 185.0))
             )
             self._emit_cadence(cadence_level)
             try:

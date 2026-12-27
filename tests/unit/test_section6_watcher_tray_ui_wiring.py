@@ -191,6 +191,7 @@ async def test_mainwindow_watcher_timer_alerts_cooldown_and_overlap_guard(
         window.close()
         bridge.stop()
 
+
 def test_bridge_submit_closes_unstarted_direct_coroutine_without_warning(
     tmp_path: Path,
 ) -> None:
@@ -236,9 +237,7 @@ def test_bridge_submit_closes_unstarted_direct_coroutine_without_warning(
             )
             del coro
             gc.collect()
-        unawaited = [
-            str(w.message) for w in caught if "was never awaited" in str(w.message)
-        ]
+        unawaited = [str(w.message) for w in caught if "was never awaited" in str(w.message)]
         assert ran is False
         assert unawaited == []
     finally:

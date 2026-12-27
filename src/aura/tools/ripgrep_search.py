@@ -95,7 +95,7 @@ def run_ripgrep_search(
             timeout=timeout_seconds,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return None
 
     # ripgrep exit codes: 0 = matches found, 1 = no matches, 2+ = error

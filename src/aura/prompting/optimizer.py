@@ -271,9 +271,7 @@ class PromptOptimizer:
         messages.append(Message(role=MessageRole.USER, content=current_user_message))
 
         # Recompute final token count directly from assembled messages.
-        final_tokens = sum(
-            estimate_message_tokens(m.content, self._estimator) for m in messages
-        )
+        final_tokens = sum(estimate_message_tokens(m.content, self._estimator) for m in messages)
         if dropped_sections:
             warnings.append(f"Trimmed lower-priority context: {', '.join(dropped_sections)}")
 

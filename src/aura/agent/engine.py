@@ -167,8 +167,8 @@ class _ReactNextAction(BaseModel):
 _REACT_SYSTEM_PROMPT = (
     "You are AURA AI, an autonomous Windows desktop and browser operator. "
     "Execute the user goal step by step by observing state before acting. "
-    "Choose exactly ONE next tool call (decision=\"call_tool\") or finish "
-    "(decision=\"finish\") once the goal is verified complete or blocked. "
+    'Choose exactly ONE next tool call (decision="call_tool") or finish '
+    '(decision="finish") once the goal is verified complete or blocked. '
     "For websites, prefer browser_navigate/browser_inspect_page/browser_interact. "
     "For desktop apps, prefer launch_application/list_windows/activate_window/"
     "inspect_window_ui/interact_ui_control/type_into_focused_field/"
@@ -424,9 +424,7 @@ def _format_direct_tool_response(result: ToolExecutionResult) -> str | None:
                 free_b = d.get("free_bytes")
                 total_b = d.get("total_bytes")
                 pct = (
-                    d.get("percent_used")
-                    if d.get("percent_used") is not None
-                    else d.get("percent")
+                    d.get("percent_used") if d.get("percent_used") is not None else d.get("percent")
                 )
                 if (
                     isinstance(free_b, (int, float))
@@ -448,11 +446,7 @@ def _format_direct_tool_response(result: ToolExecutionResult) -> str | None:
             if not isinstance(iface, dict) or not iface.get("is_up"):
                 continue
             v4_list = iface.get("ipv4_addresses")
-            first_v4 = (
-                v4_list[0]
-                if isinstance(v4_list, list) and v4_list
-                else iface.get("ipv4")
-            )
+            first_v4 = v4_list[0] if isinstance(v4_list, list) and v4_list else iface.get("ipv4")
             if first_v4:
                 ips.append(f"{iface.get('name')}: {first_v4}")
         detail = f" ({', '.join(ips[:4])})" if ips else ""
@@ -572,11 +566,7 @@ def _format_direct_tool_response(result: ToolExecutionResult) -> str | None:
     if tool == "list_audio_devices":
         devices = out.get("devices")
         if isinstance(devices, list):
-            names = [
-                str(d.get("name") or "device")
-                for d in devices[:6]
-                if isinstance(d, dict)
-            ]
+            names = [str(d.get("name") or "device") for d in devices[:6] if isinstance(d, dict)]
             detail = f": {'; '.join(names)}" if names else ""
             return f"Found {len(devices)} audio device(s){detail}."
 
@@ -585,16 +575,8 @@ def _format_direct_tool_response(result: ToolExecutionResult) -> str | None:
         if isinstance(procs, list):
             if not procs:
                 return "No unresponsive or frozen applications detected."
-            names = [
-                str(p.get("name") or "process")
-                for p in procs[:6]
-                if isinstance(p, dict)
-            ]
-            return (
-                f"Found {len(procs)} unresponsive process(es): "
-                + ", ".join(names)
-                + "."
-            )
+            names = [str(p.get("name") or "process") for p in procs[:6] if isinstance(p, dict)]
+            return f"Found {len(procs)} unresponsive process(es): " + ", ".join(names) + "."
 
     if tool == "git_inspect_repo":
         branch = out.get("branch") or "HEAD"
@@ -605,8 +587,7 @@ def _format_direct_tool_response(result: ToolExecutionResult) -> str | None:
         if clean:
             return f"Git branch '{branch}' is clean."
         return (
-            f"Git branch '{branch}': {staged} staged, "
-            f"{unstaged} unstaged, {untracked} untracked."
+            f"Git branch '{branch}': {staged} staged, {unstaged} unstaged, {untracked} untracked."
         )
 
     summary = out.get("summary")
@@ -677,7 +658,6 @@ def _map_tool_status_to_step_status(status: ToolExecutionStatus) -> StepStatus:
     return StepStatus.FAILED
 
 
-
 def _call_recorder(
     recorder: object,
     primary_kwargs: dict[str, object],
@@ -731,6 +711,7 @@ def _record_session_artifact_context(
             {"path": path_str, "operation": lowered},
         )
 
+
 class AgentEngine:
     def record_completed_tool_artifacts(
         self,
@@ -738,7 +719,7 @@ class AgentEngine:
         arguments: dict[str, object] | None,
         session_ctx: object = None,
     ) -> None:
-        ctx = session_ctx if session_ctx is not None else getattr(self, '_session_ctx', None)
+        ctx = session_ctx if session_ctx is not None else getattr(self, "_session_ctx", None)
         _record_session_artifact_context(ctx, tool_name, arguments)
 
     """Coordinate interpretation, planning, controlled tool execution, and reporting."""
@@ -886,9 +867,8 @@ class AgentEngine:
         model_id: str | None,
     ) -> str:
         """Produce a grounded response citing verified outputs and explicit gaps."""
-        if (
-            self._config.fast_synthesis_for_direct_tools
-            and _is_direct_fast_synthesis_eligible(goal, all_tool_results, gaps)
+        if self._config.fast_synthesis_for_direct_tools and _is_direct_fast_synthesis_eligible(
+            goal, all_tool_results, gaps
         ):
             direct_text = _format_direct_tool_response(all_tool_results[0])
             if direct_text:
@@ -1054,39 +1034,35 @@ class AgentEngine:
             goal = active_plan.goal
         else:
             specs = self._executor.registry.list_specs()
-            _sid = str(session_id or conversation_id or 'desktop-default')
+            _sid = str(session_id or conversation_id or "desktop-default")
             _session_ctx = self._session_registry.get_or_create(_sid)
             _followup = _session_ctx.build_followup_browser_action(user_request)
             if _followup is not None:
-                _followup_query = str(_followup.get('query') or '').strip()
+                _followup_query = str(_followup.get("query") or "").strip()
                 _typed_in_page = False
                 if _followup_query:
                     _typing_res = type_search_in_browser_window(
-                        hwnd=_followup.get('hwnd'),
+                        hwnd=_followup.get("hwnd"),
                         query=_followup_query,
-                        site_url=_followup.get('url'),
+                        site_url=_followup.get("url"),
                         submit=True,
                     )
-                    _typed_in_page = bool(_typing_res.get('typed'))
+                    _typed_in_page = bool(_typing_res.get("typed"))
                 if not _typed_in_page:
                     resolve_or_focus_browser_hwnd(
-                        app_name=str(_followup['app_name']),
-                        stored_hwnd=_followup.get('hwnd'),
+                        app_name=str(_followup["app_name"]),
+                        stored_hwnd=_followup.get("hwnd"),
                     )
                 goal = TaskGoal(
                     raw_request=user_request,
                     objective=user_request,
                     task_kind=AgentTaskKind.TOOL_ACTION,
                     requires_tools=True,
-                    requested_tool_name='launch_application',
+                    requested_tool_name="launch_application",
                 )
             else:
                 goal = self._interpreter.interpret(user_request, available_tools=specs)
-            react_mode = (
-                self._config.use_react_loop
-                if use_react_loop is None
-                else use_react_loop
-            )
+            react_mode = self._config.use_react_loop if use_react_loop is None else use_react_loop
             if (
                 react_mode
                 and self._ai_manager is not None
@@ -1234,14 +1210,14 @@ class AgentEngine:
                                 approval_handler=approval_handler,
                             )
                             if (
-                                result.status.value == 'succeeded'
-                                and step.tool_name == 'launch_application'
+                                result.status.value == "succeeded"
+                                and step.tool_name == "launch_application"
                             ):
                                 _args = step.arguments or {}
-                                _app = str(_args.get('app_name') or '')
-                                _argv = list(_args.get('arguments') or [])
-                                if _app.lower().endswith(('chrome.exe', 'msedge.exe')) and _argv:
-                                    _sid = str(session_id or conversation_id or 'desktop-default')
+                                _app = str(_args.get("app_name") or "")
+                                _argv = list(_args.get("arguments") or [])
+                                if _app.lower().endswith(("chrome.exe", "msedge.exe")) and _argv:
+                                    _sid = str(session_id or conversation_id or "desktop-default")
                                     _ctx = self._session_registry.get_or_create(_sid)
                                     _stored_hwnd = _ctx.browser.hwnd if _ctx.browser else None
                                     _focus = resolve_or_focus_browser_hwnd(
@@ -1251,7 +1227,7 @@ class AgentEngine:
                                     _ctx.record_browser_open(
                                         app_name=_app,
                                         url=str(_argv[0]),
-                                        hwnd=_focus.get('hwnd'),
+                                        hwnd=_focus.get("hwnd"),
                                     )
                                     self._session_registry.save(_ctx)
                             step_results.append(result)
@@ -1435,9 +1411,7 @@ class AgentEngine:
         """Resolve provider and model id for ReAct turns without failing on stubs."""
         if self._ai_manager is None:
             return provider_id, model_id
-        resolved_provider = provider_id or getattr(
-            self._ai_manager, "default_provider_id", None
-        )
+        resolved_provider = provider_id or getattr(self._ai_manager, "default_provider_id", None)
         resolved_model = model_id
 
         if not resolved_model:
@@ -1496,14 +1470,8 @@ class AgentEngine:
                 default_model_id: str | None = default_meta
             else:
                 default_model_id = getattr(default_meta, "model_id", None)
-                resolved_provider = resolved_provider or getattr(
-                    default_meta, "provider_id", None
-                )
-            resolved_model = (
-                default_model_id
-                or os.environ.get("AURA_OLLAMA_MODEL")
-                or "default"
-            )
+                resolved_provider = resolved_provider or getattr(default_meta, "provider_id", None)
+            resolved_model = default_model_id or os.environ.get("AURA_OLLAMA_MODEL") or "default"
         return resolved_provider, str(resolved_model)
 
     async def _propose_react_action(
@@ -1728,10 +1696,7 @@ class AgentEngine:
                             break
                         continue
 
-                    desc = (
-                        proposal.thought.strip()
-                        or f"Execute {resolved_name} (step {step_num})."
-                    )
+                    desc = proposal.thought.strip() or f"Execute {resolved_name} (step {step_num})."
                     executed_plan_steps.append(
                         PlanStep(
                             step_id=step_id,
@@ -1877,8 +1842,7 @@ class AgentEngine:
 
                     if consecutive_failures >= self._config.react_max_consecutive_failures:
                         gaps.append(
-                            "Stopped ReAct loop after "
-                            f"{consecutive_failures} consecutive failures."
+                            f"Stopped ReAct loop after {consecutive_failures} consecutive failures."
                         )
                         break
                 else:
@@ -1955,8 +1919,7 @@ class AgentEngine:
             and not had_denied
             and not had_approval_required
             and (
-                not all_tool_results
-                or all_tool_results[-1].status is ToolExecutionStatus.SUCCEEDED
+                not all_tool_results or all_tool_results[-1].status is ToolExecutionStatus.SUCCEEDED
             )
         )
         if recovered_finish:
