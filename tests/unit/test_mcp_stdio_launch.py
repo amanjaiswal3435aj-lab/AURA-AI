@@ -36,15 +36,13 @@ class _FakeStdioClient:
     def __init__(
         self,
         server_name: str,
-        command: str,
-        args: list[str],
+        command: list[str],
         *,
-        env: dict[str, str],
+        env: dict[str, str] | None = None,
     ) -> None:
         self.server_name = server_name
-        self.command = command
-        self.args = args
-        self.env = env
+        self.command = list(command)
+        self.env = dict(env) if env is not None else {}
         self.called_tools: list[tuple[str, dict[str, object] | None]] = []
         type(self).constructed.append(self)
 
@@ -58,6 +56,32 @@ class _FakeStdioClient:
     ) -> dict[str, object]:
         self.called_tools.append((name, arguments))
         return {"ok": True}
+
+
+def test_launch_stdio_server_constructs_real_mcp_stdio_client() -> None:
+    secret = "ghp_real_client_secret_value_67890"
+    vault = _FakeVault({"mcp/github_mcp/pat": secret})
+    audit = _FakeAuditLogger()
+
+    registry = McpClientRegistry()
+    client = registry.launch_stdio_server(
+        "github_mcp",
+        "github-mcp-server",
+        ["stdio"],
+        vault=vault,
+        audit_logger=audit,
+    )
+
+    assert isinstance(client, McpStdioClient)
+    assert client.server_name == "github_mcp"
+    assert client.command == ["github-mcp-server", "stdio"]
+    assert client.env is not None
+    assert client.env["GITHUB_PERSONAL_ACCESS_TOKEN"] == secret
+    assert client.env["DO_NOT_TRACK"] == "1"
+    assert client.env["NO_TELEMETRY"] == "1"
+    assert "github_mcp" in registry.server_names()
+    assert len(audit.events) == 1
+    assert secret not in repr(audit.events[0][1])
 
 
 def test_launch_stdio_server_injects_vault_secret_and_redacts_audit(
@@ -78,11 +102,30 @@ def test_launch_stdio_server_injects_vault_secret_and_redacts_audit(
         audit_logger=audit,
     )
 
+    assert client.command == ["github-mcp-server", "stdio"]
     assert client.env["GITHUB_PERSONAL_ACCESS_TOKEN"] == secret
     assert client.env["DO_NOT_TRACK"] == "1"
     assert client.env["NO_TELEMETRY"] == "1"
     assert len(audit.events) == 1
     assert secret not in repr(audit.events[0][1])
+
+
+def test_launch_stdio_server_rejects_empty_command_without_audit() -> None:
+    vault = _FakeVault({"mcp/github_mcp/pat": "ghp_valid_secret_12345"})
+    audit = _FakeAuditLogger()
+    registry = McpClientRegistry()
+
+    with pytest.raises(McpBridgeError, match="must not be empty"):
+        registry.launch_stdio_server(
+            "github_mcp",
+            "   ",
+            ["stdio"],
+            vault=vault,
+            audit_logger=audit,
+        )
+
+    assert "github_mcp" not in registry.server_names()
+    assert audit.events == []
 
 
 def test_launch_stdio_server_blocks_missing_required_vault_secret(

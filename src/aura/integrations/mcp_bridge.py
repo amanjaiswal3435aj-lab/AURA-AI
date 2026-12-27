@@ -410,6 +410,16 @@ class McpClientRegistry:
             extra_env=extra_env,
         )
 
+        if not isinstance(command, str) or not command.strip():
+            raise McpBridgeError("MCP stdio command must not be empty.")
+
+        client_cls = globals().get("McpStdioClient")
+        if client_cls is None:
+            raise McpBridgeError("McpStdioClient is not defined in mcp_bridge.py.")
+
+        argv = [command, *args]
+        client = client_cls(server_name, argv, env=env)
+
         # Redact env values before writing any launch record to logs/audit.
         safe_metadata = redact_sensitive_values(
             {
@@ -424,11 +434,6 @@ class McpClientRegistry:
             if callable(record_fn):
                 record_fn("mcp.stdio.launch", safe_metadata)
 
-        client_cls = globals().get("McpStdioClient")
-        if client_cls is None:
-            raise McpBridgeError("McpStdioClient is not defined in mcp_bridge.py.")
-
-        client = client_cls(server_name, command, list(args), env=env)
         servers = getattr(self, "_servers", None)
         if isinstance(servers, dict):
             servers[server_name] = client
