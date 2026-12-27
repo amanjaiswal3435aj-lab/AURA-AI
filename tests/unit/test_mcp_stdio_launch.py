@@ -224,3 +224,69 @@ async def test_stdio_client_nonzero_exit_raises_and_closes_cleanly() -> None:
         await client.close()
 
     assert client._process is None
+
+
+@pytest.mark.asyncio
+async def test_stdio_client_timeout_terminates_hung_subprocess_cleanly() -> None:
+    client = McpStdioClient(
+        server_name="hung_mcp",
+        command=[sys.executable, "-c", "import time; time.sleep(30)"],
+        timeout_seconds=0.5,
+    )
+    try:
+        with pytest.raises(McpBridgeError, match="Timed out"):
+            await client.initialize()
+        assert client._process is None
+        assert client._stderr_task is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_client_drains_heavy_stderr_without_pipe_deadlock() -> None:
+    script = (
+        "import json, sys\n"
+        "for i in range(1024):\n"
+        "    sys.stderr.write(f'diag-{i:04d} ' + 'x' * 120 + '\\n')\n"
+        "sys.stderr.flush()\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'status': 'ok'}}\n"
+        "sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    client = McpStdioClient(
+        server_name="chatty_mcp",
+        command=[sys.executable, "-c", script],
+        timeout_seconds=3.0,
+    )
+    try:
+        result = await client.initialize()
+        assert result["status"] == "ok"
+    finally:
+        await client.close()
+
+    assert len(client._stderr_tail) <= 50
+    assert client._process is None
+    assert client._stderr_task is None
+
+
+@pytest.mark.asyncio
+async def test_stdio_client_invalid_json_closes_process_cleanly() -> None:
+    script = (
+        "import sys, time\n"
+        "sys.stdout.write('not-valid-json\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(10)\n"
+    )
+    client = McpStdioClient(
+        server_name="bad_json_mcp",
+        command=[sys.executable, "-c", script],
+        timeout_seconds=2.0,
+    )
+    try:
+        with pytest.raises(McpBridgeError, match="Invalid JSON-RPC response"):
+            await client.initialize()
+        assert client._process is None
+        assert client._stderr_task is None
+    finally:
+        await client.close()

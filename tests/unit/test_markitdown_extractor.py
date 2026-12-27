@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import socket
 import subprocess
 import sys
 import types
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -73,7 +75,8 @@ def test_markitdown_extracts_and_fences_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     doc = tmp_path / "slides.pptx"
-    doc.write_bytes(b"fake-pptx")
+    with zipfile.ZipFile(doc, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
 
     fake_mod = types.ModuleType("markitdown")
 
@@ -152,6 +155,9 @@ def test_real_markitdown_truncates_large_html_output(tmp_path: Path) -> None:
         ("unsupported.bin", b"\x00\x01\x02\x03binary"),
         ("empty.html", b""),
         ("whitespace.html", b"   \n\t  "),
+        ("spoofed_text.docx", b"not-a-valid-zip-archive"),
+        ("spoofed_html.xlsx", b"<html><body>spoofed</body></html>"),
+        ("spoofed_text.epub", b"plain text pretending to be epub"),
         ("corrupt.docx", b"PK\x03\x04\x14\x00\x00\x00\x08\x00\xff\xfe\x00\x00\x89PNG"),
     ],
 )
@@ -162,6 +168,17 @@ def test_markitdown_returns_none_for_unsupported_empty_and_malformed_inputs(
 ) -> None:
     doc = tmp_path / filename
     doc.write_bytes(payload)
+
+    assert extract_markdown_with_markitdown(doc) is None
+
+
+def test_markitdown_rejects_polyglot_zip_with_prepended_text(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+
+    doc = tmp_path / "polyglot.docx"
+    doc.write_bytes(b"<html>polyglot-prefix</html>" + buf.getvalue())
 
     assert extract_markdown_with_markitdown(doc) is None
 

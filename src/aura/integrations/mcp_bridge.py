@@ -119,14 +119,37 @@ class McpStdioClient:
         self._approval_required = set(approval_required_tools or ())
         self.timeout_seconds = max(0.5, timeout_seconds)
         self._process: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: list[str] = []
         self._next_id = 1
         self._tools_cache: list[McpToolDefinition] = []
         self._lock = asyncio.Lock()
+
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """Continuously drain child stderr into a bounded buffer to prevent pipe deadlocks."""
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_tail.append(text[:500])
+                    if len(self._stderr_tail) > 50:
+                        del self._stderr_tail[:-50]
+        except (asyncio.CancelledError, OSError):
+            return
 
     async def start(self) -> None:
         """Spawn the underlying stdio MCP subprocess if not already running."""
         if self._process is not None and self._process.returncode is None:
             return
+        if self._process is not None:
+            await self.close()
+        self._stderr_tail.clear()
         self._process = await asyncio.create_subprocess_exec(
             *self.command,
             stdin=asyncio.subprocess.PIPE,
@@ -135,14 +158,16 @@ class McpStdioClient:
             cwd=str(self.cwd) if self.cwd is not None else None,
             env=self.env,
         )
+        if self._process.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._process))
 
     async def _send_rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        await self.start()
-        proc = self._process
-        if proc is None or proc.stdin is None or proc.stdout is None:
-            raise McpBridgeError(f"MCP stdio transport unavailable for '{self.server_name}'.")
-
         async with self._lock:
+            await self.start()
+            proc = self._process
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                raise McpBridgeError(f"MCP stdio transport unavailable for '{self.server_name}'.")
+
             req_id = self._next_id
             self._next_id += 1
             payload = {
@@ -152,8 +177,14 @@ class McpStdioClient:
                 "params": dict(params or {}),
             }
             raw_line = (json.dumps(payload) + "\n").encode("utf-8")
-            proc.stdin.write(raw_line)
-            await proc.stdin.drain()
+            try:
+                proc.stdin.write(raw_line)
+                await proc.stdin.drain()
+            except OSError as exc:
+                await self.close()
+                raise McpBridgeError(
+                    f"Failed writing MCP request to '{self.server_name}': {exc}"
+                ) from exc
 
             try:
                 line_bytes = await asyncio.wait_for(
@@ -161,14 +192,25 @@ class McpStdioClient:
                     timeout=self.timeout_seconds,
                 )
             except TimeoutError as exc:
+                await self.close()
                 raise McpBridgeError(
                     f"Timed out waiting for MCP response from '{self.server_name}'."
                 ) from exc
 
             if not line_bytes:
-                raise McpBridgeError(f"MCP server '{self.server_name}' closed stdout unexpectedly.")
+                await self.close()
+                raise McpBridgeError(
+                    f"MCP server '{self.server_name}' closed stdout unexpectedly."
+                )
 
-            response = json.loads(line_bytes.decode("utf-8"))
+            try:
+                response = json.loads(line_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                await self.close()
+                raise McpBridgeError(
+                    f"Invalid JSON-RPC response from '{self.server_name}': {exc}"
+                ) from exc
+
             if "error" in response and response["error"] is not None:
                 err = response["error"]
                 msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
@@ -234,17 +276,25 @@ class McpStdioClient:
         )
 
     async def close(self) -> None:
-        """Terminate the stdio MCP subprocess and close pipes cleanly."""
+        """Terminate the stdio MCP subprocess, drain stderr task, and close pipes cleanly."""
         proc = self._process
         self._process = None
+        stderr_task = self._stderr_task
+        self._stderr_task = None
         if proc is None:
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                try:
+                    await stderr_task
+                except asyncio.CancelledError:
+                    pass
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
             try:
                 proc.stdin.close()
-                await proc.stdin.wait_closed()
-            except OSError as exc:
-                logger.debug("Ignored OSError closing MCP stdin: %s", exc)
+                await asyncio.wait_for(proc.stdin.wait_closed(), timeout=1.0)
+            except (OSError, TimeoutError) as exc:
+                logger.debug("Ignored error closing MCP stdin: %s", exc)
         if proc.returncode is None:
             try:
                 proc.terminate()
@@ -257,7 +307,28 @@ class McpStdioClient:
                     proc.kill()
                 except ProcessLookupError:
                     logger.debug("MCP process already exited before kill.")
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    logger.warning(
+                        "Timed out waiting for killed MCP process '%s'.",
+                        self.server_name,
+                    )
+        if stderr_task is not None:
+            if not stderr_task.done():
+                try:
+                    await asyncio.wait_for(stderr_task, timeout=1.0)
+                except TimeoutError:
+                    stderr_task.cancel()
+                    try:
+                        await stderr_task
+                    except asyncio.CancelledError:
+                        pass
+            else:
+                try:
+                    stderr_task.result()
+                except asyncio.CancelledError:
+                    pass
         transport = getattr(proc, "_transport", None)
         if transport is not None:
             is_closing = getattr(transport, "is_closing", None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,19 @@ MARKITDOWN_SOURCE_ID = "markitdown_base"
 SUPPORTED_MARKITDOWN_EXTENSIONS: frozenset[str] = frozenset(
     {".html", ".htm", ".csv", ".json", ".xml", ".epub", ".docx", ".pptx", ".xlsx"}
 )
+ZIP_CONTAINER_EXTENSIONS: frozenset[str] = frozenset({".epub", ".docx", ".pptx", ".xlsx"})
+
+
+def _is_valid_zip_container(path: Path) -> bool:
+    """Verify ZIP magic bytes and structure to block spoofed Office/EPUB files."""
+    try:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError:
+        return False
+    if magic not in (b"PK\x03\x04", b"PK\x05\x06"):
+        return False
+    return zipfile.is_zipfile(path)
 
 
 def default_markitdown_manifest() -> ExternalSourceManifest:
@@ -56,7 +70,10 @@ def extract_markdown_with_markitdown(
     resolved = path.resolve()
     if not resolved.is_file():
         return None
-    if resolved.suffix.lower() not in SUPPORTED_MARKITDOWN_EXTENSIONS:
+    suffix = resolved.suffix.lower()
+    if suffix not in SUPPORTED_MARKITDOWN_EXTENSIONS:
+        return None
+    if suffix in ZIP_CONTAINER_EXTENSIONS and not _is_valid_zip_container(resolved):
         return None
     if registry is not None and not registry.is_authorized(MARKITDOWN_SOURCE_ID):
         return None
