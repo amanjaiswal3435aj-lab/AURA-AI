@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import av
 import numpy as np
 import pytest
 
@@ -12,6 +11,8 @@ from aura.tools.media_performance import (
     SubtitleCue,
     create_media_performance_tools,
 )
+
+av = pytest.importorskip("av")
 
 
 class FakeSubtitleBackend:
