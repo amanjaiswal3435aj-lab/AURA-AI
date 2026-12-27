@@ -54,8 +54,8 @@ def verify_wheel(dist_dir: Path) -> None:
                 "    await app.start()",
                 "    try:",
                 "        tools = len(app.tool_registry.list_metadata())",
-                "        if tools != 75:",
-                "            raise RuntimeError(f'Expected 75 tools, got {tools}')",
+                "        if tools != 175:",
+                "            raise RuntimeError(f'Expected 175 tools, got {tools}')",
                 "        with app.database_manager.session_scope() as sess:",
                 (
                     "            rev = sess.execute("
