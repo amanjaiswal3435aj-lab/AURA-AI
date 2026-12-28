@@ -7,7 +7,7 @@
   #define MyAppFullName "AURA AI — Autonomous Utility and Reasoning Assistant"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "Aman Jaiswal"
