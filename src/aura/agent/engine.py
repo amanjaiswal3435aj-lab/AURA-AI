@@ -1415,6 +1415,26 @@ class AgentEngine:
         resolved_model = model_id
 
         if not resolved_model:
+            for attr in ("selected_model", "default_model"):
+                meta = getattr(self._ai_manager, attr, None)
+                if meta is None:
+                    continue
+                if isinstance(meta, str) and meta:
+                    resolved_model = meta
+                    break
+                meta_provider = getattr(meta, "provider_id", None)
+                meta_model = getattr(meta, "model_id", None)
+                if (
+                    isinstance(meta_model, str)
+                    and meta_model
+                    and (resolved_provider is None or meta_provider == resolved_provider)
+                ):
+                    if not resolved_provider and isinstance(meta_provider, str) and meta_provider:
+                        resolved_provider = meta_provider
+                    resolved_model = meta_model
+                    break
+
+        if not resolved_model:
             get_prov = getattr(self._ai_manager, "get_provider", None)
             if callable(get_prov):
                 try:

@@ -374,3 +374,40 @@ def test_phase4_prompt_manager_and_optimizer_preserve_static_prefix_order() -> N
         assert data_msg.index("Current turn note") < data_msg.index("<external_content")
     finally:
         profile_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_phase4_react_resolves_selected_model_without_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AURA_OLLAMA_MODEL", raising=False)
+    provider = _SequencedStructuredProvider([])
+    ai = AIProviderManager()
+    ai.register_provider(provider)
+    ai.register_model(
+        ModelMetadata(
+            provider_id="ollama",
+            model_id="custom-ci-model:7b",
+            display_name="Custom CI Model",
+            capabilities=ProviderCapabilities(
+                text_generation=True,
+                streaming=True,
+                structured_output=True,
+            ),
+        )
+    )
+    ai.select_model("ollama", "custom-ci-model:7b")
+    engine = AgentEngine(
+        executor=ToolExecutor(
+            ToolRegistry(),
+            PolicyEngine(PolicyConfig()),
+            require_audit_for_protected=False,
+        ),
+        ai_manager=ai,
+        config=AgentEngineConfig(use_react_loop=True, use_llm_synthesis=False),
+    )
+    try:
+        assert engine._resolve_react_target(None, None) == ("ollama", "custom-ci-model:7b")
+    finally:
+        await engine.stop()
+        await ai.close_all()
