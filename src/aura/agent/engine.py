@@ -1490,10 +1490,8 @@ class AgentEngine:
             return None
         resolved_provider, resolved_model = self._resolve_react_target(provider_id, model_id)
         if not resolved_model:
-            logger.warning(
-                'ReAct target missing model: provider=%s model=%s',
-                resolved_provider,
-                resolved_model,
+            logger.info(
+                "ReAct diag: missing model provider=%r model=%r", resolved_provider, resolved_model
             )
             return None
 
@@ -1539,12 +1537,18 @@ class AgentEngine:
                 provider_id=resolved_provider,
             )
         except (AIProviderError, ValueError, RuntimeError) as exc:
-            logger.debug("ReAct LLM step proposal failed: %s", exc)
+            logger.info(
+                "ReAct diag: proposal failed provider=%r model=%r exc=%r",
+                resolved_provider,
+                resolved_model,
+                exc,
+            )
             return None
 
         output = getattr(response, "output", None)
         if isinstance(output, _ReactNextAction):
             return output
+        logger.info("ReAct diag: unexpected output type=%r", type(output).__name__)
         return None
 
     async def _run_react_loop(
@@ -1563,6 +1567,12 @@ class AgentEngine:
         model_id: str | None,
     ) -> AgentExecutionResult | None:
         """Execute an iterative Observe-Decide-Act-Verify loop within token and step bounds."""
+        logger.info(
+            "ReAct diag: loop entered specs=%d provider=%r model=%r",
+            len(specs),
+            provider_id,
+            model_id,
+        )
         spec_by_name = {s.name: s for s in specs}
         lower_to_name = {s.name.lower(): s.name for s in specs}
         max_steps = self._limits.max_steps_per_task
