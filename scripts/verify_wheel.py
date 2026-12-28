@@ -15,6 +15,12 @@ REQUIRED_ALEMBIC = {
     "aura/storage/alembic/versions/0007_external_integrations.py",
 }
 
+REQUIRED_ASSETS = {
+    "aura/prompting/templates/master_v1.0.0.md",
+    "aura/ui/assets/aura_login_reference.png",
+    "aura/ui/assets/aura_static_login_reference.png",
+}
+
 
 def verify_wheel(dist_dir: Path) -> None:
     wheels = sorted(dist_dir.glob("*.whl"))
@@ -26,9 +32,13 @@ def verify_wheel(dist_dir: Path) -> None:
         unpacked.mkdir()
         data_dir.mkdir()
         with zipfile.ZipFile(wheels[0]) as zf:
-            missing = sorted(REQUIRED_ALEMBIC - set(zf.namelist()))
-            if missing:
-                raise RuntimeError(f"Wheel missing Alembic files: {missing}")
+            namelist = set(zf.namelist())
+            missing_alembic = sorted(REQUIRED_ALEMBIC - namelist)
+            if missing_alembic:
+                raise RuntimeError(f"Wheel missing Alembic files: {missing_alembic}")
+            missing_assets = sorted(REQUIRED_ASSETS - namelist)
+            if missing_assets:
+                raise RuntimeError(f"Wheel missing package assets: {missing_assets}")
             zf.extractall(unpacked)
         site_pkg = Path.cwd() / ".venv" / "Lib" / "site-packages"
         smoke = "\n".join(

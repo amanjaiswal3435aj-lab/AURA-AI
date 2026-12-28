@@ -36,6 +36,10 @@ Invoke-Checked "Ruff lint (governance surface)" {
     uv run ruff check @governancePaths
 }
 
+Invoke-Checked "Ruff format check (governance surface)" {
+    uv run ruff format --check @governancePaths
+}
+
 Invoke-Checked "License audit" {
     uv run python scripts/license_audit.py
 }

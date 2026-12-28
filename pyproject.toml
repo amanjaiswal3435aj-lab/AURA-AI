@@ -36,6 +36,10 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"aura.prompting" = ["templates/*.md"]
+"aura.ui" = ["assets/*.png"]
+
 [dependency-groups]
 dev = [
     "pytest==9.2.0",

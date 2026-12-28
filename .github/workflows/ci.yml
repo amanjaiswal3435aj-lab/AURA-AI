@@ -4,6 +4,7 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 jobs:
   verify-windows:
     runs-on: windows-latest
@@ -25,7 +26,7 @@ jobs:
           uv run ruff check src tests scripts/verify_wheel.py
           uv run ruff format --check src tests scripts/verify_wheel.py
       - name: Run full pytest suite
-        run: uv run pytest -q
+        run: uv run pytest --tb=short -rfs -q
       - name: Run security and hygiene gates under python -O
         run: |
           uv run python -O -m pytest tests/unit/test_s0_sec001_multimodal_auth.py tests/unit/test_s1a_sec002_token_vault.py tests/unit/test_s1b_sec003_sec005_auth_and_ssrf.py tests/unit/test_s2b_bug002_integration_persistence.py tests/unit/test_s2c_bug004_rel001_hygiene.py tests/unit/test_s3_test001_perf001_matrix_and_pooling.py tests/unit/test_s4_dep001_packaging_and_docs.py -q
