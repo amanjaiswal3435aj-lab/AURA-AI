@@ -258,6 +258,110 @@ def _tokenize_query(text: str) -> set[str]:
     return {tok for tok in re.findall(r"[a-z0-9]+", text.lower()) if len(tok) >= 3}
 
 
+_REACT_STOP_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "this",
+        "that",
+        "from",
+        "into",
+        "your",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "not",
+        "but",
+        "can",
+        "could",
+        "would",
+        "should",
+        "will",
+        "all",
+        "any",
+        "one",
+        "two",
+        "three",
+        "our",
+        "out",
+        "use",
+        "using",
+        "give",
+        "show",
+        "tell",
+        "please",
+        "about",
+        "current",
+        "short",
+        "brief",
+        "quick",
+        "only",
+        "some",
+        "more",
+        "most",
+        "just",
+        "also",
+        "then",
+        "than",
+        "very",
+        "sentence",
+        "sentences",
+        "word",
+        "words",
+        "matching",
+    }
+)
+_REACT_QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "spec": ("info", "cpu", "ram", "hardware"),
+    "specs": ("info", "cpu", "ram", "hardware"),
+    "hardware": ("info", "cpu", "ram"),
+    "machine": ("system", "info"),
+    "laptop": ("system", "battery", "info"),
+    "memories": ("memory",),
+    "recall": ("memory", "search"),
+    "lookup": ("search",),
+}
+
+
+def _strip_negated_clauses(text: str) -> str:
+    """Remove leading or trailing 'do not / without / avoid' clauses before tool scoring."""
+    cleaned = re.sub(
+        r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;]*[,;]\s*",
+        "",
+        text,
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;]*",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = cleaned.strip()
+    return cleaned if cleaned else text
+
+
+def _extract_payload_tool_error(result: Any) -> str | None:
+    """Detect structured tool payloads that report error/failed without raising."""
+    output = getattr(result, "output", None)
+    if not isinstance(output, dict):
+        return None
+    status_val = str(output.get("status", "")).strip().lower()
+    if status_val not in {"error", "failed"}:
+        return None
+    data = output.get("data")
+    if isinstance(data, dict) and data.get("error"):
+        return str(data["error"])
+    if output.get("error"):
+        return str(output["error"])
+    return f"Tool returned payload status='{status_val}'."
+
+
 def _select_react_tools(
     goal_text: str,
     specs: Sequence[Any],
@@ -279,16 +383,29 @@ def _select_react_tools(
             chosen.append(spec)
             chosen_names.add(name)
 
-    tokens = _tokenize_query(goal_text)
+    positive_text = _strip_negated_clauses(goal_text)
+    raw_tokens = _tokenize_query(positive_text) - _REACT_STOP_WORDS
+    synonym_tokens: set[str] = set()
+    for tok in raw_tokens:
+        synonym_tokens.update(_REACT_QUERY_SYNONYMS.get(tok, ()))
+    synonym_tokens -= raw_tokens
+
     scored: list[tuple[int, str]] = []
     for spec in specs:
         name_text = spec.name.lower().replace("_", " ").replace(".", " ")
         desc_text = str(getattr(spec, "description", "") or "").lower()
+        name_tokens = set(re.findall(r"[a-z0-9]+", name_text))
+        desc_tokens = set(re.findall(r"[a-z0-9]+", desc_text))
         score = 0
-        for tok in tokens:
-            if tok in name_text:
+        for tok in raw_tokens:
+            if tok in name_tokens:
                 score += 4
-            elif tok in desc_text:
+            elif tok in desc_tokens:
+                score += 1
+        for tok in synonym_tokens:
+            if tok in name_tokens:
+                score += 2
+            elif tok in desc_tokens:
                 score += 1
         if score > 0:
             scored.append((score, spec.name))
@@ -311,6 +428,40 @@ def _select_react_tools(
     return chosen
 
 
+def _compact_schema_type(pinfo: Any) -> str:
+    """Render JSON Schema types cleanly, including Pydantic v2 anyOf and enum hints."""
+    if not isinstance(pinfo, dict):
+        return "any"
+    enum_vals = pinfo.get("enum")
+    nullable = False
+    base_type = pinfo.get("type")
+    variants = pinfo.get("anyOf") or pinfo.get("oneOf")
+    if isinstance(variants, list):
+        parts: list[str] = []
+        for v in variants:
+            if not isinstance(v, dict):
+                continue
+            vt = v.get("type")
+            if vt == "null":
+                nullable = True
+                continue
+            if enum_vals is None and isinstance(v.get("enum"), list):
+                enum_vals = v["enum"]
+            if isinstance(vt, str) and vt not in parts:
+                parts.append(vt)
+        if not base_type and parts:
+            base_type = "|".join(parts)
+    if isinstance(enum_vals, list) and enum_vals:
+        rendered = "|".join(str(x) for x in enum_vals[:8])
+        suffix = "|null" if nullable and "null" not in rendered else ""
+        return f"enum[{rendered}]{suffix}"
+    if isinstance(base_type, list):
+        return "|".join(str(t) for t in base_type)
+    if isinstance(base_type, str):
+        return f"{base_type}|null" if nullable and base_type != "null" else base_type
+    return "any"
+
+
 def _format_compact_tool_catalog(specs: Sequence[Any]) -> str:
     """Render tool signatures compactly to preserve 4096-token context headroom."""
     lines: list[str] = []
@@ -320,7 +471,7 @@ def _format_compact_tool_catalog(specs: Sequence[Any]) -> str:
         required = set(schema.get("required") or ())
         params: list[str] = []
         for pname, pinfo in list(props.items())[:8]:
-            ptype = pinfo.get("type", "any") if isinstance(pinfo, dict) else "any"
+            ptype = _compact_schema_type(pinfo)
             req_tag = "*" if pname in required else ""
             params.append(f"{pname}{req_tag}:{ptype}")
         desc = str(getattr(spec, "description", "") or "").strip()
@@ -1772,7 +1923,12 @@ class AgentEngine:
                         )
                     )
 
-                    if result.status is ToolExecutionStatus.SUCCEEDED:
+                    payload_error = (
+                        _extract_payload_tool_error(result)
+                        if result.status is ToolExecutionStatus.SUCCEEDED
+                        else None
+                    )
+                    if result.status is ToolExecutionStatus.SUCCEEDED and payload_error is None:
                         consecutive_failures = 0
                         last_failed_sig = None
                         step_status = StepStatus.SUCCEEDED
@@ -1785,21 +1941,28 @@ class AgentEngine:
                     else:
                         consecutive_failures += 1
                         last_failed_sig = call_sig
-                        step_status = _map_tool_status_to_step_status(result.status)
-                        step_error = result.error
-                        if result.status is ToolExecutionStatus.DENIED:
-                            had_denied = True
-                            gaps.append(f"Policy denied '{result.tool_name}': {result.error}")
-                        elif result.status is ToolExecutionStatus.APPROVAL_REQUIRED:
-                            had_approval_required = True
-                            gaps.append(
-                                f"Approval required for '{result.tool_name}': {result.error}"
-                            )
-                        else:
+                        if payload_error is not None:
+                            step_status = StepStatus.FAILED
+                            step_error = payload_error
                             had_failure = True
-                            gaps.append(
-                                f"Tool '{result.tool_name}' {result.status.value}: {result.error}"
-                            )
+                            gaps.append(f"Tool '{result.tool_name}' error: {payload_error}")
+                        else:
+                            step_status = _map_tool_status_to_step_status(result.status)
+                            step_error = result.error
+                            if result.status is ToolExecutionStatus.DENIED:
+                                had_denied = True
+                                gaps.append(f"Policy denied '{result.tool_name}': {result.error}")
+                            elif result.status is ToolExecutionStatus.APPROVAL_REQUIRED:
+                                had_approval_required = True
+                                gaps.append(
+                                    f"Approval required for '{result.tool_name}': {result.error}"
+                                )
+                            else:
+                                had_failure = True
+                                gaps.append(
+                                    f"Tool '{result.tool_name}' {result.status.value}: "
+                                    f"{result.error}"
+                                )
 
                     step_records.append(
                         StepExecutionRecord(
@@ -1818,6 +1981,7 @@ class AgentEngine:
                         self._config.react_auto_finish_single_tool
                         and step_num == 1
                         and tool_calls_used == 1
+                        and payload_error is None
                         and _can_auto_finish_react_single_tool(
                             goal,
                             resolved_name,

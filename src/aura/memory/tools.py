@@ -21,11 +21,21 @@ from aura.tools.contracts import (
     ToolRiskLevel,
 )
 
+_VALID_MEMORY_CATEGORIES = tuple(c.value for c in MemoryCategory)
+_PERSISTENT_MEMORY_CATEGORIES = tuple(
+    c.value for c in MemoryCategory if c is not MemoryCategory.WORKING
+)
+
 
 def _parse_category(raw: str | None) -> MemoryCategory | None:
     if not raw or not raw.strip():
         return None
-    return MemoryCategory(raw.strip().lower())
+    normalized = raw.strip().lower()
+    try:
+        return MemoryCategory(normalized)
+    except ValueError as exc:
+        valid = ", ".join(_VALID_MEMORY_CATEGORIES)
+        raise ValueError(f"Unknown memory category {raw!r}. Valid categories: {valid}.") from exc
 
 
 async def memory_search(
@@ -156,7 +166,11 @@ class MemorySearchInput(StrictToolModel):
     """Input schema for searching approved persistent memories."""
 
     query: str = Field(default="", max_length=500)
-    category: str | None = Field(default=None, max_length=32)
+    category: str | None = Field(
+        default=None,
+        max_length=32,
+        json_schema_extra={"enum": list(_PERSISTENT_MEMORY_CATEGORIES)},
+    )
     project_key: str | None = Field(default=None, max_length=128)
     limit: int = Field(default=8, ge=1, le=50)
 
@@ -164,7 +178,11 @@ class MemorySearchInput(StrictToolModel):
 class MemoryProposeInput(StrictToolModel):
     """Input schema for proposing a memory candidate for user review."""
 
-    category: str = Field(min_length=1, max_length=32)
+    category: str = Field(
+        min_length=1,
+        max_length=32,
+        json_schema_extra={"enum": list(_PERSISTENT_MEMORY_CATEGORIES)},
+    )
     title: str = Field(min_length=1, max_length=240)
     content: str = Field(min_length=1, max_length=4000)
     confidence: float = Field(default=0.7, ge=0.0, le=1.0)
@@ -177,7 +195,11 @@ class MemoryProposeInput(StrictToolModel):
 class MemorySummarizeInput(StrictToolModel):
     """Input schema for summarizing approved memories in a category or project."""
 
-    category: str | None = Field(default=None, max_length=32)
+    category: str | None = Field(
+        default=None,
+        max_length=32,
+        json_schema_extra={"enum": list(_PERSISTENT_MEMORY_CATEGORIES)},
+    )
     project_key: str | None = Field(default=None, max_length=128)
 
 
