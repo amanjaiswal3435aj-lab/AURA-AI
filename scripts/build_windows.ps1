@@ -43,6 +43,23 @@ if ($ExeItem.LastWriteTime -lt $BuildStart.AddSeconds(-2)) {
     throw "Stale executable detected ($ExePath LastWriteTime=$($ExeItem.LastWriteTime) < BuildStart=$BuildStart)."
 }
 
+$RequiredAssets = @(
+    "aura\prompting\templates\master_v1.0.0.md",
+    "aura\ui\assets\aura_login_reference.png",
+    "aura\ui\assets\aura_static_login_reference.png"
+)
+$MissingAssets = @()
+foreach ($RelAsset in $RequiredAssets) {
+    $InternalPath = Join-Path $DistDir (Join-Path "_internal" $RelAsset)
+    $RootPath = Join-Path $DistDir $RelAsset
+    if (-not ((Test-Path -LiteralPath $InternalPath -PathType Leaf) -or (Test-Path -LiteralPath $RootPath -PathType Leaf))) {
+        $MissingAssets += $RelAsset
+    }
+}
+if ($MissingAssets.Count -gt 0) {
+    throw "Required bundled asset(s) missing from ${DistDir}: $($MissingAssets -join ', ')"
+}
+
 $SizeMb = [Math]::Round($ExeItem.Length / 1MB, 2)
 $Sha256 = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
 Write-Host "Build succeeded: $ExePath ($SizeMb MB)" -ForegroundColor Green
