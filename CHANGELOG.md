@@ -2,6 +2,14 @@
 
 All notable project changes are documented here.
 
+## [1.3.0] - 2026-12-29
+
+### Hardened & Fixed
+- **ReAct Agent & Tool Selection (`src/aura/agent/engine.py`, `src/aura/agent/planner.py`):** Added compound-intent fast-path guarding (`_has_compound_intent_clause`), negation and quoted-literal stripping in `_select_react_tools`, system/memory query synonym hints, Pydantic v2 `anyOf`/`enum` catalog schema unwrapping, structured tool-payload error detection in the ReAct loop, and apostrophe/negation-safe `TaskGoal.search_query` extraction.
+- **Memory Tool Contracts (`src/aura/memory/tools.py`):** Listed valid `MemoryCategory` values on invalid-category errors and exposed enum literals in tool schemas.
+- **Windows Packaging (`packaging/aura_ai.spec`, `scripts/build_windows.ps1`):** Added `.md` to `ASSET_SUFFIXES` so `master_v1.0.0.md` is bundled in PyInstaller builds, and added a post-build guard verifying required prompt and UI PNG assets.
+- **Dependencies & CI (`pyproject.toml`, `uv.lock`, `.github/workflows/`):** Removed duplicate `pyttsx3==2.99` from optional `voice` extras and updated `actions/checkout` (`v7.0.1`) and `astral-sh/setup-uv` (`v10.4.2`).
+
 ## [0.2.0-stabilized] - 2026-12-11
 
 ### Added & Stabilized (Phases 9B--15, Milestones S0--S4 & Phase 1 Pass 2)
