@@ -1490,6 +1490,11 @@ class AgentEngine:
             return None
         resolved_provider, resolved_model = self._resolve_react_target(provider_id, model_id)
         if not resolved_model:
+            logger.warning(
+                'ReAct target missing model: provider=%s model=%s',
+                resolved_provider,
+                resolved_model,
+            )
             return None
 
         catalog_text = _format_compact_tool_catalog(shortlist)
