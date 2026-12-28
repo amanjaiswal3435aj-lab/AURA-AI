@@ -697,11 +697,29 @@ def _extract_reflex_tool_call(
     return None
 
 
+_COMPOUND_INTENT_RE = re.compile(
+    r"(?:"
+    r";\s*\S"
+    r"|\b(?:and\s+(?:also|then)|as\s+well\s+as|after\s+that|followed\s+by)\b"
+    r"|,\s*(?:also|and\s+(?:search|find|check|list|open|close|compare|summarize|read|write|create|save|send|inspect|get|run|start|set|turn|play|pause|delete|remove|move|rename))\b"
+    r"|\band\s+(?:search\s+(?:local\s+)?memory|compare|summarize|delete|remove|move|rename|create|write|save|send|inspect)\b"
+    r")",
+    re.I,
+)
+
+
+def _has_compound_intent_clause(text: str) -> bool:
+    """Return True when a prompt joins multiple distinct actions that should enter ReAct."""
+    return bool(_COMPOUND_INTENT_RE.search(text or ""))
+
+
 def _is_deterministic_fast_path(
     goal: TaskGoal,
     specs: Sequence[ToolSpec] = (),
 ) -> bool:
     """Return True when the goal resolves unambiguously to a zero-LLM deterministic tool call."""
+    if _has_compound_intent_clause(goal.raw_request):
+        return False
     if _is_direct_website_open(goal):
         return True
     if goal.task_kind is not AgentTaskKind.TOOL_ACTION or not goal.requested_tool_name:
