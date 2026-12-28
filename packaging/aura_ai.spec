@@ -24,6 +24,7 @@ ASSET_SUFFIXES = {
     ".ini",
     ".mako",
     ".sql",
+    ".md",
 }
 datas = []
 seen_datas = set()
