@@ -99,10 +99,16 @@ def test_studio_inspector_inline_approval_flow() -> None:
 
 def test_studio_live_latency_and_version_bump() -> None:
     _ensure_qapp()
+    import tomllib
+    from pathlib import Path
+
     import aura
     from aura.ui.widgets.chat_workspace import ChatWorkspace
 
-    assert aura.__version__ == "1.1.0"
+    pyproject = tomllib.loads(
+        (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert aura.__version__ == pyproject["project"]["version"]
     ws = ChatWorkspace()
     try:
         ws.set_last_latency(0.84)
