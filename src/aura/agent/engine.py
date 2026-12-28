@@ -325,6 +325,8 @@ _REACT_QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "memories": ("memory",),
     "recall": ("memory", "search"),
     "lookup": ("search",),
+    "note": ("memory", "search"),
+    "notes": ("memory", "search"),
 }
 
 
@@ -344,6 +346,14 @@ def _strip_negated_clauses(text: str) -> str:
     )
     cleaned = cleaned.strip()
     return cleaned if cleaned else text
+
+
+_QUOTED_LITERAL_RE = re.compile(r'"[^"\n]+"|(?<!\w)\'[^\'\n]+\'(?!\w)')
+
+
+def _strip_quoted_literals(text: str) -> str:
+    """Remove quoted filter literals so search terms do not bias tool scoring."""
+    return _QUOTED_LITERAL_RE.sub(" ", text).strip()
 
 
 def _extract_payload_tool_error(result: Any) -> str | None:
@@ -384,7 +394,10 @@ def _select_react_tools(
             chosen_names.add(name)
 
     positive_text = _strip_negated_clauses(goal_text)
-    raw_tokens = _tokenize_query(positive_text) - _REACT_STOP_WORDS
+    scoring_text = _strip_quoted_literals(positive_text)
+    raw_tokens = _tokenize_query(scoring_text) - _REACT_STOP_WORDS
+    if not raw_tokens:
+        raw_tokens = _tokenize_query(positive_text) - _REACT_STOP_WORDS
     synonym_tokens: set[str] = set()
     for tok in raw_tokens:
         synonym_tokens.update(_REACT_QUERY_SYNONYMS.get(tok, ()))

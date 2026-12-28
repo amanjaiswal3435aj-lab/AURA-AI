@@ -108,3 +108,63 @@ def test_extract_payload_tool_error_detects_masked_memory_errors() -> None:
     )
     assert _extract_payload_tool_error(bad) == "Unknown memory category 'notes'."
     assert _extract_payload_tool_error(good) is None
+
+
+def test_select_react_tools_ignores_quoted_filter_literals() -> None:
+    specs = [
+        SimpleNamespace(
+            name="create_project_structure",
+            description="Create a new project folder scaffold on disk.",
+        ),
+        SimpleNamespace(
+            name="get_system_info",
+            description="Return local Windows OS, CPU, RAM total, and uptime details.",
+        ),
+        SimpleNamespace(
+            name="memory_search",
+            description="Search approved persistent memories with provenance and scores.",
+        ),
+        SimpleNamespace(
+            name="memory_summarize",
+            description="Summarize approved memories for a category or project scope.",
+        ),
+        SimpleNamespace(
+            name="get_system_volume",
+            description="Return current system audio volume.",
+        ),
+        SimpleNamespace(
+            name="browser_open_tab",
+            description="Open a browser tab.",
+        ),
+    ]
+    prompt = (
+        "Compare this machine's system specs with the current memory notes "
+        "matching 'project' in two short sentences. Do not change any settings "
+        "or access external files."
+    )
+    shortlist = _select_react_tools(prompt, specs, recent_tool_names=(), limit=4)
+    names = [s.name for s in shortlist]
+    assert "get_system_info" in names
+    assert "memory_search" in names
+    assert "create_project_structure" not in names[:2]
+
+
+def test_extract_search_query_handles_apostrophes_and_negations() -> None:
+    from aura.agent.planner import TaskInterpreter
+
+    compound = (
+        "Inspect this computer's OS version and hardware details, and also search "
+        "local memory for 'AURA'. Reply in two brief sentences without changing "
+        "any settings or files."
+    )
+    assert TaskInterpreter._extract_search_query(compound) == "AURA"
+
+    leading_neg = "Without changing any system settings, check CPU thermals."
+    lead_q = (TaskInterpreter._extract_search_query(leading_neg) or "").lower()
+    assert "without" not in lead_q
+    assert "changing" not in lead_q
+
+    trailing_neg = "Check CPU thermals without changing any system settings."
+    trail_q = (TaskInterpreter._extract_search_query(trailing_neg) or "").lower()
+    assert "without" not in trail_q
+    assert "changing" not in trail_q
