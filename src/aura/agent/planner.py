@@ -812,14 +812,28 @@ class TaskInterpreter:
 
     @staticmethod
     def _extract_search_query(text: str) -> str | None:
-        quoted = re.findall(r'"([^"]+)"|\'([^\']+)\'', text)
+        positive_text = re.sub(
+            r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;]*[,;]\s*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        positive_text = re.sub(
+            r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;]*",
+            " ",
+            positive_text,
+            flags=re.IGNORECASE,
+        ).strip()
+        source = positive_text if positive_text else text
+
+        quoted = re.findall(r'"([^"\n]+)"|(?<!\w)\'([^\'\n]+)\'(?!\w)', source)
         for pair in quoted:
             candidate = (pair[0] or pair[1]).strip()
             if candidate:
                 return candidate
 
         tokens: list[str] = []
-        for raw_token in _WORD_RE.findall(text):
+        for raw_token in _WORD_RE.findall(source):
             cleaned_token = raw_token.strip(".-_")
             if len(cleaned_token) >= 2 and cleaned_token.lower() not in _STOP_WORDS:
                 tokens.append(cleaned_token)
