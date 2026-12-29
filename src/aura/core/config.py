@@ -1,13 +1,14 @@
 """Validated application settings for AURA AI."""
 
 import json
+import logging
 import os
 import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from aura.agent.engine import AgentEngineConfig
@@ -29,6 +30,7 @@ DEFAULT_OFFLINE_MODEL = "gemma3:4b"
 DEFAULT_UI_PRESET_MODELS = ("gemma3:4b", "qwen2.5-coder:7b", "qwen3-vl:8b-instruct")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_LOGGER = logging.getLogger("aura.core.config")
 
 
 def default_data_dir() -> Path:
@@ -58,9 +60,44 @@ class Settings(BaseSettings):
         env_prefix="AURA_",
         env_file=_default_env_file(),
         env_file_encoding="utf-8",
+        env_ignore_empty=True,
         extra="ignore",
         validate_default=True,
     )
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        env_file = kwargs.get("_env_file", self.model_config.get("env_file"))
+        encoding = (
+            kwargs.get("_env_file_encoding")
+            or self.model_config.get("env_file_encoding")
+            or "utf-8"
+        )
+        if isinstance(env_file, (str, os.PathLike)):
+            env_path = Path(env_file)
+            if env_path.is_file():
+                try:
+                    raw = env_path.read_bytes()
+                    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                        decoded = raw.decode("utf-16")
+                        if "\x00" in decoded:
+                            raise UnicodeError("Corrupt or binary NUL bytes detected in .env file.")
+                        if (
+                            "_env_file_encoding" not in kwargs
+                            or kwargs["_env_file_encoding"] is None
+                        ):
+                            kwargs["_env_file_encoding"] = "utf-16"
+                    else:
+                        decoded = raw.decode(encoding)
+                        if "\x00" in decoded:
+                            raise UnicodeError("Binary NUL bytes detected in .env file.")
+                except (OSError, UnicodeError) as exc:
+                    _LOGGER.warning(
+                        "Ignoring unreadable or corrupt .env file '%s': %s",
+                        env_path,
+                        exc,
+                    )
+                    kwargs["_env_file"] = None
+        super().__init__(*args, **kwargs)
 
     app_name: str = Field(default="AURA AI", min_length=1, max_length=80)
     environment: Literal["development", "testing", "production"] = Field(
@@ -179,7 +216,7 @@ class Settings(BaseSettings):
         max_length=200,
     )
     offline_fallback_model: str = Field(default=DEFAULT_OFFLINE_MODEL, min_length=1, max_length=200)
-    ui_preset_models: tuple[str, ...] = Field(default=DEFAULT_UI_PRESET_MODELS)
+    ui_preset_models: Annotated[tuple[str, ...], NoDecode] = Field(default=DEFAULT_UI_PRESET_MODELS)
     ui_auto_route_actions: bool = True
 
     @property
@@ -196,13 +233,13 @@ class Settings(BaseSettings):
     mail_imap_host: str | None = None
     mail_smtp_host: str | None = None
     mail_username: str | None = None
-    mail_password: str | None = None
+    mail_password: SecretStr | None = None
     mail_imap_port: int = Field(default=993, ge=1, le=65535)
     mail_smtp_port: int = Field(default=465, ge=1, le=65535)
     mail_use_ssl: bool = True
     mail_poll_interval_seconds: float = Field(default=0.0, ge=0.0, le=86400.0)
     mail_triage_fetch_limit: int = Field(default=10, ge=1, le=100)
-    telegram_bot_token: str | None = None
+    telegram_bot_token: SecretStr | None = None
     telegram_api_base: str = "https://api.telegram.org"
     telegram_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
     discord_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
@@ -260,6 +297,34 @@ class Settings(BaseSettings):
         if not stripped:
             raise ValueError("ai_default_model must not be empty.")
         return stripped
+
+    @field_validator("ui_preset_models", mode="before")
+    @classmethod
+    def parse_ui_preset_models(cls, value: Any) -> tuple[str, ...]:
+        """Accept comma/semicolon-separated env strings, JSON arrays, or sequences."""
+        if value is None or value == "":
+            return DEFAULT_UI_PRESET_MODELS
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return DEFAULT_UI_PRESET_MODELS
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("ui_preset_models JSON must be a list.")
+                items = tuple(str(item).strip() for item in parsed if str(item).strip())
+            else:
+                normalized = stripped.replace(",", ";")
+                items = tuple(part.strip() for part in normalized.split(";") if part.strip())
+            if not items:
+                raise ValueError("ui_preset_models must contain at least one model.")
+            return items
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = tuple(str(item).strip() for item in value if str(item).strip())
+            if not items:
+                raise ValueError("ui_preset_models must contain at least one model.")
+            return items
+        raise ValueError("ui_preset_models must be a sequence of model names or delimited string.")
 
     @field_validator("agent_approved_directories", mode="before")
     @classmethod
