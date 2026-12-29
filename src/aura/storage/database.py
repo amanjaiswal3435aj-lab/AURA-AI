@@ -9,6 +9,7 @@ from alembic import command
 from alembic.config import Config as AlembicConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
 from aura.storage.exceptions import (
@@ -80,23 +81,29 @@ class DatabaseManager:
     def _build_engine(self) -> Engine:
         """Create a SQLite SQLAlchemy engine configured with FK and WAL pragmas."""
         self._config.db_path.parent.mkdir(parents=True, exist_ok=True)
-        db_url = f"sqlite:///{self._config.db_path.as_posix()}"
+        db_url = URL.create(
+            drivername="sqlite",
+            database=str(self._config.db_path),
+        )
+        busy_timeout = self._config.busy_timeout_ms
         engine = create_engine(
             db_url,
             echo=self._config.echo,
             future=True,
-            connect_args={"check_same_thread": False},
+            connect_args={
+                "check_same_thread": False,
+                "timeout": busy_timeout / 1000.0,
+            },
         )
-        busy_timeout = self._config.busy_timeout_ms
 
         @event.listens_for(engine, "connect")
         def _configure_sqlite(dbapi_connection, _connection_record) -> None:
             cursor = dbapi_connection.cursor()
             try:
+                cursor.execute(f"PRAGMA busy_timeout={busy_timeout}")
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=NORMAL")
-                cursor.execute(f"PRAGMA busy_timeout={busy_timeout}")
             finally:
                 cursor.close()
 
@@ -105,10 +112,13 @@ class DatabaseManager:
     def _run_migrations_sync(self, engine: Engine) -> None:
         """Upgrade the SQLite schema to the latest Alembic head revision."""
         alembic_cfg = AlembicConfig()
-        alembic_cfg.set_main_option("script_location", str(ALEMBIC_DIR))
+        alembic_cfg.set_main_option(
+            "script_location",
+            str(ALEMBIC_DIR).replace("%", "%%"),
+        )
         alembic_cfg.set_main_option(
             "sqlalchemy.url",
-            f"sqlite:///{self._config.db_path.as_posix()}",
+            engine.url.render_as_string(hide_password=False).replace("%", "%%"),
         )
 
         try:
