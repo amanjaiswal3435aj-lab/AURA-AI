@@ -5,6 +5,8 @@ import logging
 import math
 import os
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,13 +68,68 @@ def _parse_bounded_float(
     return min(maximum, max(minimum, parsed))
 
 
+_WINDOWS_RETRY_ATTEMPTS = 10
+_WINDOWS_RETRY_BASE_DELAY_SECONDS = 0.01
+_WINDOWS_RETRY_MAX_DELAY_SECONDS = 0.05
+_PREFERENCES_IO_LOCK = threading.RLock()
+
+
+def _parse_bool(raw: dict[str, object], key: str, default: bool) -> bool:
+    value = raw.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {"true", "1", "yes", "on"}:
+            return True
+        if cleaned in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def _read_text_with_retry(path: Path) -> str:
+    for attempt in range(_WINDOWS_RETRY_ATTEMPTS):
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except PermissionError:
+            if attempt >= _WINDOWS_RETRY_ATTEMPTS - 1:
+                raise
+            delay = min(
+                _WINDOWS_RETRY_MAX_DELAY_SECONDS,
+                _WINDOWS_RETRY_BASE_DELAY_SECONDS * (attempt + 1),
+            )
+            time.sleep(delay)
+    raise PermissionError(f"Unable to read preferences file: {path}")
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(_WINDOWS_RETRY_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= _WINDOWS_RETRY_ATTEMPTS - 1:
+                raise
+            delay = min(
+                _WINDOWS_RETRY_MAX_DELAY_SECONDS,
+                _WINDOWS_RETRY_BASE_DELAY_SECONDS * (attempt + 1),
+            )
+            time.sleep(delay)
+
+
 def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
     """Load persisted DesktopPreferences from JSON, returning None if absent or invalid."""
-    if not path.is_file():
-        return None
+    with _PREFERENCES_IO_LOCK:
+        if not path.is_file():
+            return None
+        try:
+            text = _read_text_with_retry(path)
+        except OSError, ValueError:
+            return None
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, ValueError:
+        raw = json.loads(text)
+    except ValueError:
         return None
     if not isinstance(raw, dict):
         return None
@@ -83,8 +140,8 @@ def load_desktop_preferences(path: Path) -> DesktopPreferences | None:
     raw_mode = str(raw.get("default_workspace_mode", "chat")).strip().lower()
     workspace_mode = raw_mode if raw_mode in {"chat", "agent"} else "chat"
 
-    notifications_enabled = bool(raw.get("notifications_enabled", True))
-    minimize_to_tray = bool(raw.get("minimize_to_tray", False))
+    notifications_enabled = _parse_bool(raw, "notifications_enabled", True)
+    minimize_to_tray = _parse_bool(raw, "minimize_to_tray", False)
     active_window_perception_enabled = raw.get("active_window_perception_enabled") is True
 
     health_poll_interval_seconds = _parse_bounded_float(
@@ -116,18 +173,24 @@ def save_desktop_preferences(path: Path, preferences: DesktopPreferences) -> Non
         "health_alert_cooldown_seconds": float(preferences.health_alert_cooldown_seconds),
         "active_window_perception_enabled": bool(preferences.active_window_perception_enabled),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".aura_prefs_", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    with _PREFERENCES_IO_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".aura_prefs_", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        fd_owned = True
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                fd_owned = False
+                json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            _replace_with_retry(tmp_path, path)
+        except BaseException:
+            if fd_owned:
+                os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 class SettingsPage(QWidget):
