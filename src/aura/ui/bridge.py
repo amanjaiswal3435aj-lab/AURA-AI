@@ -117,6 +117,7 @@ class AsyncBackendBridge(QObject):
         self._stopping = False
         self._lock = threading.Lock()
         self._active_handles: set[AsyncTaskHandle] = set()
+        self._ui_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def application(self) -> Application:
@@ -155,6 +156,24 @@ class AsyncBackendBridge(QObject):
         try:
             loop.run_until_complete(self._application.start())
         except BaseException as exc:
+            managed_ollama = getattr(self._application, "_managed_ollama", None)
+            if managed_ollama is not None:
+                try:
+                    managed_ollama.stop_if_owned()
+                except Exception as cleanup_exc:
+                    logger.debug(
+                        "Ignoring managed Ollama cleanup error after start failure: %s",
+                        cleanup_exc,
+                    )
+            episodic = getattr(self._application, "_episodic_store", None)
+            if episodic is not None:
+                try:
+                    episodic.close()
+                except Exception as cleanup_exc:
+                    logger.debug(
+                        "Ignoring EpisodicStore close error after start failure: %s",
+                        cleanup_exc,
+                    )
             with self._lock:
                 self._start_error = exc
                 self._running = False
@@ -163,18 +182,29 @@ class AsyncBackendBridge(QObject):
             loop.close()
             return
 
+        should_run = True
         with self._lock:
-            self._running = True
-        self._ready_event.set()
+            if self._stopping:
+                should_run = False
+            else:
+                self._running = True
+
+        if should_run:
+            loop.call_soon(self._ready_event.set)
+        else:
+            self._ready_event.set()
+
         try:
-            loop.run_forever()
+            if should_run:
+                loop.run_forever()
         finally:
             try:
-                pending = asyncio.all_tasks(loop)
-                for task in pending:
+                with self._lock:
+                    ui_tasks = [task for task in self._ui_tasks if not task.done()]
+                for task in ui_tasks:
                     task.cancel()
-                if pending:
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                if ui_tasks:
+                    loop.run_until_complete(asyncio.gather(*ui_tasks, return_exceptions=True))
                 loop.run_until_complete(self._application.shutdown())
                 loop.run_until_complete(loop.shutdown_asyncgens())
                 shutdown_exec = getattr(loop, "shutdown_default_executor", None)
@@ -195,6 +225,7 @@ class AsyncBackendBridge(QObject):
                 with self._lock:
                     self._running = False
                     self._loop = None
+                    self._ui_tasks.clear()
                 gc.collect()
                 loop.close()
 
@@ -252,6 +283,7 @@ class AsyncBackendBridge(QObject):
         """
         with self._lock:
             self._stopping = True
+            was_running = self._running
             loop = self._loop
             thread = self._thread
             handles = list(self._active_handles)
@@ -259,7 +291,7 @@ class AsyncBackendBridge(QObject):
         for handle in handles:
             handle.cancel()
 
-        if loop is not None and loop.is_running():
+        if was_running and loop is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(loop.stop)
             except RuntimeError as exc:
@@ -343,6 +375,10 @@ class AsyncBackendBridge(QObject):
         async def _runner() -> Any:
             nonlocal started
             started = True
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                with self._lock:
+                    self._ui_tasks.add(current_task)
             try:
                 coro = (
                     coro_factory
@@ -362,6 +398,10 @@ class AsyncBackendBridge(QObject):
                 handle.succeeded.emit(result)
                 handle.finished.emit()
                 return result
+            finally:
+                if current_task is not None:
+                    with self._lock:
+                        self._ui_tasks.discard(current_task)
 
         def _close_unstarted_coroutine(_fut: object) -> None:
             import inspect

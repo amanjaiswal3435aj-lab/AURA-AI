@@ -36,6 +36,14 @@ class Section8EcosystemBundle:
     stdio_clients: tuple[McpStdioClient, ...] = ()
 
 
+def _reveal_secret(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "get_secret_value"):
+        return str(value.get_secret_value())
+    return str(value)
+
+
 def _parse_stdio_mcp_servers(raw_json: str) -> tuple[McpStdioClient, ...]:
     cleaned = raw_json.strip()
     if not cleaned:
@@ -107,18 +115,19 @@ def build_section8_ecosystem(
     )
 
     mail_client: ImapSmtpMailClient | None = None
+    mail_password = _reveal_secret(settings.mail_password)
     if (
         settings.mail_imap_host
         and settings.mail_smtp_host
         and settings.mail_username
-        and settings.mail_password
+        and mail_password
     ):
         mail_client = ImapSmtpMailClient(
             ImapSmtpConfig(
                 imap_host=settings.mail_imap_host.strip(),
                 smtp_host=settings.mail_smtp_host.strip(),
                 username=settings.mail_username.strip(),
-                password=settings.mail_password,
+                password=mail_password,
                 imap_port=settings.mail_imap_port,
                 smtp_port=settings.mail_smtp_port,
                 use_ssl=settings.mail_use_ssl,
@@ -136,9 +145,10 @@ def build_section8_ecosystem(
     )
 
     telegram_transport: TelegramBotTransport | None = None
-    if settings.telegram_bot_token and settings.telegram_bot_token.strip():
+    telegram_token = _reveal_secret(settings.telegram_bot_token)
+    if telegram_token and telegram_token.strip():
         telegram_transport = TelegramBotTransport(
-            settings.telegram_bot_token.strip(),
+            telegram_token.strip(),
             api_base=settings.telegram_api_base,
         )
 
