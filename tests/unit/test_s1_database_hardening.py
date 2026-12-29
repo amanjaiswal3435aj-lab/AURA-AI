@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gc
 import sqlite3
+import threading
+import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -127,3 +131,47 @@ async def test_sqlite_wal_concurrent_read_write_stress(tmp_path: Path) -> None:
             assert sess.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
     finally:
         await dm.stop()
+
+
+@pytest.mark.asyncio
+async def test_database_manager_stop_drains_in_flight_session_without_leaking_connection(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "drain_on_stop.db"
+    dm = DatabaseManager(DatabaseConfig(db_path=db_path))
+    await dm.start()
+
+    entered = threading.Event()
+    release = threading.Event()
+    worker_errors: list[BaseException] = []
+
+    def _in_flight_query() -> None:
+        try:
+            with dm.session_scope() as sess:
+                assert sess.execute(text("SELECT 1")).scalar_one() == 1
+                entered.set()
+                release.wait(timeout=5.0)
+        except BaseException as exc:  # pragma: no cover - asserted empty below
+            worker_errors.append(exc)
+
+    thread = threading.Thread(target=_in_flight_query, daemon=True)
+    thread.start()
+    assert entered.wait(timeout=5.0)
+
+    def _release_soon() -> None:
+        time.sleep(0.1)
+        release.set()
+
+    releaser = threading.Thread(target=_release_soon, daemon=True)
+    releaser.start()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        await dm.stop()
+        thread.join(timeout=5.0)
+        releaser.join(timeout=5.0)
+        gc.collect()
+
+    assert worker_errors == []
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == [], f"Unexpected ResourceWarnings: {resource_warnings}"

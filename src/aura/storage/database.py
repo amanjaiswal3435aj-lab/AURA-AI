@@ -1,6 +1,8 @@
 """SQLite database lifecycle manager and Alembic migration runner."""
 
 import asyncio
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -57,6 +59,8 @@ class DatabaseManager:
         self._started = False
         self._stopped = False
         self._lock = asyncio.Lock()
+        self._session_cond = threading.Condition()
+        self._active_sessions = 0
 
     @property
     def name(self) -> str:
@@ -156,31 +160,53 @@ class DatabaseManager:
             self._session_factory = session_factory
             self._started = True
 
+    def _drain_and_dispose_sync(
+        self, engine: Engine, *, drain_timeout_seconds: float = 5.0
+    ) -> None:
+        deadline = time.monotonic() + drain_timeout_seconds
+        with self._session_cond:
+            while self._active_sessions > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._session_cond.wait(timeout=remaining)
+        engine.dispose()
+
     async def stop(self) -> None:
-        """Dispose the SQLAlchemy engine and prevent further operations."""
+        """Drain active sessions, dispose the SQLAlchemy engine, and block further checkouts."""
         async with self._lock:
-            self._stopped = True
-            self._started = False
-            engine = self._engine
-            self._engine = None
-            self._session_factory = None
+            with self._session_cond:
+                self._stopped = True
+                self._started = False
+                engine = self._engine
+                self._engine = None
+                self._session_factory = None
             if engine is not None:
-                await asyncio.to_thread(engine.dispose)
+                await asyncio.to_thread(self._drain_and_dispose_sync, engine)
 
     @contextmanager
     def session_scope(self) -> Iterator[Session]:
         """Provide an atomic transactional SQLAlchemy session."""
-        if self._stopped:
-            raise DatabaseStateError("DatabaseManager has been stopped.")
-        if not self._started or self._session_factory is None:
-            raise DatabaseStateError("DatabaseManager is not started. Call start() first.")
+        with self._session_cond:
+            if self._stopped:
+                raise DatabaseStateError("DatabaseManager has been stopped.")
+            if not self._started or self._session_factory is None:
+                raise DatabaseStateError("DatabaseManager is not started. Call start() first.")
+            session_factory = self._session_factory
+            self._active_sessions += 1
 
-        session = self._session_factory()
         try:
-            yield session
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
+            session = session_factory()
+            try:
+                yield session
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                session.close()
         finally:
-            session.close()
+            with self._session_cond:
+                self._active_sessions -= 1
+                if self._active_sessions == 0:
+                    self._session_cond.notify_all()
