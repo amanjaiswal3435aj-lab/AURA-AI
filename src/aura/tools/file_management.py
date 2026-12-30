@@ -626,12 +626,18 @@ class CopyPathTool(BaseTool[CopyPathInput, CopyPathOutput]):
             try:
                 for rel_dir in rel_dirs:
                     (stage_dir / rel_dir).mkdir(parents=True, exist_ok=True)
-                for rel_file, _ in rel_files:
+                for rel_file, expected_size in rel_files:
                     src_file = source / rel_file
                     _ensure_not_reparse(src_file, label="Source file")
                     dst_file = stage_dir / rel_file
                     dst_file.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_file, dst_file)
+                    if dst_file.stat().st_size != expected_size:
+                        raise ToolExecutionError(
+                            f"Staged copy verification failed for '{rel_file}'."
+                        )
+                if source_id is not None and get_windows_file_identity(source) != source_id:
+                    raise PathSecurityError(f"Source '{source}' changed identity during copy.")
                 _revalidate_derived_path(dest, self._roots, must_exist=False)
                 if dest.exists():
                     raise ToolExecutionError(f"Destination '{dest}' appeared during copy.")
@@ -680,6 +686,8 @@ class CopyPathTool(BaseTool[CopyPathInput, CopyPathOutput]):
                         raise ToolExecutionError(
                             f"Staged copy verification failed for '{rel_file}'."
                         )
+                if source_id is not None and get_windows_file_identity(source) != source_id:
+                    raise PathSecurityError(f"Source '{source}' changed identity during copy.")
                 for rel_dir in rel_dirs:
                     target_dir = _revalidate_derived_path(
                         dest / rel_dir, self._roots, must_exist=False
@@ -865,11 +873,21 @@ class MovePathTool(BaseTool[MovePathInput, MovePathOutput]):
                         raise ToolExecutionError(
                             f"Cross-volume move verification failed for '{dest}'."
                         )
+                    if source_id is not None and get_windows_file_identity(source) != source_id:
+                        raise PathSecurityError(
+                            f"Source '{source}' changed identity during cross-volume move."
+                        )
                     _revalidate_derived_path(dest, self._roots, must_exist=False)
                     os.replace(tmp_path, dest)
                 except Exception:
                     tmp_path.unlink(missing_ok=True)
                     raise
+                _ensure_not_reparse(source, label="Source path")
+                if source_id is not None and get_windows_file_identity(source) != source_id:
+                    raise PathSecurityError(
+                        f"Source '{source}' changed identity before removal after cross-volume "
+                        "move; refusing to delete swapped path."
+                    ) from None
                 try:
                     source.unlink()
                 except OSError as unlink_exc:
@@ -904,11 +922,21 @@ class MovePathTool(BaseTool[MovePathInput, MovePathOutput]):
                             raise ToolExecutionError(
                                 f"Cross-volume directory move verification failed for '{rel_file}'."
                             )
+                    if source_id is not None and get_windows_file_identity(source) != source_id:
+                        raise PathSecurityError(
+                            f"Source '{source}' changed identity during cross-volume move."
+                        )
                     _revalidate_derived_path(dest, self._roots, must_exist=False)
                     os.rename(stage_dir, dest)
                 except Exception:
                     shutil.rmtree(stage_dir, ignore_errors=True)
                     raise
+                _ensure_not_reparse(source, label="Source directory")
+                if source_id is not None and get_windows_file_identity(source) != source_id:
+                    raise PathSecurityError(
+                        f"Source '{source}' changed identity before cleanup after cross-volume "
+                        "move; refusing to remove swapped directory."
+                    ) from None
                 try:
                     shutil.rmtree(source)
                 except OSError as rm_exc:
@@ -1728,6 +1756,7 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
             must_exist=True,
         )
         _ensure_not_reparse(archive, label="Archive")
+        archive_id = get_windows_file_identity(archive)
         if not archive.is_file():
             raise ToolExecutionError(f"Archive '{archive}' does not exist.")
         if archive.suffix.lower() != ".zip":
@@ -1750,6 +1779,10 @@ class ExtractArchiveTool(BaseTool[ExtractArchiveInput, ExtractArchiveOutput]):
             zf = zipfile.ZipFile(archive, mode="r")
         except zipfile.BadZipFile as exc:
             raise ToolExecutionError(f"File '{archive.name}' is not a valid .zip archive.") from exc
+
+        if archive_id is not None and get_windows_file_identity(archive) != archive_id:
+            zf.close()
+            raise PathSecurityError(f"Archive '{archive}' changed identity before extraction.")
 
         with zf:
             members = zf.infolist()

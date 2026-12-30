@@ -279,7 +279,8 @@ def _validate_raw_path_syntax(raw_path: str) -> Path:
         raise PathSecurityError("Path must be a non-empty string.")
     if "\x00" in raw_path:
         raise PathSecurityError("Path must not contain NUL bytes.")
-    if raw_path.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+    normalized_prefix = raw_path.replace("/", "\\")
+    if normalized_prefix.startswith(("\\\\?\\", "\\\\.\\")):
         raise PathSecurityError(f"Device or extended path prefix is forbidden: '{raw_path}'.")
 
     candidate = Path(raw_path).expanduser()
@@ -477,3 +478,131 @@ def iter_approved_files(root: Path) -> Iterator[Path]:
                 continue
 
         stack.extend(reversed(subdirs))
+
+
+_SECRET_FILE_SUFFIXES = frozenset(
+    {
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".kdbx",
+        ".ppk",
+        ".jks",
+        ".keystore",
+        ".ovpn",
+    }
+)
+_SECRET_EXACT_NAMES = frozenset(
+    {
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        "client_secret.json",
+        "service_account.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+        ".netrc",
+        "_netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".htpasswd",
+        "master.key",
+        "vault.json",
+        "aura_vault.json",
+        "token.json",
+        "tokens.json",
+        "kubeconfig",
+    }
+)
+_SECRET_PRIVATE_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+
+SECRET_FILE_RIPGREP_EXCLUDE_GLOBS: tuple[str, ...] = (
+    "!.env",
+    "!.env.*",
+    "!*.pem",
+    "!*.key",
+    "!*.p12",
+    "!*.pfx",
+    "!*.kdbx",
+    "!*.ppk",
+    "!*.jks",
+    "!*.keystore",
+    "!*.ovpn",
+    "!id_rsa",
+    "!id_rsa.*",
+    "!id_ed25519",
+    "!id_ed25519.*",
+    "!id_ecdsa",
+    "!id_ecdsa.*",
+    "!id_dsa",
+    "!id_dsa.*",
+    "!credentials.json",
+    "!client_secret.json",
+    "!service_account.json",
+    "!secrets.json",
+    "!secrets.yaml",
+    "!secrets.yml",
+    "!secrets.toml",
+    "!.netrc",
+    "!_netrc",
+    "!.npmrc",
+    "!.pypirc",
+    "!.git-credentials",
+    "!.htpasswd",
+    "!master.key",
+    "!vault.json",
+    "!aura_vault.json",
+    "!token.json",
+    "!tokens.json",
+    "!kubeconfig",
+    "!.ssh/**",
+    "!.gnupg/**",
+    "!.aws/credentials",
+    "!.kube/config",
+)
+
+
+def is_secret_file_path(path: Path | str) -> bool:
+    """Return True when path targets a .env, private key, keystore, or credential file."""
+    candidate = Path(path)
+    name = candidate.name.lower()
+    if not name:
+        return False
+
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name in _SECRET_EXACT_NAMES:
+        return True
+    if any(name.endswith(suffix) for suffix in _SECRET_FILE_SUFFIXES):
+        return True
+    if any(
+        name == prefix or (name.startswith(f"{prefix}.") and not name.endswith(".pub"))
+        for prefix in _SECRET_PRIVATE_KEY_PREFIXES
+    ):
+        return True
+
+    parts_lower = tuple(part.lower() for part in candidate.parts)
+    parent_parts = parts_lower[:-1]
+    if ".gnupg" in parent_parts:
+        return True
+    if ".ssh" in parent_parts and not name.endswith(".pub") and name != "known_hosts":
+        return True
+    if ".aws" in parent_parts and name == "credentials":
+        return True
+    if ".kube" in parent_parts and name == "config":
+        return True
+    return False
+
+
+def assert_not_secret_file(path: Path | str, *, label: str = "File") -> None:
+    """Raise PathSecurityError if path matches a blocked secret or credential file."""
+    candidate = Path(path)
+    if is_secret_file_path(candidate):
+        raise PathSecurityError(f"{label} '{candidate.name}' is blocked by secret-file protection.")

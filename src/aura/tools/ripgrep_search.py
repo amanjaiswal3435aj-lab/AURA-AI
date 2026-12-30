@@ -14,6 +14,11 @@ from aura.security.external_intake import (
     ExternalRiskTier,
     ExternalSourceManifest,
 )
+from aura.tools.path_security import (
+    SECRET_FILE_RIPGREP_EXCLUDE_GLOBS,
+    is_reparse_point_or_symlink,
+    is_secret_file_path,
+)
 
 RIPGREP_SOURCE_ID = "ripgrep_local"
 
@@ -73,10 +78,13 @@ def run_ripgrep_search(
         exe,
         "--json",
         "--no-config",
+        "--no-follow",
         "--smart-case",
         "--max-count",
         str(max(1, min(max_results, 500))),
     ]
+    for exclude_glob in SECRET_FILE_RIPGREP_EXCLUDE_GLOBS:
+        cmd.extend(["--glob", exclude_glob])
     for ext in extensions:
         clean_ext = ext.lstrip(".").strip()
         if clean_ext:
@@ -116,10 +124,15 @@ def run_ripgrep_search(
         raw_path = ((data.get("path") or {}).get("text")) or ""
         if not raw_path:
             continue
+        hit_path = Path(raw_path)
+        if is_secret_file_path(hit_path):
+            continue
+        if is_reparse_point_or_symlink(hit_path, fail_closed=True):
+            continue
         line_text = (((data.get("lines") or {}).get("text")) or "").rstrip("\r\n")
         hits.append(
             RipgrepHit(
-                path=Path(raw_path),
+                path=hit_path,
                 line_number=data.get("line_number"),
                 snippet=line_text[:240],
             )
