@@ -30,6 +30,7 @@ from aura.ai.exceptions import (
     UnsupportedProviderCapabilityError,
 )
 from aura.ai.providers.openai_compatible.config import OpenAICompatibleConfig
+from aura.core.redaction import redact_secret_text
 
 
 class OpenAICompatibleProvider:
@@ -233,8 +234,9 @@ class OpenAICompatibleProvider:
             raise ModelNotFoundError(
                 f"Model '{model_id}' was not found on provider '{self.provider_id}'."
             )
+        safe_message = redact_secret_text(message, max_len=300)
         raise ProviderResponseError(
-            f"Cloud provider '{self.provider_id}' reported an error on '{path}': {message}."
+            f"Cloud provider '{self.provider_id}' reported an error on '{path}': {safe_message}."
         )
 
     @staticmethod

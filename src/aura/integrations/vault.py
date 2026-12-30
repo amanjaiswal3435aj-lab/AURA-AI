@@ -11,6 +11,9 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
+import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -268,6 +271,41 @@ def _compute_v2_mac(mac_key: bytes, nonce: bytes, cipher: bytes) -> str:
     ).hexdigest()
 
 
+_VAULT_RETRY_ATTEMPTS = 10
+_VAULT_RETRY_BASE_DELAY_SECONDS = 0.01
+_VAULT_RETRY_MAX_DELAY_SECONDS = 0.05
+
+
+def _read_text_with_retry(path: Path) -> str:
+    for attempt in range(_VAULT_RETRY_ATTEMPTS):
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except PermissionError:
+            if attempt >= _VAULT_RETRY_ATTEMPTS - 1:
+                raise
+            delay = min(
+                _VAULT_RETRY_MAX_DELAY_SECONDS,
+                _VAULT_RETRY_BASE_DELAY_SECONDS * (attempt + 1),
+            )
+            time.sleep(delay)
+    raise PermissionError(f"Unable to read vault file: {path}")
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(_VAULT_RETRY_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= _VAULT_RETRY_ATTEMPTS - 1:
+                raise
+            delay = min(
+                _VAULT_RETRY_MAX_DELAY_SECONDS,
+                _VAULT_RETRY_BASE_DELAY_SECONDS * (attempt + 1),
+            )
+            time.sleep(delay)
+
+
 class LocalEncryptedTokenVault:
     """Persistent local token vault using Windows DPAPI (fail-closed on Windows)."""
 
@@ -282,6 +320,7 @@ class LocalEncryptedTokenVault:
         self._key_file = self._vault_dir / ".vault.key"
         self._allow_insecure_fallback = allow_insecure_fallback
         self._corrupt_backup_path: Path | None = None
+        self._lock = threading.RLock()
         self._records: dict[str, dict[str, Any]] = {}
         self._load()
 
@@ -427,36 +466,62 @@ class LocalEncryptedTokenVault:
             )
 
     def _load(self) -> None:
-        if not self._vault_file.exists():
-            self._records = {}
-            return
-        try:
-            payload = json.loads(self._vault_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            self._quarantine_corrupt_vault(f"invalid JSON: {exc}")
-            self._records = {}
-            return
-        except OSError as exc:
-            logger.warning("Failed to read vault file '%s': %s", self._vault_file, exc)
-            self._records = {}
-            return
+        with self._lock:
+            if not self._vault_file.exists():
+                self._records = {}
+                return
+            try:
+                raw_text = _read_text_with_retry(self._vault_file)
+                payload = json.loads(raw_text)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                self._quarantine_corrupt_vault(f"invalid vault encoding/JSON: {exc}")
+                self._records = {}
+                return
+            except OSError as exc:
+                logger.warning("Failed to read vault file '%s': %s", self._vault_file, exc)
+                self._records = {}
+                return
 
-        if isinstance(payload, dict):
-            self._records = payload
-        else:
-            self._quarantine_corrupt_vault("top-level JSON payload is not an object")
-            self._records = {}
+            if isinstance(payload, dict):
+                self._records = payload
+            else:
+                self._quarantine_corrupt_vault("top-level JSON payload is not an object")
+                self._records = {}
 
     def _persist(self) -> None:
-        self._vault_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._vault_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._records, indent=2, sort_keys=True), encoding="utf-8")
-        if sys.platform != "win32":
+        with self._lock:
+            self._vault_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".aura_vault_",
+                suffix=".tmp",
+                dir=str(self._vault_dir),
+            )
+            tmp_path = Path(tmp_name)
+            fd_owned = True
             try:
-                os.chmod(tmp, 0o600)
-            except OSError as exc:
-                logger.warning("Could not restrict vault temp file permissions: %s", exc)
-        tmp.replace(self._vault_file)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    fd_owned = False
+                    json.dump(
+                        self._records,
+                        handle,
+                        indent=2,
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(tmp_path, 0o600)
+                    except OSError as exc:
+                        logger.warning("Could not restrict vault temp file permissions: %s", exc)
+                _replace_with_retry(tmp_path, self._vault_file)
+            except BaseException:
+                if fd_owned:
+                    os.close(fd)
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     def store_token(
         self,
@@ -467,41 +532,69 @@ class LocalEncryptedTokenVault:
         token_id = f"tok-{provider_id.value}-{uuid.uuid4().hex[:12]}"
         digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
         encrypted_secret = self._encrypt_secret(access_token)
-        self._records[token_id] = {
+        new_record = {
             "provider_id": provider_id.value,
             "digest": digest,
             "scopes": list(scopes),
             "revoked": False,
             "encrypted_secret": encrypted_secret,
         }
-        self._persist()
-        return token_id
+        with self._lock:
+            had_prev = token_id in self._records
+            prev_record = self._records.get(token_id)
+            self._records[token_id] = new_record
+            try:
+                self._persist()
+            except BaseException:
+                if had_prev and prev_record is not None:
+                    self._records[token_id] = prev_record
+                else:
+                    self._records.pop(token_id, None)
+                raise
+            return token_id
 
     def has_active_token(self, token_id: str | None) -> bool:
         if not token_id:
             return False
-        rec = self._records.get(token_id)
-        return (
-            rec is not None
-            and not rec.get("revoked", True)
-            and isinstance(rec.get("encrypted_secret"), dict)
-        )
+        with self._lock:
+            rec = self._records.get(token_id)
+            return (
+                isinstance(rec, dict)
+                and not rec.get("revoked", True)
+                and isinstance(rec.get("encrypted_secret"), dict)
+            )
 
     def get_access_token(self, token_id: str | None) -> str | None:
-        if not token_id or not self.has_active_token(token_id):
+        if not token_id:
             return None
-        enc = self._records[token_id].get("encrypted_secret")
-        if not isinstance(enc, dict):
-            return None
-        return self._decrypt_secret(enc)
+        with self._lock:
+            if not self.has_active_token(token_id):
+                return None
+            rec = self._records.get(token_id)
+            if not isinstance(rec, dict):
+                return None
+            enc = rec.get("encrypted_secret")
+            if not isinstance(enc, dict):
+                return None
+            return self._decrypt_secret(enc)
 
     def revoke_token(self, token_id: str | None) -> bool:
-        if not token_id or token_id not in self._records:
+        if not token_id:
             return False
-        self._records[token_id]["revoked"] = True
-        self._records[token_id].pop("encrypted_secret", None)
-        self._persist()
-        return True
+        with self._lock:
+            rec = self._records.get(token_id)
+            if not isinstance(rec, dict):
+                return False
+            previous = dict(rec)
+            rec["revoked"] = True
+            rec.pop("encrypted_secret", None)
+            try:
+                self._persist()
+            except BaseException:
+                self._records[token_id] = previous
+                raise
+            return True
 
     def list_active_token_ids(self) -> tuple[str, ...]:
-        return tuple(tid for tid in self._records if self.has_active_token(tid))
+        with self._lock:
+            return tuple(tid for tid in self._records if self.has_active_token(tid))

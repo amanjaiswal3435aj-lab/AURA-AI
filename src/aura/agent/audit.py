@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,34 +12,22 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from aura.agent.policy import ApprovalStatus, PolicyDecisionKind
+from aura.core.redaction import redact_secret_text
 from aura.storage.database import DatabaseManager
 from aura.storage.models import AuditRecordRow
 from aura.tools.contracts import ToolExecutionStatus, ToolRiskLevel
 
 _SENSITIVE_KEY_MARKERS = (
     "password",
+    "passwd",
     "secret",
     "token",
     "api_key",
+    "api-key",
     "apikey",
     "authorization",
     "credential",
     "private_key",
-)
-
-_SENSITIVE_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
-    ),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
-    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(
-        r"(?i)\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|token)"
-        r"\s*[:=]\s*['\"]?[^\s'\",;]{4,}['\"]?"
-    ),
 )
 
 
@@ -51,12 +38,7 @@ def _is_sensitive_key(key: str) -> bool:
 
 def redact_sensitive_text(text: str, *, max_string_len: int = 400) -> str:
     """Mask secret tokens/keys inside arbitrary strings and enforce length bounds."""
-    sanitized = text
-    for pattern in _SENSITIVE_TEXT_PATTERNS:
-        sanitized = pattern.sub("[REDACTED]", sanitized)
-    if len(sanitized) > max_string_len:
-        return sanitized[: max_string_len - 14] + "...[truncated]"
-    return sanitized
+    return redact_secret_text(text, max_len=max_string_len)
 
 
 def redact_sensitive_values(value: Any, *, max_string_len: int = 400) -> Any:

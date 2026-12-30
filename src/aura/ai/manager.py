@@ -1,7 +1,6 @@
 """Provider registry, model selection, execution orchestration, and lifecycle."""
 
 import asyncio
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TypeVar
@@ -30,32 +29,16 @@ from aura.ai.resilience import (
     RetryPolicy,
     is_transient_provider_error,
 )
+from aura.core.redaction import redact_secret_text
 
 T = TypeVar("T")
 SleepFunc = Callable[[float], Awaitable[None]]
 ClockFunc = Callable[[], float]
 
-_ERROR_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
-    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(
-        r"(?i)\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|token)"
-        r"\s*[:=]\s*['\"]?[^\s'\",;]{4,}['\"]?"
-    ),
-)
-
 
 def _redact_error_text(text: str, *, max_len: int = 300) -> str:
     """Scrub secret tokens from provider error messages before surfacing to UI or logs."""
-    cleaned = text
-    for pattern in _ERROR_SECRET_PATTERNS:
-        cleaned = pattern.sub("[REDACTED]", cleaned)
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 14] + "...[truncated]"
-    return cleaned
+    return redact_secret_text(text, max_len=max_len)
 
 
 class ProviderDiscoveryFailure(BaseModel):

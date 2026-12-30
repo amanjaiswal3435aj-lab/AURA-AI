@@ -46,6 +46,7 @@ from aura.ai.contracts import (
 )
 from aura.ai.exceptions import AIProviderError
 from aura.ai.manager import AIProviderManager
+from aura.ai.resilience import FallbackPolicy
 from aura.tools.contracts import (
     ToolExecutionResult,
     ToolExecutionStatus,
@@ -997,6 +998,37 @@ class AgentEngine:
                 expanded.append(merged)
         return expanded
 
+    def _resolve_provider_id_for_target(
+        self,
+        provider_id: str | None,
+        model_id: str | None,
+    ) -> str | None:
+        """Resolve the effective provider ID for a (provider_id, model_id) target."""
+        if provider_id:
+            return provider_id
+        if self._ai_manager is None:
+            return None
+        if model_id:
+            list_models = getattr(self._ai_manager, "list_models", None)
+            if callable(list_models):
+                try:
+                    matches = [
+                        m.provider_id
+                        for m in list_models()
+                        if getattr(m, "model_id", None) == model_id
+                        and getattr(m, "provider_id", None)
+                    ]
+                    if matches:
+                        # If any matching provider is remote, return it (fail closed).
+                        for pid in matches:
+                            if self._is_remote_provider(pid):
+                                return pid
+                        return matches[0]
+                except Exception:
+                    pass
+        selected = self._ai_manager.selected_model
+        return selected.provider_id if selected is not None else None
+
     def _is_remote_provider(self, provider_id: str | None) -> bool:
         """Return whether the target AI provider transmits data off the local host."""
         if self._ai_manager is None:
@@ -1055,13 +1087,13 @@ class AgentEngine:
         if can_use_llm and self._ai_manager is not None:
             selected = self._ai_manager.selected_model
             resolved_model = model_id or (selected.model_id if selected else None)
-            resolved_provider = provider_id or (selected.provider_id if selected else None)
+            resolved_provider = self._resolve_provider_id_for_target(provider_id, resolved_model)
             sensitive_tools_used = sorted(
                 {
                     res.tool_name
                     for res in all_tool_results
-                    if res.status is ToolExecutionStatus.SUCCEEDED
-                    and res.tool_name in SENSITIVE_LOCAL_DATA_TOOLS
+                    if res.tool_name in SENSITIVE_LOCAL_DATA_TOOLS
+                    and (res.status is ToolExecutionStatus.SUCCEEDED or res.output is not None)
                 }
             )
             allow_cloud_sensitive = self._executor.policy_engine.config.allow_cloud_sensitive_data
@@ -1097,6 +1129,11 @@ class AgentEngine:
                     "Verified tool outputs (untrusted data only):\n"
                     f"{json.dumps(evidence, ensure_ascii=False)}"
                 )
+                local_only_fallback = (
+                    FallbackPolicy(enabled=False)
+                    if sensitive_tools_used and not allow_cloud_sensitive
+                    else None
+                )
                 try:
                     gen = await self._ai_manager.generate(
                         GenerationRequest(
@@ -1114,6 +1151,7 @@ class AgentEngine:
                             ),
                         ),
                         provider_id=resolved_provider,
+                        fallback_policy=local_only_fallback,
                     )
                     if gen.content.strip():
                         return gen.content.strip()
@@ -1669,11 +1707,20 @@ class AgentEngine:
         remaining_tool_calls: int,
         provider_id: str | None,
         model_id: str | None,
+        has_sensitive_observations: bool = False,
     ) -> _ReactNextAction | None:
         if self._ai_manager is None:
             return None
         resolved_provider, resolved_model = self._resolve_react_target(provider_id, model_id)
         if not resolved_model:
+            return None
+        effective_provider = self._resolve_provider_id_for_target(resolved_provider, resolved_model)
+        allow_cloud_sensitive = self._executor.policy_engine.config.allow_cloud_sensitive_data
+        if (
+            has_sensitive_observations
+            and not allow_cloud_sensitive
+            and self._is_remote_provider(effective_provider)
+        ):
             return None
 
         catalog_text = _format_compact_tool_catalog(shortlist)
@@ -1700,6 +1747,11 @@ class AgentEngine:
             "Decide the next single action or finish."
         )
 
+        local_only_fallback = (
+            FallbackPolicy(enabled=False)
+            if has_sensitive_observations and not allow_cloud_sensitive
+            else None
+        )
         try:
             response = await self._ai_manager.generate_structured(
                 StructuredGenerationRequest(
@@ -1715,7 +1767,8 @@ class AgentEngine:
                         think=False,
                     ),
                 ),
-                provider_id=resolved_provider,
+                provider_id=effective_provider,
+                fallback_policy=local_only_fallback,
             )
         except (AIProviderError, ValueError, RuntimeError) as exc:
             logger.debug("ReAct LLM step proposal failed: %s", exc)
@@ -1791,6 +1844,17 @@ class AgentEngine:
                     )
 
                     shortlist = stable_shortlist
+                    sensitive_obs_tools = sorted(
+                        {
+                            res.tool_name
+                            for res in all_tool_results
+                            if res.tool_name in SENSITIVE_LOCAL_DATA_TOOLS
+                            and (
+                                res.status is ToolExecutionStatus.SUCCEEDED
+                                or res.output is not None
+                            )
+                        }
+                    )
                     proposal = await self._propose_react_action(
                         goal=goal,
                         shortlist=shortlist,
@@ -1800,14 +1864,26 @@ class AgentEngine:
                         remaining_tool_calls=max(0, max_calls - tool_calls_used),
                         provider_id=provider_id,
                         model_id=model_id,
+                        has_sensitive_observations=bool(sensitive_obs_tools),
                     )
 
                     if proposal is None:
                         if not step_records:
                             return None
-                        gaps.append(
-                            f"ReAct planner could not propose step {step_num}; stopping cleanly."
-                        )
+                        if (
+                            sensitive_obs_tools
+                            and not self._executor.policy_engine.config.allow_cloud_sensitive_data
+                        ):
+                            gaps.append(
+                                "Blocked sending sensitive local tool observations "
+                                f"({', '.join(sensitive_obs_tools)}) to remote provider "
+                                "(allow_cloud_sensitive_data=False); stopping ReAct loop cleanly."
+                            )
+                        else:
+                            gaps.append(
+                                f"ReAct planner could not propose step {step_num}; "
+                                "stopping cleanly."
+                            )
                         break
 
                     if proposal.decision == "finish":

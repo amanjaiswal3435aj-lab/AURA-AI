@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import time
@@ -270,14 +271,13 @@ class ToolExecutor:
                 return "Approval decision invocation_id does not match this tool invocation."
             if not decision.arguments_digest:
                 return "Approved decision is missing mandatory arguments_digest binding."
-            if decision.arguments_digest != arguments_digest:
+            if not hmac.compare_digest(decision.arguments_digest, arguments_digest):
                 return "Approval decision arguments_digest does not match validated arguments."
         else:
             if decision.invocation_id is not None and decision.invocation_id != invocation_id:
                 return "Approval decision invocation_id does not match this tool invocation."
-            if (
-                decision.arguments_digest is not None
-                and decision.arguments_digest != arguments_digest
+            if decision.arguments_digest is not None and not hmac.compare_digest(
+                decision.arguments_digest, arguments_digest
             ):
                 return "Approval decision arguments_digest does not match validated arguments."
 
@@ -965,13 +965,59 @@ class ToolExecutor:
                 created_at=now_utc,
                 expires_at=now_utc + timedelta(seconds=self._approval_ttl_seconds),
             )
-            approval_decision = await handler.request_approval(approval_req)
+            try:
+                approval_decision = await handler.request_approval(approval_req)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                duration = self._elapsed_ms(started)
+                reason = redact_sensitive_text(
+                    f"Approval handler failed closed ({type(exc).__name__}: {exc}).",
+                    max_string_len=600,
+                )
+                self._record_operation(
+                    invocation_id=request.invocation_id,
+                    tool_name=metadata.name,
+                    lifecycle_state=OperationLifecycleState.FAILED,
+                    side_effects=metadata.side_effects,
+                )
+                audit_ok, audit_warn = await self._finalize_or_write_audit(
+                    intent_audit_id=None,
+                    request=request,
+                    task_id=task_id,
+                    risk_level=metadata.risk_level,
+                    policy_decision=PolicyDecisionKind.REQUIRE_APPROVAL,
+                    approval_status=ApprovalStatus.DENIED,
+                    execution_status=ToolExecutionStatus.APPROVAL_REQUIRED,
+                    arguments=validated_dict,
+                    error=reason,
+                    duration_ms=duration,
+                )
+                return ToolExecutionResult(
+                    invocation_id=request.invocation_id,
+                    tool_name=metadata.name,
+                    status=ToolExecutionStatus.APPROVAL_REQUIRED,
+                    lifecycle_state=OperationLifecycleState.FAILED,
+                    error=reason,
+                    duration_ms=duration,
+                    audit_persisted=audit_ok,
+                    audit_warning=audit_warn,
+                )
             integrity_error = self._validate_approval_decision(
                 approval_req=approval_req,
                 decision=approval_decision,
                 invocation_id=request.invocation_id,
                 arguments_digest=args_digest,
             )
+            if integrity_error is None and approval_decision.approved:
+                post_approval_digest = compute_arguments_digest(
+                    validated_input.model_dump(mode="json")
+                )
+                if not hmac.compare_digest(post_approval_digest, args_digest):
+                    integrity_error = (
+                        "Validated arguments were mutated after approval digest computation; "
+                        "execution denied."
+                    )
             if integrity_error is not None or not approval_decision.approved:
                 duration = self._elapsed_ms(started)
                 reason = redact_sensitive_text(
