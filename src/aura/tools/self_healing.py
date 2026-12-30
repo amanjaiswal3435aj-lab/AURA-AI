@@ -392,14 +392,22 @@ class CheckSystemThermalsAndWorkloadTool(
         self,
         params: CheckSystemThermalsAndWorkloadInput,
     ) -> CheckSystemThermalsAndWorkloadOutput:
-        cpu_pct = round(float(psutil.cpu_percent(interval=0.1)), 1)
+        cpu_pct = min(100.0, max(0.0, round(float(psutil.cpu_percent(interval=0.1)), 1)))
         vm = psutil.virtual_memory()
-        ram_pct = round(float(vm.percent), 1)
-        ram_avail_mb = round(float(vm.available) / (1024 * 1024), 1)
+        ram_pct = min(100.0, max(0.0, round(float(vm.percent), 1)))
+        ram_avail_mb = max(0.0, round(float(vm.available) / (1024 * 1024), 1))
 
         samples = self._backend.read_thermals()
-        sensor_map = {s.sensor_name: s.temperature_c for s in samples}
-        max_temp = max((s.temperature_c for s in samples), default=None)
+        sensor_map: dict[str, float] = {}
+        for sample in samples:
+            key = sample.sensor_name
+            if key in sensor_map:
+                suffix = 2
+                while f"{key}_{suffix}" in sensor_map:
+                    suffix += 1
+                key = f"{key}_{suffix}"
+            sensor_map[key] = float(sample.temperature_c)
+        max_temp = max((float(s.temperature_c) for s in samples), default=None)
 
         warnings: list[str] = []
         if cpu_pct >= params.cpu_warn_percent:
@@ -424,7 +432,7 @@ class CheckSystemThermalsAndWorkloadTool(
                         memory_mb=rss_mb,
                     )
                 )
-            except psutil.NoSuchProcess, psutil.AccessDenied:
+            except psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess:
                 continue
         procs.sort(key=lambda item: item.memory_mb, reverse=True)
 
