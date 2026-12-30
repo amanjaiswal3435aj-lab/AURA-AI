@@ -334,13 +334,13 @@ _REACT_QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
 def _strip_negated_clauses(text: str) -> str:
     """Remove leading or trailing 'do not / without / avoid' clauses before tool scoring."""
     cleaned = re.sub(
-        r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;]*[,;]\s*",
+        r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;!?]*[,.;!?]\s*",
         "",
         text,
         flags=re.I,
     )
     cleaned = re.sub(
-        r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;]*",
+        r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;!?]*",
         " ",
         cleaned,
         flags=re.I,
@@ -349,7 +349,7 @@ def _strip_negated_clauses(text: str) -> str:
     return cleaned if cleaned else text
 
 
-_QUOTED_LITERAL_RE = re.compile(r'"[^"\n]+"|(?<!\w)\'[^\'\n]+\'(?!\w)')
+_QUOTED_LITERAL_RE = re.compile(r'"[^"\n]+"|(?<!\w)\'(?:[^\'\n]|(?<=\w)\'(?=\w))+\'(?!\w)')
 
 
 def _strip_quoted_literals(text: str) -> str:
@@ -357,20 +357,50 @@ def _strip_quoted_literals(text: str) -> str:
     return _QUOTED_LITERAL_RE.sub(" ", text).strip()
 
 
+_ERROR_PAYLOAD_STATUSES = frozenset(
+    {"error", "failed", "failure", "denied", "timeout", "timed_out"}
+)
+_OK_PAYLOAD_STATUSES = frozenset({"ok", "succeeded", "success"})
+
+
 def _extract_payload_tool_error(result: Any) -> str | None:
-    """Detect structured tool payloads that report error/failed without raising."""
+    """Detect structured tool payloads that report error/failure without raising."""
     output = getattr(result, "output", None)
     if not isinstance(output, dict):
         return None
+
     status_val = str(output.get("status", "")).strip().lower()
-    if status_val not in {"error", "failed"}:
-        return None
     data = output.get("data")
-    if isinstance(data, dict) and data.get("error"):
-        return str(data["error"])
-    if output.get("error"):
-        return str(output["error"])
-    return f"Tool returned payload status='{status_val}'."
+    explicit_false = (
+        output.get("ok") is False
+        or output.get("success") is False
+        or output.get("allowed") is False
+    )
+    top_error = output.get("error")
+    nested_error = data.get("error") if isinstance(data, dict) else None
+    has_non_empty_error = (isinstance(top_error, str) and bool(top_error.strip())) or (
+        isinstance(nested_error, str) and bool(nested_error.strip())
+    )
+
+    is_error = (
+        status_val in _ERROR_PAYLOAD_STATUSES
+        or explicit_false
+        or (has_non_empty_error and status_val not in _OK_PAYLOAD_STATUSES)
+    )
+    if not is_error:
+        return None
+
+    if isinstance(nested_error, str) and nested_error.strip():
+        return nested_error.strip()
+    if isinstance(top_error, str) and top_error.strip():
+        return top_error.strip()
+    if isinstance(data, dict) and isinstance(data.get("message"), str) and data["message"].strip():
+        return data["message"].strip()
+    if isinstance(output.get("message"), str) and output["message"].strip():
+        return output["message"].strip()
+    if status_val in _ERROR_PAYLOAD_STATUSES:
+        return f"Tool returned payload status='{status_val}'."
+    return "Tool returned unsuccessful structured payload."
 
 
 def _select_react_tools(
@@ -442,33 +472,83 @@ def _select_react_tools(
     return chosen
 
 
-def _compact_schema_type(pinfo: Any) -> str:
-    """Render JSON Schema types cleanly, including Pydantic v2 anyOf and enum hints."""
+def _resolve_schema_ref(
+    pinfo: dict[str, Any],
+    defs: dict[str, Any] | None,
+    seen: frozenset[str],
+) -> tuple[dict[str, Any], frozenset[str]]:
+    ref = pinfo.get("$ref")
+    if isinstance(ref, str) and isinstance(defs, dict) and ref not in seen:
+        ref_name = ref.rsplit("/", 1)[-1]
+        target = defs.get(ref_name)
+        if isinstance(target, dict):
+            return target, seen | {ref}
+    return pinfo, seen
+
+
+def _compact_schema_type(
+    pinfo: Any,
+    *,
+    defs: dict[str, Any] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> str:
+    """Render JSON Schema types cleanly, including Pydantic v2 $defs/$ref, anyOf, and enums."""
     if not isinstance(pinfo, dict):
         return "any"
+    resolved, seen = _resolve_schema_ref(pinfo, defs, _seen)
+    if resolved is not pinfo:
+        return _compact_schema_type(resolved, defs=defs, _seen=seen)
+
+    if "const" in pinfo and pinfo.get("enum") is None:
+        return f"enum[{pinfo['const']}]"
+
     enum_vals = pinfo.get("enum")
     nullable = False
     base_type = pinfo.get("type")
     variants = pinfo.get("anyOf") or pinfo.get("oneOf")
     if isinstance(variants, list):
         parts: list[str] = []
-        for v in variants:
-            if not isinstance(v, dict):
+        collected_enums: list[Any] = []
+        for raw_variant in variants:
+            if not isinstance(raw_variant, dict):
                 continue
+            v, v_seen = _resolve_schema_ref(raw_variant, defs, seen)
             vt = v.get("type")
             if vt == "null":
                 nullable = True
                 continue
-            if enum_vals is None and isinstance(v.get("enum"), list):
-                enum_vals = v["enum"]
-            if isinstance(vt, str) and vt not in parts:
-                parts.append(vt)
-        if not base_type and parts:
-            base_type = "|".join(parts)
+            if isinstance(v.get("enum"), list):
+                for ev in v["enum"]:
+                    if ev not in collected_enums:
+                        collected_enums.append(ev)
+                continue
+            if "const" in v:
+                if v["const"] not in collected_enums:
+                    collected_enums.append(v["const"])
+                continue
+            rendered_variant = _compact_schema_type(v, defs=defs, _seen=v_seen)
+            if rendered_variant == "null":
+                nullable = True
+            elif rendered_variant and rendered_variant not in parts:
+                parts.append(rendered_variant)
+        if enum_vals is None and collected_enums and not parts:
+            enum_vals = collected_enums
+        elif not base_type:
+            if collected_enums:
+                enum_tag = f"enum[{'|'.join(str(x) for x in collected_enums[:8])}]"
+                if enum_tag not in parts:
+                    parts.insert(0, enum_tag)
+            if parts:
+                base_type = "|".join(parts)
+
     if isinstance(enum_vals, list) and enum_vals:
         rendered = "|".join(str(x) for x in enum_vals[:8])
         suffix = "|null" if nullable and "null" not in rendered else ""
         return f"enum[{rendered}]{suffix}"
+    if base_type == "array" and isinstance(pinfo.get("items"), dict):
+        item_type = _compact_schema_type(pinfo["items"], defs=defs, _seen=seen)
+        arr_type = f"array[{item_type}]" if item_type and item_type != "any" else "array"
+        return f"{arr_type}|null" if nullable else arr_type
     if isinstance(base_type, list):
         return "|".join(str(t) for t in base_type)
     if isinstance(base_type, str):
@@ -481,11 +561,12 @@ def _format_compact_tool_catalog(specs: Sequence[Any]) -> str:
     lines: list[str] = []
     for spec in specs:
         schema = getattr(spec, "input_schema", None) or {}
+        defs = schema.get("$defs") or schema.get("definitions")
         props = schema.get("properties") or {}
         required = set(schema.get("required") or ())
         params: list[str] = []
         for pname, pinfo in list(props.items())[:8]:
-            ptype = _compact_schema_type(pinfo)
+            ptype = _compact_schema_type(pinfo, defs=defs)
             req_tag = "*" if pname in required else ""
             params.append(f"{pname}{req_tag}:{ptype}")
         desc = str(getattr(spec, "description", "") or "").strip()
@@ -1026,7 +1107,7 @@ class AgentEngine:
                         return matches[0]
                 except Exception:
                     pass
-        selected = self._ai_manager.selected_model
+        selected = getattr(self._ai_manager, "selected_model", None)
         return selected.provider_id if selected is not None else None
 
     def _is_remote_provider(self, provider_id: str | None) -> bool:
@@ -1085,7 +1166,7 @@ class AgentEngine:
         )
 
         if can_use_llm and self._ai_manager is not None:
-            selected = self._ai_manager.selected_model
+            selected = getattr(self._ai_manager, "selected_model", None)
             resolved_model = model_id or (selected.model_id if selected else None)
             resolved_provider = self._resolve_provider_id_for_target(provider_id, resolved_model)
             sensitive_tools_used = sorted(
@@ -1752,6 +1833,9 @@ class AgentEngine:
             if has_sensitive_observations and not allow_cloud_sensitive
             else None
         )
+        call_kwargs: dict[str, Any] = {"provider_id": effective_provider}
+        if local_only_fallback is not None:
+            call_kwargs["fallback_policy"] = local_only_fallback
         try:
             response = await self._ai_manager.generate_structured(
                 StructuredGenerationRequest(
@@ -1767,8 +1851,7 @@ class AgentEngine:
                         think=False,
                     ),
                 ),
-                provider_id=effective_provider,
-                fallback_policy=local_only_fallback,
+                **call_kwargs,
             )
         except (AIProviderError, ValueError, RuntimeError) as exc:
             logger.debug("ReAct LLM step proposal failed: %s", exc)

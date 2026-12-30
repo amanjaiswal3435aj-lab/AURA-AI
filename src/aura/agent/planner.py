@@ -701,8 +701,8 @@ _COMPOUND_INTENT_RE = re.compile(
     r"(?:"
     r";\s*\S"
     r"|\b(?:and\s+(?:also|then)|as\s+well\s+as|after\s+that|followed\s+by)\b"
-    r"|,\s*(?:also|and\s+(?:search|find|check|list|open|close|compare|summarize|read|write|create|save|send|inspect|get|run|start|set|turn|play|pause|delete|remove|move|rename))\b"
-    r"|\band\s+(?:search\s+(?:local\s+)?memory|compare|summarize|delete|remove|move|rename|create|write|save|send|inspect)\b"
+    r"|,\s*(?:also|then|and\s+(?:search|find|check|list|open|close|compare|summarize|read|write|create|save|send|inspect|get|run|start|set|turn|play|pause|delete|remove|move|rename))\b"
+    r"|\band\s+(?:search\s+(?:local\s+)?memory|compare|summarize|delete|remove|move|rename|create|write|save|send|inspect|check|list|close|read|run|turn\s+(?:on|off)|set\s+)\b"
     r")",
     re.I,
 )
@@ -752,7 +752,11 @@ class TaskInterpreter:
         tool_names = {spec.name for spec in available_tools}
 
         explicit_tool = next(
-            (name for name in sorted(tool_names) if name in lowered),
+            (
+                name
+                for name in sorted(tool_names)
+                if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", lowered)
+            ),
             None,
         )
         inferred_tool = _infer_system_tool_name(lowered, tool_names)
@@ -813,24 +817,27 @@ class TaskInterpreter:
     @staticmethod
     def _extract_search_query(text: str) -> str | None:
         positive_text = re.sub(
-            r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;]*[,;]\s*",
+            r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;!?]*[,.;!?]\s*",
             "",
             text,
             flags=re.IGNORECASE,
         )
         positive_text = re.sub(
-            r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;]*",
+            r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;!?]*",
             " ",
             positive_text,
             flags=re.IGNORECASE,
         ).strip()
         source = positive_text if positive_text else text
 
-        quoted = re.findall(r'"([^"\n]+)"|(?<!\w)\'([^\'\n]+)\'(?!\w)', source)
+        quoted = re.findall(
+            r'"([^"\n]+)"|(?<!\w)\'((?:[^\'\n]|(?<=\w)\'(?=\w))+)\'(?!\w)',
+            source,
+        )
         for pair in quoted:
             candidate = (pair[0] or pair[1]).strip()
             if candidate:
-                return candidate
+                return candidate[:200].strip()
 
         tokens: list[str] = []
         for raw_token in _WORD_RE.findall(source):
@@ -839,7 +846,7 @@ class TaskInterpreter:
                 tokens.append(cleaned_token)
         if not tokens:
             return None
-        return " ".join(tokens[:4])
+        return " ".join(tokens[:4])[:200].strip()
 
 
 class PlanningEngine:
@@ -1439,16 +1446,63 @@ class PlanningEngine:
         props = schema.get("properties")
         if not isinstance(props, dict):
             return {"type": "object", "properties": {}}
+        defs = schema.get("$defs") or schema.get("definitions") or {}
+
+        def _unwrap_prop(raw: dict[str, Any]) -> dict[str, Any]:
+            ref = raw.get("$ref")
+            if isinstance(ref, str) and isinstance(defs, dict):
+                target = defs.get(ref.rsplit("/", 1)[-1])
+                if isinstance(target, dict):
+                    merged = dict(target)
+                    for k_extra, v_extra in raw.items():
+                        if k_extra != "$ref" and k_extra not in merged:
+                            merged[k_extra] = v_extra
+                    return merged
+            return raw
+
         compact_props: dict[str, Any] = {}
-        for k, v in props.items():
-            if isinstance(v, dict):
-                entry: dict[str, Any] = {}
-                for field_name in ("type", "enum", "default", "minimum", "maximum"):
-                    if field_name in v:
-                        entry[field_name] = v[field_name]
-                if "description" in v:
-                    entry["description"] = str(v["description"])[:72]
-                compact_props[k] = entry
+        for k, raw_v in props.items():
+            if not isinstance(raw_v, dict):
+                continue
+            v = _unwrap_prop(raw_v)
+            entry: dict[str, Any] = {}
+            for field_name in ("type", "enum", "default", "minimum", "maximum"):
+                if field_name in v:
+                    entry[field_name] = v[field_name]
+            if "const" in v and "enum" not in entry:
+                entry["enum"] = [v["const"]]
+            variants = v.get("anyOf") or v.get("oneOf")
+            if isinstance(variants, list):
+                variant_types: list[str] = []
+                variant_enums: list[Any] = []
+                nullable = False
+                for item in variants:
+                    if not isinstance(item, dict):
+                        continue
+                    unwrapped = _unwrap_prop(item)
+                    vt = unwrapped.get("type")
+                    if vt == "null":
+                        nullable = True
+                        continue
+                    if isinstance(unwrapped.get("enum"), list):
+                        for ev in unwrapped["enum"]:
+                            if ev not in variant_enums:
+                                variant_enums.append(ev)
+                    elif "const" in unwrapped and unwrapped["const"] not in variant_enums:
+                        variant_enums.append(unwrapped["const"])
+                    if isinstance(vt, str) and vt not in variant_types:
+                        variant_types.append(vt)
+                if variant_enums and "enum" not in entry:
+                    entry["enum"] = variant_enums[:8]
+                if variant_types and "type" not in entry:
+                    entry["type"] = (
+                        variant_types[0] if len(variant_types) == 1 else "|".join(variant_types)
+                    )
+                if nullable:
+                    entry["nullable"] = True
+            if "description" in v:
+                entry["description"] = str(v["description"])[:72]
+            compact_props[k] = entry
         out: dict[str, Any] = {"type": "object", "properties": compact_props}
         if schema.get("required"):
             out["required"] = list(schema["required"])
