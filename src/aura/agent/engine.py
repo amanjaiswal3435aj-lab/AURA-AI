@@ -334,13 +334,13 @@ _REACT_QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
 def _strip_negated_clauses(text: str) -> str:
     """Remove leading or trailing 'do not / without / avoid' clauses before tool scoring."""
     cleaned = re.sub(
-        r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;]*[,;]\s*",
+        r"^\s*(?:do\s+not|don't|without|never|avoid)\b[^,.;!?]*[,.;!?]\s*",
         "",
         text,
         flags=re.I,
     )
     cleaned = re.sub(
-        r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;]*",
+        r"(?:[.!?;]\s*|\s+)(?:do\s+not|don't|without|never|avoid)\b[^.;!?]*",
         " ",
         cleaned,
         flags=re.I,
@@ -349,7 +349,7 @@ def _strip_negated_clauses(text: str) -> str:
     return cleaned if cleaned else text
 
 
-_QUOTED_LITERAL_RE = re.compile(r'"[^"\n]+"|(?<!\w)\'[^\'\n]+\'(?!\w)')
+_QUOTED_LITERAL_RE = re.compile(r'"[^"\n]+"|(?<!\w)\'(?:[^\'\n]|(?<=\w)\'(?=\w))+\'(?!\w)')
 
 
 def _strip_quoted_literals(text: str) -> str:
@@ -357,20 +357,50 @@ def _strip_quoted_literals(text: str) -> str:
     return _QUOTED_LITERAL_RE.sub(" ", text).strip()
 
 
+_ERROR_PAYLOAD_STATUSES = frozenset(
+    {"error", "failed", "failure", "denied", "timeout", "timed_out"}
+)
+_OK_PAYLOAD_STATUSES = frozenset({"ok", "succeeded", "success"})
+
+
 def _extract_payload_tool_error(result: Any) -> str | None:
-    """Detect structured tool payloads that report error/failed without raising."""
+    """Detect structured tool payloads that report error/failure without raising."""
     output = getattr(result, "output", None)
     if not isinstance(output, dict):
         return None
+
     status_val = str(output.get("status", "")).strip().lower()
-    if status_val not in {"error", "failed"}:
-        return None
     data = output.get("data")
-    if isinstance(data, dict) and data.get("error"):
-        return str(data["error"])
-    if output.get("error"):
-        return str(output["error"])
-    return f"Tool returned payload status='{status_val}'."
+    explicit_false = (
+        output.get("ok") is False
+        or output.get("success") is False
+        or output.get("allowed") is False
+    )
+    top_error = output.get("error")
+    nested_error = data.get("error") if isinstance(data, dict) else None
+    has_non_empty_error = (isinstance(top_error, str) and bool(top_error.strip())) or (
+        isinstance(nested_error, str) and bool(nested_error.strip())
+    )
+
+    is_error = (
+        status_val in _ERROR_PAYLOAD_STATUSES
+        or explicit_false
+        or (has_non_empty_error and status_val not in _OK_PAYLOAD_STATUSES)
+    )
+    if not is_error:
+        return None
+
+    if isinstance(nested_error, str) and nested_error.strip():
+        return nested_error.strip()
+    if isinstance(top_error, str) and top_error.strip():
+        return top_error.strip()
+    if isinstance(data, dict) and isinstance(data.get("message"), str) and data["message"].strip():
+        return data["message"].strip()
+    if isinstance(output.get("message"), str) and output["message"].strip():
+        return output["message"].strip()
+    if status_val in _ERROR_PAYLOAD_STATUSES:
+        return f"Tool returned payload status='{status_val}'."
+    return "Tool returned unsuccessful structured payload."
 
 
 def _select_react_tools(
@@ -442,33 +472,83 @@ def _select_react_tools(
     return chosen
 
 
-def _compact_schema_type(pinfo: Any) -> str:
-    """Render JSON Schema types cleanly, including Pydantic v2 anyOf and enum hints."""
+def _resolve_schema_ref(
+    pinfo: dict[str, Any],
+    defs: dict[str, Any] | None,
+    seen: frozenset[str],
+) -> tuple[dict[str, Any], frozenset[str]]:
+    ref = pinfo.get("$ref")
+    if isinstance(ref, str) and isinstance(defs, dict) and ref not in seen:
+        ref_name = ref.rsplit("/", 1)[-1]
+        target = defs.get(ref_name)
+        if isinstance(target, dict):
+            return target, seen | {ref}
+    return pinfo, seen
+
+
+def _compact_schema_type(
+    pinfo: Any,
+    *,
+    defs: dict[str, Any] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> str:
+    """Render JSON Schema types cleanly, including Pydantic v2 $defs/$ref, anyOf, and enums."""
     if not isinstance(pinfo, dict):
         return "any"
+    resolved, seen = _resolve_schema_ref(pinfo, defs, _seen)
+    if resolved is not pinfo:
+        return _compact_schema_type(resolved, defs=defs, _seen=seen)
+
+    if "const" in pinfo and pinfo.get("enum") is None:
+        return f"enum[{pinfo['const']}]"
+
     enum_vals = pinfo.get("enum")
     nullable = False
     base_type = pinfo.get("type")
     variants = pinfo.get("anyOf") or pinfo.get("oneOf")
     if isinstance(variants, list):
         parts: list[str] = []
-        for v in variants:
-            if not isinstance(v, dict):
+        collected_enums: list[Any] = []
+        for raw_variant in variants:
+            if not isinstance(raw_variant, dict):
                 continue
+            v, v_seen = _resolve_schema_ref(raw_variant, defs, seen)
             vt = v.get("type")
             if vt == "null":
                 nullable = True
                 continue
-            if enum_vals is None and isinstance(v.get("enum"), list):
-                enum_vals = v["enum"]
-            if isinstance(vt, str) and vt not in parts:
-                parts.append(vt)
-        if not base_type and parts:
-            base_type = "|".join(parts)
+            if isinstance(v.get("enum"), list):
+                for ev in v["enum"]:
+                    if ev not in collected_enums:
+                        collected_enums.append(ev)
+                continue
+            if "const" in v:
+                if v["const"] not in collected_enums:
+                    collected_enums.append(v["const"])
+                continue
+            rendered_variant = _compact_schema_type(v, defs=defs, _seen=v_seen)
+            if rendered_variant == "null":
+                nullable = True
+            elif rendered_variant and rendered_variant not in parts:
+                parts.append(rendered_variant)
+        if enum_vals is None and collected_enums and not parts:
+            enum_vals = collected_enums
+        elif not base_type:
+            if collected_enums:
+                enum_tag = f"enum[{'|'.join(str(x) for x in collected_enums[:8])}]"
+                if enum_tag not in parts:
+                    parts.insert(0, enum_tag)
+            if parts:
+                base_type = "|".join(parts)
+
     if isinstance(enum_vals, list) and enum_vals:
         rendered = "|".join(str(x) for x in enum_vals[:8])
         suffix = "|null" if nullable and "null" not in rendered else ""
         return f"enum[{rendered}]{suffix}"
+    if base_type == "array" and isinstance(pinfo.get("items"), dict):
+        item_type = _compact_schema_type(pinfo["items"], defs=defs, _seen=seen)
+        arr_type = f"array[{item_type}]" if item_type and item_type != "any" else "array"
+        return f"{arr_type}|null" if nullable else arr_type
     if isinstance(base_type, list):
         return "|".join(str(t) for t in base_type)
     if isinstance(base_type, str):
@@ -481,11 +561,12 @@ def _format_compact_tool_catalog(specs: Sequence[Any]) -> str:
     lines: list[str] = []
     for spec in specs:
         schema = getattr(spec, "input_schema", None) or {}
+        defs = schema.get("$defs") or schema.get("definitions")
         props = schema.get("properties") or {}
         required = set(schema.get("required") or ())
         params: list[str] = []
         for pname, pinfo in list(props.items())[:8]:
-            ptype = _compact_schema_type(pinfo)
+            ptype = _compact_schema_type(pinfo, defs=defs)
             req_tag = "*" if pname in required else ""
             params.append(f"{pname}{req_tag}:{ptype}")
         desc = str(getattr(spec, "description", "") or "").strip()
@@ -903,6 +984,7 @@ class AgentEngine:
         self._ai_manager = ai_manager
         self._limits = limits or executor.limits
         self._session_registry = SessionRegistry()
+        self._session_ctx: Any = None
         self._config = config or AgentEngineConfig()
         self._interpreter = interpreter or TaskInterpreter()
         self._planner = planner or PlanningEngine(
@@ -1026,7 +1108,7 @@ class AgentEngine:
                         return matches[0]
                 except Exception:
                     pass
-        selected = self._ai_manager.selected_model
+        selected = getattr(self._ai_manager, "selected_model", None)
         return selected.provider_id if selected is not None else None
 
     def _is_remote_provider(self, provider_id: str | None) -> bool:
@@ -1085,7 +1167,7 @@ class AgentEngine:
         )
 
         if can_use_llm and self._ai_manager is not None:
-            selected = self._ai_manager.selected_model
+            selected = getattr(self._ai_manager, "selected_model", None)
             resolved_model = model_id or (selected.model_id if selected else None)
             resolved_provider = self._resolve_provider_id_for_target(provider_id, resolved_model)
             sensitive_tools_used = sorted(
@@ -1199,6 +1281,76 @@ class AgentEngine:
 
         return "\n".join(lines)
 
+    @property
+    def session_registry(self) -> SessionRegistry:
+        """Return the multi-turn SessionRegistry backing active target & query tracking."""
+        return self._session_registry
+
+    def _update_session_context_from_tool(
+        self,
+        *,
+        session_id: UUID | None,
+        conversation_id: UUID | None,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        goal_search_query: str | None = None,
+    ) -> None:
+        """Record browser, desktop app, file, and search targets after a succeeded tool call."""
+        _sid = str(session_id or conversation_id or "desktop-default")
+        ctx = self._session_registry.get_or_create(_sid)
+        self._session_ctx = ctx
+        args = arguments or {}
+        changed = False
+
+        if tool_name == "launch_application":
+            app = str(args.get("app_name") or "").strip()
+            argv = list(args.get("arguments") or [])
+            if (
+                app.lower().endswith(("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"))
+                and argv
+            ):
+                stored_hwnd = ctx.browser.hwnd if ctx.browser else None
+                focus = resolve_or_focus_browser_hwnd(
+                    app_name=app,
+                    stored_hwnd=stored_hwnd,
+                )
+                ctx.record_browser_open(
+                    app_name=app,
+                    url=str(argv[0]),
+                    hwnd=focus.get("hwnd"),
+                    query=goal_search_query,
+                )
+                changed = True
+            elif app:
+                ctx.record_app_launch(app_name=app)
+                changed = True
+        elif tool_name in {"browser_open_tab", "browser_navigate"}:
+            url = str(args.get("url") or "").strip()
+            if url:
+                ctx.record_browser_open(
+                    app_name=(ctx.browser.app_name if ctx.browser else "chrome.exe"),
+                    url=url,
+                    query=goal_search_query,
+                )
+                changed = True
+
+        for q_key in ("query", "search_query", "pattern"):
+            raw_q = args.get(q_key)
+            if isinstance(raw_q, str) and raw_q.strip():
+                ctx.record_search_query(raw_q)
+                changed = True
+                break
+
+        for p_key in ("path", "file_path", "target_path", "directory"):
+            raw_p = args.get(p_key)
+            if isinstance(raw_p, str) and raw_p.strip():
+                ctx.record_file_touch(raw_p)
+                changed = True
+                break
+
+        if changed:
+            self._session_registry.save(ctx)
+
     async def run(
         self,
         user_request: str,
@@ -1238,9 +1390,14 @@ class AgentEngine:
             specs = self._executor.registry.list_specs()
             _sid = str(session_id or conversation_id or "desktop-default")
             _session_ctx = self._session_registry.get_or_create(_sid)
+            self._session_ctx = _session_ctx
             _followup = _session_ctx.build_followup_browser_action(user_request)
+            _followup_plan: ExecutionPlan | None = None
             if _followup is not None:
                 _followup_query = str(_followup.get("query") or "").strip()
+                if _followup_query:
+                    _session_ctx.record_search_query(_followup_query)
+                    self._session_registry.save(_session_ctx)
                 _typed_in_page = False
                 if _followup_query:
                     _typing_res = type_search_in_browser_window(
@@ -1260,8 +1417,30 @@ class AgentEngine:
                     objective=user_request,
                     task_kind=AgentTaskKind.TOOL_ACTION,
                     requires_tools=True,
+                    search_query=_followup_query[:200] if _followup_query else None,
                     requested_tool_name="launch_application",
                 )
+                if any(s.name == "launch_application" for s in specs):
+                    _followup_plan = self._planner.validate_plan(
+                        ExecutionPlan(
+                            goal=goal,
+                            steps=(
+                                PlanStep(
+                                    step_id="step_1",
+                                    description=(
+                                        f"Follow-up browser search for "
+                                        f"'{_followup_query or user_request}'."
+                                    ),
+                                    kind=PlanStepKind.TOOL_CALL,
+                                    tool_name="launch_application",
+                                    arguments={
+                                        "app_name": str(_followup["app_name"]),
+                                        "arguments": list(_followup.get("arguments") or []),
+                                    },
+                                ),
+                            ),
+                        )
+                    )
             else:
                 goal = self._interpreter.interpret(user_request, available_tools=specs)
             react_mode = self._config.use_react_loop if use_react_loop is None else use_react_loop
@@ -1291,16 +1470,19 @@ class AgentEngine:
                 )
                 if react_result is not None:
                     return react_result
-            planner_mode = (
-                self._config.use_llm_planner if use_llm_planner is None else use_llm_planner
-            )
-            active_plan = await self._planner.create_plan(
-                goal,
-                use_llm=planner_mode,
-                provider_id=provider_id,
-                model_id=model_id,
-                specs=specs,
-            )
+            if _followup_plan is not None:
+                active_plan = _followup_plan
+            else:
+                planner_mode = (
+                    self._config.use_llm_planner if use_llm_planner is None else use_llm_planner
+                )
+                active_plan = await self._planner.create_plan(
+                    goal,
+                    use_llm=planner_mode,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    specs=specs,
+                )
 
         plan_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
         total_steps = len(active_plan.steps)
@@ -1411,27 +1593,14 @@ class AgentEngine:
                                 task_id=resolved_task_id,
                                 approval_handler=approval_handler,
                             )
-                            if (
-                                result.status.value == "succeeded"
-                                and step.tool_name == "launch_application"
-                            ):
-                                _args = step.arguments or {}
-                                _app = str(_args.get("app_name") or "")
-                                _argv = list(_args.get("arguments") or [])
-                                if _app.lower().endswith(("chrome.exe", "msedge.exe")) and _argv:
-                                    _sid = str(session_id or conversation_id or "desktop-default")
-                                    _ctx = self._session_registry.get_or_create(_sid)
-                                    _stored_hwnd = _ctx.browser.hwnd if _ctx.browser else None
-                                    _focus = resolve_or_focus_browser_hwnd(
-                                        app_name=_app,
-                                        stored_hwnd=_stored_hwnd,
-                                    )
-                                    _ctx.record_browser_open(
-                                        app_name=_app,
-                                        url=str(_argv[0]),
-                                        hwnd=_focus.get("hwnd"),
-                                    )
-                                    self._session_registry.save(_ctx)
+                            if result.status is ToolExecutionStatus.SUCCEEDED:
+                                self._update_session_context_from_tool(
+                                    session_id=session_id,
+                                    conversation_id=conversation_id,
+                                    tool_name=step.tool_name,
+                                    arguments=step.arguments,
+                                    goal_search_query=goal.search_query,
+                                )
                             step_results.append(result)
                             all_tool_results.append(result)
 
@@ -1752,6 +1921,9 @@ class AgentEngine:
             if has_sensitive_observations and not allow_cloud_sensitive
             else None
         )
+        call_kwargs: dict[str, Any] = {"provider_id": effective_provider}
+        if local_only_fallback is not None:
+            call_kwargs["fallback_policy"] = local_only_fallback
         try:
             response = await self._ai_manager.generate_structured(
                 StructuredGenerationRequest(
@@ -1767,8 +1939,7 @@ class AgentEngine:
                         think=False,
                     ),
                 ),
-                provider_id=effective_provider,
-                fallback_policy=local_only_fallback,
+                **call_kwargs,
             )
         except (AIProviderError, ValueError, RuntimeError) as exc:
             logger.debug("ReAct LLM step proposal failed: %s", exc)
@@ -2022,6 +2193,13 @@ class AgentEngine:
                         last_failed_sig = None
                         step_status = StepStatus.SUCCEEDED
                         step_error = None
+                        self._update_session_context_from_tool(
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                            tool_name=resolved_name,
+                            arguments=call_args,
+                            goal_search_query=goal.search_query,
+                        )
                         if result.truncated:
                             gaps.append(
                                 f"Output from '{result.tool_name}' was truncated to "
