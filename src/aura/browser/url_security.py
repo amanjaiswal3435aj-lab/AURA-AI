@@ -29,9 +29,11 @@ _LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localho
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 
 _SENSITIVE_FIELD_RE = re.compile(
-    r"(password|passwd|pwd|passcode|pin|otp|totp|2fa|mfa|cvv|cvc|"
-    r"card[_-]?num|credit[_-]?card|ssn|social[_-]?security|secret|"
-    r"api[_-]?key|access[_-]?token|private[_-]?key|seed[_-]?phrase)",
+    r"(password|passwd|pwd|passcode|pin|otp|totp|2fa|mfa|one[_-]?time[_-]?code|"
+    r"cvv|cvc|cc[_-]?(?:num|number|csc|exp|code|name)|cardholder|"
+    r"card[_-]?num|credit[_-]?card|iban|routing[_-]?num|bank[_-]?account|"
+    r"ssn|social[_-]?security|secret|api[_-]?key|access[_-]?token|"
+    r"private[_-]?key|seed[_-]?phrase)",
     re.IGNORECASE,
 )
 
@@ -51,20 +53,26 @@ def _is_forbidden_ip_or_local_host(hostname: str) -> tuple[bool, str]:
     except ValueError:
         return False, ""
 
-    check_ip = (
-        ip_obj.ipv4_mapped
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
-        else ip_obj
-    )
-    if (
-        check_ip.is_loopback
-        or check_ip.is_private
-        or check_ip.is_link_local
-        or check_ip.is_multicast
-        or check_ip.is_reserved
-        or check_ip.is_unspecified
-    ):
-        return True, f"IP address '{bare_ip}' is a forbidden non-public/internal destination."
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            candidates.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            candidates.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            candidates.extend(ip_obj.teredo)
+
+    for check_ip in candidates:
+        if (
+            not check_ip.is_global
+            or check_ip.is_loopback
+            or check_ip.is_private
+            or check_ip.is_link_local
+            or check_ip.is_multicast
+            or check_ip.is_reserved
+            or check_ip.is_unspecified
+        ):
+            return True, f"IP address '{bare_ip}' is a forbidden non-public/internal destination."
 
     return False, ""
 
