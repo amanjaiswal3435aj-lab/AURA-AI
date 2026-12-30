@@ -729,10 +729,27 @@ class AIProviderManager:
                             yielded_any = True
                             yield chunk
                     else:
-                        async with asyncio.timeout(remaining):
-                            async for chunk in iterator:
-                                yielded_any = True
-                                yield chunk
+                        while True:
+                            step_remaining = self._remaining_seconds(
+                                deadline=deadline,
+                                timeout_seconds=timeout_seconds,
+                                provider_id=provider.provider_id,
+                            )
+                            try:
+                                if step_remaining is None:
+                                    chunk = await anext(iterator)
+                                else:
+                                    async with asyncio.timeout(step_remaining):
+                                        chunk = await anext(iterator)
+                            except StopAsyncIteration:
+                                break
+                            self._remaining_seconds(
+                                deadline=deadline,
+                                timeout_seconds=timeout_seconds,
+                                provider_id=provider.provider_id,
+                            )
+                            yielded_any = True
+                            yield chunk
                     return
                 except asyncio.CancelledError:
                     raise
@@ -780,7 +797,12 @@ class AIProviderManager:
                 finally:
                     aclose = getattr(iterator, "aclose", None)
                     if callable(aclose):
-                        await aclose()
+                        try:
+                            async with asyncio.timeout(1.0):
+                                await aclose()
+                        except BaseException as close_exc:
+                            if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
+                                raise
 
         if last_error is None:  # pragma: no cover
             raise AIProviderError("Provider execution failed without an error detail.")

@@ -6,6 +6,8 @@ import difflib
 import hashlib
 import json
 import logging
+import os
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -376,7 +378,11 @@ class PromptVersionManager:
             "versions": [rec.model_dump(mode="json") for rec in self.list_versions()],
         }
         tmp_path = self._store_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        serialized = json.dumps(payload, indent=2)
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp_path.replace(self._store_path)
 
     def _load_store(self) -> None:
@@ -384,11 +390,41 @@ class PromptVersionManager:
             return
         try:
             raw = json.loads(self._store_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Prompt version store root must be a JSON object.")
+            loaded_versions: dict[tuple[str, str], PromptVersionRecord] = {}
             for item in raw.get("versions", []):
                 rec = PromptVersionRecord.model_validate(item)
-                self._versions[(rec.prompt_id, rec.version)] = rec
-            self._active_by_prompt = dict(raw.get("active", {}))
-            self._history = [tuple(pair) for pair in raw.get("history", []) if len(pair) == 2]
+                expected_sha = compute_prompt_sha256(rec.content)
+                if rec.content_sha256 != expected_sha:
+                    raise ValueError(
+                        f"Integrity mismatch for prompt '{rec.prompt_id}@{rec.version}': "
+                        f"stored={rec.content_sha256[:12]} expected={expected_sha[:12]}"
+                    )
+                loaded_versions[(rec.prompt_id, rec.version)] = rec
+
+            raw_active = raw.get("active", {})
+            if not isinstance(raw_active, dict):
+                raise ValueError("Prompt version store 'active' map must be an object.")
+            loaded_active: dict[str, str] = {}
+            for pid, ver in raw_active.items():
+                key = (str(pid), str(ver))
+                if key not in loaded_versions:
+                    raise ValueError(
+                        f"Prompt version store active pointer '{pid}@{ver}' is missing."
+                    )
+                loaded_active[str(pid)] = str(ver)
+
+            loaded_history = [
+                (str(pair[0]), str(pair[1]))
+                for pair in raw.get("history", [])
+                if isinstance(pair, (list, tuple))
+                and len(pair) == 2
+                and (str(pair[0]), str(pair[1])) in loaded_versions
+            ]
+            self._versions = loaded_versions
+            self._active_by_prompt = loaded_active
+            self._history = loaded_history
         except Exception as exc:
             logger.warning("Failed to load prompt version store %s: %s", self._store_path, exc)
             self._versions.clear()
@@ -408,11 +444,15 @@ class SystemPromptManager:
         default_prompt_id: str = DEFAULT_PROMPT_ID,
         default_version: str = DEFAULT_PROMPT_VERSION,
     ) -> None:
-        self._templates_dir = templates_dir or (Path(__file__).resolve().parent / "templates")
-        self._version_manager = version_manager or PromptVersionManager()
-        self._model_adapter = model_adapter or ModelPromptAdapter.default_registry()
         self._default_prompt_id = default_prompt_id
         self._default_version = default_version
+        self._templates_dir = (
+            templates_dir
+            if templates_dir is not None
+            else self._resolve_default_templates_dir(default_version)
+        )
+        self._version_manager = version_manager or PromptVersionManager()
+        self._model_adapter = model_adapter or ModelPromptAdapter.default_registry()
         self._fragments: dict[str, PromptFragment] = {}
         self._used_fallback = False
         self._load_default_template()
@@ -432,18 +472,61 @@ class SystemPromptManager:
         """Return True when the built-in fallback prompt was used on load."""
         return self._used_fallback
 
+    @staticmethod
+    def _candidate_template_dirs() -> tuple[Path, ...]:
+        """Return ordered template directory candidates for .venv and PyInstaller bundles."""
+        candidates: list[Path] = [Path(__file__).resolve().parent / "templates"]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(str(meipass)) / "aura" / "prompting" / "templates")
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            candidates.append(exe_dir / "_internal" / "aura" / "prompting" / "templates")
+            candidates.append(exe_dir / "aura" / "prompting" / "templates")
+        try:
+            from importlib import resources
+
+            pkg_templates = resources.files("aura.prompting").joinpath("templates")
+            pkg_path = Path(str(pkg_templates))
+            candidates.append(pkg_path)
+        except Exception:
+            pass
+
+        deduped: list[Path] = []
+        seen: set[Path] = set()
+        for path in candidates:
+            if path not in seen:
+                seen.add(path)
+                deduped.append(path)
+        return tuple(deduped)
+
+    @classmethod
+    def _resolve_default_templates_dir(cls, version: str) -> Path:
+        """Locate the directory containing master_v{version}.md across source & frozen layouts."""
+        filename = f"master_v{version}.md"
+        candidates = cls._candidate_template_dirs()
+        for directory in candidates:
+            if (directory / filename).is_file():
+                return directory
+        return candidates[0]
+
     def _template_path(self, version: str) -> Path:
         return self._templates_dir / f"master_v{version}.md"
 
     def _load_default_template(self) -> None:
+        fallback_version = f"{self._default_version}-fallback"
+        existing_active: PromptVersionRecord | None = None
         try:
-            self._version_manager.get_active(self._default_prompt_id)
-            return
+            existing_active = self._version_manager.get_active(self._default_prompt_id)
         except PromptVersionError:
             logger.debug(
                 "No preloaded active prompt for %s; loading template.",
                 self._default_prompt_id,
             )
+
+        if existing_active is not None and not existing_active.version.endswith("-fallback"):
+            self._used_fallback = False
+            return
 
         template_file = self._template_path(self._default_version)
         try:
@@ -451,15 +534,29 @@ class SystemPromptManager:
             missing = validate_master_prompt_sections(content)
             if missing:
                 raise PromptValidationError(f"Template missing required sections: {missing}")
-            self._version_manager.register_version(
-                prompt_id=self._default_prompt_id,
-                version=self._default_version,
-                content=content,
-                description="Default version-controlled AURA master behavioral prompt.",
-                change_note=f"Loaded from {template_file.name}",
-                activate=True,
-                validate_master=True,
-            )
+            try:
+                stored_default = self._version_manager.get_version(
+                    self._default_prompt_id,
+                    self._default_version,
+                )
+            except PromptVersionError:
+                stored_default = None
+
+            if stored_default is not None:
+                self._version_manager.activate_version(
+                    self._default_prompt_id,
+                    self._default_version,
+                )
+            else:
+                self._version_manager.register_version(
+                    prompt_id=self._default_prompt_id,
+                    version=self._default_version,
+                    content=content,
+                    description="Default version-controlled AURA master behavioral prompt.",
+                    change_note=f"Loaded from {template_file.name}",
+                    activate=True,
+                    validate_master=True,
+                )
             self._used_fallback = False
         except Exception as exc:
             logger.warning(
@@ -467,15 +564,22 @@ class SystemPromptManager:
                 template_file,
                 exc,
             )
-            self._version_manager.register_version(
-                prompt_id=self._default_prompt_id,
-                version=f"{self._default_version}-fallback",
-                content=FALLBACK_MASTER_PROMPT_CONTENT.strip(),
-                description="Built-in verified fallback master system prompt.",
-                change_note="Activated automatically after template load/validation failure.",
-                activate=True,
-                validate_master=True,
-            )
+            if existing_active is not None and existing_active.version == fallback_version:
+                self._used_fallback = True
+                return
+            try:
+                self._version_manager.get_version(self._default_prompt_id, fallback_version)
+                self._version_manager.activate_version(self._default_prompt_id, fallback_version)
+            except PromptVersionError:
+                self._version_manager.register_version(
+                    prompt_id=self._default_prompt_id,
+                    version=fallback_version,
+                    content=FALLBACK_MASTER_PROMPT_CONTENT.strip(),
+                    description="Built-in verified fallback master system prompt.",
+                    change_note="Activated automatically after template load/validation failure.",
+                    activate=True,
+                    validate_master=True,
+                )
             self._used_fallback = True
 
     def get_active_template(self) -> PromptTemplate:
