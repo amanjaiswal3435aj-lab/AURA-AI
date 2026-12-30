@@ -220,14 +220,14 @@ class PsutilSystemInfoBackend:
         swap = psutil.swap_memory()
         return GetResourceUsageOutput(
             cpu_percent=min(100.0, max(0.0, cpu_total)),
-            cpu_per_core_percent=tuple(round(float(v), 2) for v in per_core),
+            cpu_per_core_percent=tuple(min(100.0, max(0.0, round(float(v), 2))) for v in per_core),
             memory_total_bytes=int(vm.total),
             memory_available_bytes=int(vm.available),
             memory_used_bytes=int(vm.used),
-            memory_percent=round(float(vm.percent), 2),
+            memory_percent=min(100.0, max(0.0, round(float(vm.percent), 2))),
             swap_total_bytes=int(swap.total),
             swap_used_bytes=int(swap.used),
-            swap_percent=round(float(swap.percent), 2),
+            swap_percent=min(100.0, max(0.0, round(float(swap.percent), 2))),
         )
 
     def get_disk_usage(self, mount_point: str | None) -> GetDiskUsageOutput:

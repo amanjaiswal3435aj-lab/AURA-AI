@@ -214,7 +214,12 @@ class WindowsOSControlBackend:
             ]
 
         clsid_enumerator = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
-        comtypes.CoInitialize()
+        com_init = False
+        try:
+            comtypes.CoInitialize()
+            com_init = True
+        except OSError:
+            com_init = False
         try:
             enumerator = comtypes.CoCreateInstance(
                 clsid_enumerator,
@@ -233,7 +238,8 @@ class WindowsOSControlBackend:
         except Exception as exc:
             raise ToolExecutionError(f"Failed to access Windows audio endpoint: {exc}") from exc
         finally:
-            comtypes.CoUninitialize()
+            if com_init:
+                comtypes.CoUninitialize()
 
     def get_volume(self) -> VolumeSnapshot:
         def _read(endpoint) -> VolumeSnapshot:
@@ -271,7 +277,12 @@ class WindowsOSControlBackend:
         except Exception:
             return None
 
-        comtypes.CoInitialize()
+        com_init = False
+        try:
+            comtypes.CoInitialize()
+            com_init = True
+        except OSError:
+            com_init = False
         try:
             locator = comtypes.client.CreateObject("WbemScripting.SWbemLocator")
             svc = locator.ConnectServer(".", r"root\WMI")
@@ -284,7 +295,8 @@ class WindowsOSControlBackend:
         except Exception:
             return None
         finally:
-            comtypes.CoUninitialize()
+            if com_init:
+                comtypes.CoUninitialize()
 
     def _set_brightness_com(self, level: int) -> int | None:
         """Update laptop screen brightness via native COM WMI without PowerShell overhead."""

@@ -1089,7 +1089,7 @@ class Win32ApplicationBackend:
                 try:
                     raw_pid = int(proc.info.get("pid") or 0)
                     raw_name = str(proc.info.get("name") or "")
-                except psutil.NoSuchProcess, psutil.AccessDenied:
+                except psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess:
                     continue
                 if raw_pid <= 0 or raw_pid == current_pid:
                     continue
@@ -2029,8 +2029,10 @@ class CloseApplicationTool(BaseTool[CloseApplicationInput, CloseApplicationOutpu
 
     def _run_sync(self, params: CloseApplicationInput) -> CloseApplicationOutput:
         self._guard.ensure_allowed(params.app_name)
-        if params.force and params.pid is None:
-            raise ToolExecutionError("force=True requires an explicit verified target pid.")
+        if params.force and (params.pid is None or params.create_time is None):
+            raise ToolExecutionError(
+                "force=True requires both an explicit verified target pid and create_time."
+            )
 
         expected_exe = _resolve_expected_executable_path(
             self._backend,
