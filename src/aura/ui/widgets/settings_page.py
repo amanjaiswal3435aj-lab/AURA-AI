@@ -504,9 +504,19 @@ class SettingsPage(QWidget):
         if prompt_manager is not None and hasattr(prompt_manager, "get_active_template"):
             tpl = prompt_manager.get_active_template()
             versions = prompt_manager.version_manager.list_versions(tpl.prompt_id)
+            used_fallback = bool(getattr(prompt_manager, "used_fallback", False))
+            fallback_tag = " [FALLBACK]" if used_fallback else ""
             self._prompt_version_label.setText(
-                f"{tpl.prompt_id} v{tpl.version} "
+                f"{tpl.prompt_id} v{tpl.version}{fallback_tag} "
                 f"(sha256:{tpl.content_sha256[:10]}, {len(versions)} version(s))"
+            )
+            source_desc = tpl.source_path or "built-in fallback"
+            self._prompt_version_label.setToolTip(
+                f"Prompt ID: {tpl.prompt_id}\n"
+                f"Version: {tpl.version}\n"
+                f"SHA-256: {tpl.content_sha256}\n"
+                f"Source: {source_desc}\n"
+                f"Stored versions: {len(versions)}"
             )
             adapters = prompt_manager.model_adapter.list_adapters()
             enabled = [a.adapter_id for a in adapters if a.enabled]

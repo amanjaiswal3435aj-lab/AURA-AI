@@ -1806,7 +1806,10 @@ class MainWindow(QMainWindow):
             result, selected, was_refresh = payload
             if not isinstance(result, ModelFetchResult):
                 return
-            self._apply_mode_and_filter_models(result.models)
+            self._apply_mode_and_filter_models(
+                result.models,
+                error_message=result.error_message,
+            )
             if result.error_message:
                 if was_refresh:
                     self._show_error(f"Model discovery issue: {result.error_message}")
@@ -2368,6 +2371,7 @@ class MainWindow(QMainWindow):
         models: list[object] | None = None,
         *,
         probed_online: bool | None = None,
+        error_message: str | None = None,
     ) -> bool:
         """Filter model bar to online-only or offline-only and auto-select default."""
         if not self._is_on_gui_thread():
@@ -2479,7 +2483,11 @@ class MainWindow(QMainWindow):
                             chosen_id = "gemma3:4b"
                             self._active_ollama_model = "gemma3:4b"
                             break
-                self._model_bar.set_models(visible_models, selected=chosen)
+                self._model_bar.set_models(
+                    visible_models,
+                    selected=chosen,
+                    error_message=error_message,
+                )
 
             if chosen is not None and chosen_id and chosen_pid:
                 chosen_key = (chosen_pid, chosen_id)
@@ -2797,6 +2805,8 @@ class MainWindow(QMainWindow):
         self._set_orb_state("thinking", detail=chat_route.model)
 
         async def _stream_turn(emit: ProgressEmitter) -> tuple[UUID, ConversationRecord]:
+            import asyncio
+
             engine = self._bridge.application.conversation_engine
             conv_id = target_conv_id
             if conv_id is None:
@@ -2804,20 +2814,33 @@ class MainWindow(QMainWindow):
                 conv_id = created.conversation_id
 
             final_conv: ConversationRecord | None = None
-            async for event in engine.stream_message(
+            stream_iter = engine.stream_message(
                 conv_id,
                 user_message,
                 spoken=is_spoken,
                 is_private=chat_is_private,
-            ):
-                emit(event)
-                if event.is_final and event.turn_result is not None:
-                    final_conv = event.turn_result.conversation
+            )
+            try:
+                async for event in stream_iter:
+                    emit(event)
+                    if event.is_final and event.turn_result is not None:
+                        final_conv = event.turn_result.conversation
+            finally:
+                aclose = getattr(stream_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await aclose()
+                    except BaseException as close_exc:
+                        if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
+                            raise
 
             resolved = final_conv or await engine.get_conversation(conv_id)
             return conv_id, resolved
 
         def _on_chunk(event: object) -> None:
+            if stream_state.get("cancelled"):
+                return
             if isinstance(event, ConversationStreamEvent):
                 if event.delta:
                     self._chat_workspace.append_stream_delta(event.delta)
@@ -2856,6 +2879,7 @@ class MainWindow(QMainWindow):
             self.refresh_conversations(select_id=conv_id)
 
         def _on_cancelled() -> None:
+            stream_state["cancelled"] = 1
             if stream_backend is not None:
                 stream_backend.interrupt_speech()
             self._set_orb_state("idle")
@@ -2865,6 +2889,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Generation cancelled", 3000)
 
         def _on_failed(err: str) -> None:
+            stream_state["cancelled"] = 1
+            if stream_backend is not None:
+                stream_backend.interrupt_speech()
+            self._set_orb_state("idle")
             self._chat_workspace.abort_assistant_stream(f"[Error: {err}]")
             self._chat_workspace.set_busy(False)
             self._active_task_handle = None
