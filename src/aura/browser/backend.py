@@ -121,47 +121,50 @@ class PlaywrightBrowserBackend:
         self._active_tab_id: str | None = None
         self._running = False
 
+        self._lifecycle_lock = asyncio.Lock()
+
     @property
     def is_running(self) -> bool:
         return self._running
 
     async def start(self) -> None:
         """Lazily launch Playwright Chromium inside a fresh ephemeral BrowserContext."""
-        if self._running:
-            return
-        try:
-            from playwright.async_api import async_playwright
-        except ImportError as exc:
-            raise BrowserUnavailableError(
-                "Playwright is not installed. Install with: "
-                "`uv add playwright` and `uv run playwright install chromium`."
-            ) from exc
+        async with self._lifecycle_lock:
+            if self._running:
+                return
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError as exc:
+                raise BrowserUnavailableError(
+                    "Playwright is not installed. Install with: "
+                    "`uv add playwright` and `uv run playwright install chromium`."
+                ) from exc
 
-        try:
-            self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(
-                headless=self._config.headless,
-                args=[
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                ],
-            )
-            self._context = await self._browser.new_context(
-                accept_downloads=True,
-                ignore_https_errors=False,
-                java_script_enabled=True,
-            )
-            nav_ms = int(self._config.navigation_timeout_seconds * 1000)
-            act_ms = int(self._config.action_timeout_seconds * 1000)
-            self._context.set_default_navigation_timeout(nav_ms)
-            self._context.set_default_timeout(act_ms)
-            await self._context.route("**/*", self._route_guard)
-            self._running = True
-        except Exception:
-            await self.stop()
-            raise
+            try:
+                self._playwright = await async_playwright().start()
+                self._browser = await self._playwright.chromium.launch(
+                    headless=self._config.headless,
+                    args=[
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-extensions",
+                        "--disable-background-networking",
+                    ],
+                )
+                self._context = await self._browser.new_context(
+                    accept_downloads=True,
+                    ignore_https_errors=False,
+                    java_script_enabled=True,
+                )
+                nav_ms = int(self._config.navigation_timeout_seconds * 1000)
+                act_ms = int(self._config.action_timeout_seconds * 1000)
+                self._context.set_default_navigation_timeout(nav_ms)
+                self._context.set_default_timeout(act_ms)
+                await self._context.route("**/*", self._route_guard)
+                self._running = True
+            except Exception:
+                await self._stop_locked()
+                raise
 
     async def _route_guard(self, route: Any) -> None:
         """Abort top-level navigations or redirects targeting disallowed/internal URLs."""
@@ -182,7 +185,9 @@ class PlaywrightBrowserBackend:
                 await route.abort("blockedbyclient")
                 return
         else:
-            if url.lower().startswith(("file:", "javascript:", "ftp:", "vbscript:", "ws:", "wss:")):
+            if url.lower().startswith(
+                ("file:", "javascript:", "ftp:", "vbscript:", "ws:", "wss:", "chrome:", "edge:")
+            ):
                 await route.abort("blockedbyclient")
                 return
             host = extract_domain(url)
@@ -199,6 +204,10 @@ class PlaywrightBrowserBackend:
 
     async def stop(self) -> None:
         """Close all tabs, ephemeral context, Chromium process, and Playwright driver."""
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         self._running = False
         self._pages.clear()
         self._created_at.clear()
@@ -456,6 +465,15 @@ class PlaywrightBrowserBackend:
             if input_type == "password":
                 raise BrowserSecurityError(
                     f"Refused to fill password input element matched by '{selector}'."
+                )
+            dom_hints: list[str] = []
+            for attr_name in ("name", "id", "autocomplete", "aria-label", "placeholder"):
+                attr_val = await locator.get_attribute(attr_name)
+                if attr_val:
+                    dom_hints.append(str(attr_val))
+            if dom_hints and is_sensitive_form_field(selector, " ".join(dom_hints)):
+                raise BrowserSecurityError(
+                    f"Refused to fill sensitive credential/payment element matched by '{selector}'."
                 )
             await locator.fill(value)
 

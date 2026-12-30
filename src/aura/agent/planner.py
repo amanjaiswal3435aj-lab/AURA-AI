@@ -7,7 +7,7 @@ import sys
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -401,9 +401,9 @@ def _apply_site_search_query(url: str, text: str) -> str:
     query = _TRAILING_BROWSER_CLAUSE_RE.sub("", match.group(1)).strip(" \t\r\n.,;!?\"'")
     if not query:
         return url
-    lowered_url = url.lower()
+    parsed_host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
     for host, template in _SITE_SEARCH_URL_TEMPLATES:
-        if host in lowered_url:
+        if parsed_host == host or parsed_host.endswith(f".{host}"):
             return template.format(q=quote_plus(query))
     return url
 

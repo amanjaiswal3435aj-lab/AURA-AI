@@ -32,6 +32,7 @@ from aura.tools.contracts import (
 from aura.tools.exceptions import ToolExecutionError
 from aura.tools.path_security import (
     PathSecurityError,
+    assert_not_secret_file,
     normalize_approved_roots,
     resolve_approved_path,
 )
@@ -744,6 +745,10 @@ class BrowserUploadFileTool(BaseTool[BrowserUploadFileInput, BrowserUploadFileOu
 
         if not source.is_file():
             raise ToolExecutionError(f"Upload path '{source}' is not a regular file.")
+        try:
+            assert_not_secret_file(source)
+        except PathSecurityError as exc:
+            raise ToolExecutionError(str(exc)) from exc
         size_bytes = source.stat().st_size
 
         try:

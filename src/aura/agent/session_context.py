@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ _SITE_SEARCH_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("youtube.com", "https://www.youtube.com/results?search_query={q}"),
     ("google.com", "https://www.google.com/search?q={q}"),
     ("github.com", "https://github.com/search?q={q}"),
+    ("wikipedia.org", "https://en.wikipedia.org/w/index.php?search={q}"),
     ("reddit.com", "https://www.reddit.com/search/?q={q}"),
     ("amazon.in", "https://www.amazon.in/s?k={q}"),
     ("amazon.com", "https://www.amazon.com/s?k={q}"),
@@ -185,10 +186,10 @@ class SessionContext:
         query = _clean_followup_query(match.group(1))
         if not query:
             return None
-        lowered_url = self.browser.url.lower()
+        parsed_host = (urlsplit(self.browser.url).hostname or "").strip().lower().rstrip(".")
         encoded = quote_plus(query)
         for host, template in _SITE_SEARCH_TEMPLATES:
-            if host in lowered_url:
+            if parsed_host == host or parsed_host.endswith(f".{host}"):
                 target_url = template.format(q=encoded)
                 return {
                     "tool_name": "launch_application",
