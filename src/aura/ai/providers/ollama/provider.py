@@ -29,6 +29,7 @@ from aura.ai.exceptions import (
     ProviderUnavailableError,
 )
 from aura.ai.providers.ollama.config import OllamaProviderConfig
+from aura.core.redaction import redact_secret_text
 
 
 class OllamaProvider:
@@ -155,8 +156,9 @@ class OllamaProvider:
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(f"Local Ollama request to '{path}' timed out.") from exc
         except httpx.RequestError as exc:
+            safe_url = redact_secret_text(str(self._config.base_url))
             raise ProviderUnavailableError(
-                f"Unable to reach local Ollama server at {self._config.base_url}."
+                f"Unable to reach local Ollama server at {safe_url}."
             ) from exc
         except RuntimeError as exc:
             raise ProviderUnavailableError("Ollama provider HTTP client is closed.") from exc
@@ -226,8 +228,9 @@ class OllamaProvider:
             raise ModelNotFoundError(
                 f"Model '{model_id}' was not found on the local Ollama server."
             )
+        safe_error = redact_secret_text(error_text, max_len=300) if error_text else "unknown error"
         raise ProviderResponseError(
-            f"Local Ollama server reported an error for '{path}': {error_text or 'unknown error'}."
+            f"Local Ollama server reported an error for '{path}': {safe_error}."
         )
 
     @staticmethod
@@ -569,8 +572,9 @@ class OllamaProvider:
                 "Local Ollama streaming request to '/api/chat' timed out."
             ) from exc
         except httpx.RequestError as exc:
+            safe_url = redact_secret_text(str(self._config.base_url))
             raise ProviderUnavailableError(
-                f"Unable to reach local Ollama server at {self._config.base_url}."
+                f"Unable to reach local Ollama server at {safe_url}."
             ) from exc
         except RuntimeError as exc:
             raise ProviderUnavailableError("Ollama provider HTTP client is closed.") from exc
