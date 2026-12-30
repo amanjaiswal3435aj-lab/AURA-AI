@@ -42,7 +42,9 @@ async def fetch_available_models_with_status(
 
     collected: list[ModelMetadata] = list(ai_manager.list_models())
     selected = ai_manager.selected_model
-    if selected is not None:
+    if selected is not None and ai_manager.is_model_available(
+        selected.provider_id, selected.model_id
+    ):
         collected.append(selected)
 
     deduped: list[ModelMetadata] = []
@@ -163,9 +165,11 @@ class ModelSelectorBar(QWidget):
             compact = message if len(message) <= 64 else message[:61] + "..."
             self._status_pill.setText(f"Provider issue: {compact}")
             self._status_pill.setToolTip(message)
+            self._combo.setToolTip(f"Provider issue: {message}")
         else:
             self._status_pill.setText(message)
             self._status_pill.setToolTip("")
+            self._combo.setToolTip("")
 
     def set_models(
         self,
