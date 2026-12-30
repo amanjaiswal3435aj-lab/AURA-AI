@@ -118,8 +118,10 @@ def format_active_session_target(session_ctx: object) -> str:
         return "Target: none"
 
     parts: list[str] = []
-    browser = getattr(session_ctx, "active_browser", None) or (
-        getattr(session_ctx, "browser_session", None)
+    browser = (
+        getattr(session_ctx, "active_browser", None)
+        or getattr(session_ctx, "browser_session", None)
+        or getattr(session_ctx, "browser", None)
     )
     hwnd = getattr(session_ctx, "active_hwnd", None) or getattr(browser, "hwnd", None)
     query = getattr(session_ctx, "last_search_query", None) or getattr(browser, "last_query", None)
@@ -131,6 +133,7 @@ def format_active_session_target(session_ctx: object) -> str:
 
     project_path = (
         getattr(session_ctx, "active_project_path", None)
+        or getattr(session_ctx, "active_project_dir", None)
         or getattr(session_ctx, "last_touched_file", None)
         or getattr(session_ctx, "active_directory", None)
     )

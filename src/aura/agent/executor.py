@@ -663,9 +663,34 @@ class ToolExecutor:
                 if metadata.side_effects:
                     worker_still_active = not exec_task.done()
                 else:
-                    exec_task.cancel()
-                    await asyncio.wait({exec_task}, timeout=_CANCEL_GRACE_SECONDS)
+                    if not exec_task.done():
+                        exec_task.cancel()
+                        await asyncio.wait({exec_task}, timeout=_CANCEL_GRACE_SECONDS)
                     worker_still_active = not exec_task.done()
+
+                if exec_task.done() and not exec_task.cancelled():
+                    exc_done = exec_task.exception()
+                    if exc_done is None:
+                        return (
+                            exec_task.result(),
+                            attempts,
+                            None,
+                            OperationLifecycleState.SUCCEEDED,
+                            None,
+                            False,
+                        )
+                    safe_err = redact_sensitive_text(
+                        f"Tool '{metadata.name}' raised {type(exc_done).__name__}: {exc_done}",
+                        max_string_len=600,
+                    )
+                    return (
+                        None,
+                        attempts,
+                        ToolExecutionStatus.FAILED,
+                        OperationLifecycleState.FAILED,
+                        safe_err,
+                        False,
+                    )
 
                 if not worker_still_active and attempts < max_attempts:
                     delay = self._retry_delay_seconds * (2 ** (attempts - 1))
@@ -968,6 +993,13 @@ class ToolExecutor:
             try:
                 approval_decision = await handler.request_approval(approval_req)
             except asyncio.CancelledError:
+                self._record_operation(
+                    invocation_id=request.invocation_id,
+                    tool_name=metadata.name,
+                    lifecycle_state=OperationLifecycleState.CANCELLED,
+                    side_effects=metadata.side_effects,
+                    worker_active=False,
+                )
                 raise
             except Exception as exc:
                 duration = self._elapsed_ms(started)

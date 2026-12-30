@@ -984,6 +984,7 @@ class AgentEngine:
         self._ai_manager = ai_manager
         self._limits = limits or executor.limits
         self._session_registry = SessionRegistry()
+        self._session_ctx: Any = None
         self._config = config or AgentEngineConfig()
         self._interpreter = interpreter or TaskInterpreter()
         self._planner = planner or PlanningEngine(
@@ -1280,6 +1281,76 @@ class AgentEngine:
 
         return "\n".join(lines)
 
+    @property
+    def session_registry(self) -> SessionRegistry:
+        """Return the multi-turn SessionRegistry backing active target & query tracking."""
+        return self._session_registry
+
+    def _update_session_context_from_tool(
+        self,
+        *,
+        session_id: UUID | None,
+        conversation_id: UUID | None,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        goal_search_query: str | None = None,
+    ) -> None:
+        """Record browser, desktop app, file, and search targets after a succeeded tool call."""
+        _sid = str(session_id or conversation_id or "desktop-default")
+        ctx = self._session_registry.get_or_create(_sid)
+        self._session_ctx = ctx
+        args = arguments or {}
+        changed = False
+
+        if tool_name == "launch_application":
+            app = str(args.get("app_name") or "").strip()
+            argv = list(args.get("arguments") or [])
+            if (
+                app.lower().endswith(("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"))
+                and argv
+            ):
+                stored_hwnd = ctx.browser.hwnd if ctx.browser else None
+                focus = resolve_or_focus_browser_hwnd(
+                    app_name=app,
+                    stored_hwnd=stored_hwnd,
+                )
+                ctx.record_browser_open(
+                    app_name=app,
+                    url=str(argv[0]),
+                    hwnd=focus.get("hwnd"),
+                    query=goal_search_query,
+                )
+                changed = True
+            elif app:
+                ctx.record_app_launch(app_name=app)
+                changed = True
+        elif tool_name in {"browser_open_tab", "browser_navigate"}:
+            url = str(args.get("url") or "").strip()
+            if url:
+                ctx.record_browser_open(
+                    app_name=(ctx.browser.app_name if ctx.browser else "chrome.exe"),
+                    url=url,
+                    query=goal_search_query,
+                )
+                changed = True
+
+        for q_key in ("query", "search_query", "pattern"):
+            raw_q = args.get(q_key)
+            if isinstance(raw_q, str) and raw_q.strip():
+                ctx.record_search_query(raw_q)
+                changed = True
+                break
+
+        for p_key in ("path", "file_path", "target_path", "directory"):
+            raw_p = args.get(p_key)
+            if isinstance(raw_p, str) and raw_p.strip():
+                ctx.record_file_touch(raw_p)
+                changed = True
+                break
+
+        if changed:
+            self._session_registry.save(ctx)
+
     async def run(
         self,
         user_request: str,
@@ -1319,9 +1390,14 @@ class AgentEngine:
             specs = self._executor.registry.list_specs()
             _sid = str(session_id or conversation_id or "desktop-default")
             _session_ctx = self._session_registry.get_or_create(_sid)
+            self._session_ctx = _session_ctx
             _followup = _session_ctx.build_followup_browser_action(user_request)
+            _followup_plan: ExecutionPlan | None = None
             if _followup is not None:
                 _followup_query = str(_followup.get("query") or "").strip()
+                if _followup_query:
+                    _session_ctx.record_search_query(_followup_query)
+                    self._session_registry.save(_session_ctx)
                 _typed_in_page = False
                 if _followup_query:
                     _typing_res = type_search_in_browser_window(
@@ -1341,8 +1417,30 @@ class AgentEngine:
                     objective=user_request,
                     task_kind=AgentTaskKind.TOOL_ACTION,
                     requires_tools=True,
+                    search_query=_followup_query[:200] if _followup_query else None,
                     requested_tool_name="launch_application",
                 )
+                if any(s.name == "launch_application" for s in specs):
+                    _followup_plan = self._planner.validate_plan(
+                        ExecutionPlan(
+                            goal=goal,
+                            steps=(
+                                PlanStep(
+                                    step_id="step_1",
+                                    description=(
+                                        f"Follow-up browser search for "
+                                        f"'{_followup_query or user_request}'."
+                                    ),
+                                    kind=PlanStepKind.TOOL_CALL,
+                                    tool_name="launch_application",
+                                    arguments={
+                                        "app_name": str(_followup["app_name"]),
+                                        "arguments": list(_followup.get("arguments") or []),
+                                    },
+                                ),
+                            ),
+                        )
+                    )
             else:
                 goal = self._interpreter.interpret(user_request, available_tools=specs)
             react_mode = self._config.use_react_loop if use_react_loop is None else use_react_loop
@@ -1372,16 +1470,19 @@ class AgentEngine:
                 )
                 if react_result is not None:
                     return react_result
-            planner_mode = (
-                self._config.use_llm_planner if use_llm_planner is None else use_llm_planner
-            )
-            active_plan = await self._planner.create_plan(
-                goal,
-                use_llm=planner_mode,
-                provider_id=provider_id,
-                model_id=model_id,
-                specs=specs,
-            )
+            if _followup_plan is not None:
+                active_plan = _followup_plan
+            else:
+                planner_mode = (
+                    self._config.use_llm_planner if use_llm_planner is None else use_llm_planner
+                )
+                active_plan = await self._planner.create_plan(
+                    goal,
+                    use_llm=planner_mode,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    specs=specs,
+                )
 
         plan_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
         total_steps = len(active_plan.steps)
@@ -1492,27 +1593,14 @@ class AgentEngine:
                                 task_id=resolved_task_id,
                                 approval_handler=approval_handler,
                             )
-                            if (
-                                result.status.value == "succeeded"
-                                and step.tool_name == "launch_application"
-                            ):
-                                _args = step.arguments or {}
-                                _app = str(_args.get("app_name") or "")
-                                _argv = list(_args.get("arguments") or [])
-                                if _app.lower().endswith(("chrome.exe", "msedge.exe")) and _argv:
-                                    _sid = str(session_id or conversation_id or "desktop-default")
-                                    _ctx = self._session_registry.get_or_create(_sid)
-                                    _stored_hwnd = _ctx.browser.hwnd if _ctx.browser else None
-                                    _focus = resolve_or_focus_browser_hwnd(
-                                        app_name=_app,
-                                        stored_hwnd=_stored_hwnd,
-                                    )
-                                    _ctx.record_browser_open(
-                                        app_name=_app,
-                                        url=str(_argv[0]),
-                                        hwnd=_focus.get("hwnd"),
-                                    )
-                                    self._session_registry.save(_ctx)
+                            if result.status is ToolExecutionStatus.SUCCEEDED:
+                                self._update_session_context_from_tool(
+                                    session_id=session_id,
+                                    conversation_id=conversation_id,
+                                    tool_name=step.tool_name,
+                                    arguments=step.arguments,
+                                    goal_search_query=goal.search_query,
+                                )
                             step_results.append(result)
                             all_tool_results.append(result)
 
@@ -2105,6 +2193,13 @@ class AgentEngine:
                         last_failed_sig = None
                         step_status = StepStatus.SUCCEEDED
                         step_error = None
+                        self._update_session_context_from_tool(
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                            tool_name=resolved_name,
+                            arguments=call_args,
+                            goal_search_query=goal.search_query,
+                        )
                         if result.truncated:
                             gaps.append(
                                 f"Output from '{result.tool_name}' was truncated to "
