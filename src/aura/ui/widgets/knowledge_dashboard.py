@@ -118,6 +118,7 @@ class KnowledgeDashboardView(QWidget):
         delete_row = QHBoxLayout()
         self._delete_id_input = QLineEdit()
         self._delete_id_input.setPlaceholderText("Document ID to remove (e.g., doc_...)")
+        self._delete_id_input.returnPressed.connect(self._emit_delete)
         delete_row.addWidget(self._delete_id_input, 1)
 
         self._delete_button = QPushButton("Remove Document")
