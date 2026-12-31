@@ -202,10 +202,20 @@ def evaluate_conditions(
             else:
                 return False
         elif op in {"gt", ">"}:
-            if actual is None or not (actual > expected):
+            if actual is None:
+                return False
+            try:
+                if not (actual > expected):
+                    return False
+            except TypeError:
                 return False
         elif op in {"lt", "<"}:
-            if actual is None or not (actual < expected):
+            if actual is None:
+                return False
+            try:
+                if not (actual < expected):
+                    return False
+            except TypeError:
                 return False
         elif op in {"truthy", "is_true"}:
             if not bool(actual):
