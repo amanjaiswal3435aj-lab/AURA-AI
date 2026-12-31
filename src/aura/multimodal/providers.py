@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from typing import Any
 from urllib.parse import urlparse
 
@@ -48,7 +49,7 @@ def _extract_http_error_detail(resp: httpx.Response) -> str:
             if err:
                 return str(err)[:240]
     except ValueError:
-        pass
+        logging.getLogger(__name__).debug("Failed to parse JSON error body", exc_info=True)
     return (resp.text or resp.reason_phrase or f"HTTP {resp.status_code}").strip()[:240]
 
 

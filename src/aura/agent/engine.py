@@ -1107,7 +1107,7 @@ class AgentEngine:
                                 return pid
                         return matches[0]
                 except Exception:
-                    pass
+                    logger.debug("Provider resolution failed during model selection", exc_info=True)
         selected = getattr(self._ai_manager, "selected_model", None)
         return selected.provider_id if selected is not None else None
 

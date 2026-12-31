@@ -1,6 +1,7 @@
 """Controlled Phase 12 Workflow Engine with DAG, approvals, checkpoints, and resume."""
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -744,7 +745,9 @@ class WorkflowEngine(LifecycleComponent):
                         timeout=step.retry_delay_seconds,
                     )
                 except TimeoutError:
-                    pass
+                    logging.getLogger(__name__).debug(
+                        "Workflow retry backoff elapsed without cancellation", exc_info=True
+                    )
 
         return current.model_copy(
             update={

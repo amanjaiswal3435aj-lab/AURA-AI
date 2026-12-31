@@ -1156,7 +1156,9 @@ class MainWindow(QMainWindow):
             try:
                 tray.show_message(item.title, item.message)
             except RuntimeError:
-                pass
+                logging.getLogger(__name__).debug(
+                    "Tray notification skipped: Qt object deleted", exc_info=True
+                )
 
     def _on_approval_requested(self, request: object) -> None:
         if not isinstance(request, ApprovalRequest):
