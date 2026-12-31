@@ -338,7 +338,12 @@ class MemoryService:
         active = [rec for rec in candidates if rec.expires_at is None or rec.expires_at > ref_now]
 
         fts_scores = (
-            await asyncio.to_thread(self._store.search_fts_scores, query, limit=100)
+            await asyncio.to_thread(
+                self._store.search_fts_scores,
+                query,
+                limit=100,
+                statuses=tuple(allowed_statuses),
+            )
             if query.strip()
             else {}
         )
@@ -586,6 +591,7 @@ class MemoryService:
         category: MemoryCategory | None = None,
         project_key: str | None = None,
         include_pending: bool = False,
+        include_working: bool = False,
     ) -> MemorySummaryResult:
         """Produce a deterministic summary across matching memories."""
         statuses = (
@@ -593,8 +599,15 @@ class MemoryService:
             if include_pending
             else (MemoryApprovalStatus.APPROVED,)
         )
+        target_categories = (
+            (category,)
+            if category is not None
+            else tuple(
+                cat for cat in MemoryCategory if include_working or cat != MemoryCategory.WORKING
+            )
+        )
         records = await self.list_memories(
-            categories=(category,) if category is not None else None,
+            categories=target_categories,
             statuses=statuses,
             project_key=project_key,
             limit=300,

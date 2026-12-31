@@ -181,6 +181,16 @@ class MemoryUpdateRequest(BaseModel):
     clear_expires_at: bool = False
     reviewed_by: str = Field(default="user", min_length=1, max_length=64)
 
+    @field_validator("title", "content")
+    @classmethod
+    def _strip_optional_non_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must not be blank.")
+        return cleaned
+
     @field_validator("expires_at")
     @classmethod
     def _require_aware_expiry(cls, value: datetime | None) -> datetime | None:
