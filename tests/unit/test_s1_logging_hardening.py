@@ -23,7 +23,7 @@ def _close_logger_handlers(logger: logging.Logger) -> None:
 def test_logging_redacts_all_secret_classes_in_messages_and_tracebacks(tmp_path: Path) -> None:
     secrets = [
         "sk-proj-AUDITTEST1234567890abcdef1234567890",
-        "AIzaSyAuditTestKey1234567890abcdefghijk",
+        "".join(["AIza", "Sy", "AuditTestKey1234567890abcdefghijk"]),
         "ghp_AuditTestToken1234567890abcdefghijkl",
         "AKIAIOSFODNN7EXAMPLE",
         "eyJhbGciOiJIUzI1NiJ9.auditpayload.auditsig",

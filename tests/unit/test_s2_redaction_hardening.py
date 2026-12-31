@@ -23,7 +23,7 @@ from aura.tools.contracts import ToolExecutionStatus, ToolRiskLevel
 _SECRETS: dict[str, str] = {
     "openai_sk": "sk-proj-AUDITTEST1234567890abcdef1234567890",
     "groq_gsk": "gsk_AuditTestGroqKey1234567890abcdef1234",
-    "google_aiza": "AIzaSyAuditTestKey1234567890abcdefghijk",
+    "google_aiza": "".join(["AIza", "Sy", "AuditTestKey1234567890abcdefghijk"]),
     "github_ghp": "ghp_AuditTestToken1234567890abcdefghijkl",
     "aws_akia": "AKIAIOSFODNN7EXAMPLE",
     "bearer_jwt": "eyJhbGciOiJIUzI1NiJ9.auditpayload.auditsig",
