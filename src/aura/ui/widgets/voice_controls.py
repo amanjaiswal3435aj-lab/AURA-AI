@@ -209,6 +209,8 @@ class VoiceControlsWidget(QWidget):
                 self._tts_button.setText("TTS: Unavailable")
                 self._mic_button.setToolTip(_DISABLED_TOOLTIP)
                 self._tts_button.setToolTip(_DISABLED_TOOLTIP)
+                self._ptt_button.setToolTip(_DISABLED_TOOLTIP)
+                self._interrupt_button.setToolTip(_DISABLED_TOOLTIP)
                 self._status_label.setText("Voice disabled (Phase 11)")
                 return
 
@@ -226,6 +228,8 @@ class VoiceControlsWidget(QWidget):
             self._tts_button.setText("TTS: Off")
             self._mic_button.setToolTip("Toggle microphone capture")
             self._tts_button.setToolTip("Toggle text-to-speech playback")
+            self._ptt_button.setToolTip("Hold to record speech")
+            self._interrupt_button.setToolTip("Stop active voice playback or capture")
             self._status_label.setText("Push-to-talk ready (IDLE)")
         finally:
             self._syncing_controls = False

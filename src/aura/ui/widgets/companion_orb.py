@@ -135,7 +135,7 @@ class CompanionOrbWidget(QWidget):
 
     def set_state(self, state: OrbState | str, *, detail: str = "") -> None:
         """Update orb state and start/stop animation timer to save laptop battery."""
-        resolved = state if isinstance(state, OrbState) else OrbState(state)
+        resolved = state if isinstance(state, OrbState) else OrbState(str(state).strip().lower())
         self._state = resolved
         self._cadence.set_mode(resolved.value)
         tip = f"{_STATE_LABELS[resolved]} — {detail}" if detail else _STATE_LABELS[resolved]
