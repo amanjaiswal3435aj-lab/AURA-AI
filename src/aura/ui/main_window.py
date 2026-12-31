@@ -3091,8 +3091,11 @@ class MainWindow(QMainWindow):
         async def _del(_emit: ProgressEmitter) -> Any:
             return await self._bridge.application.knowledge_service.delete_document(document_id)
 
-        def _done(_res: object) -> None:
-            self.statusBar().showMessage(f"Removed knowledge document: {document_id}", 4000)
+        def _done(deleted: object) -> None:
+            if deleted:
+                self.statusBar().showMessage(f"Removed knowledge document: {document_id}", 4000)
+            else:
+                self.statusBar().showMessage(f"Knowledge document not found: {document_id}", 4000)
             self.refresh_knowledge_dashboard()
 
         self._bridge.submit(_del, on_succeeded=_done, on_failed=self._show_error)

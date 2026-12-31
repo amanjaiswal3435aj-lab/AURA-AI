@@ -34,6 +34,8 @@ def _decode_vector(blob: bytes, expected_dim: int) -> list[float]:
     if not blob or expected_dim <= 0:
         return []
     arr = array("f")
+    if len(blob) % arr.itemsize != 0:
+        return []
     arr.frombytes(blob)
     if len(arr) != expected_dim:
         return []
@@ -42,6 +44,17 @@ def _decode_vector(blob: bytes, expected_dim: int) -> list[float]:
 
 def _normalize_path_key(raw_path: str | Path) -> str:
     return str(Path(raw_path).resolve(strict=False))
+
+
+def _path_matches_prefix(file_path: str, norm_prefix_lower: str) -> bool:
+    """Return True only when file_path equals norm_prefix_lower or is a child path under it."""
+    candidate = file_path.lower()
+    prefix = norm_prefix_lower.rstrip("\\/")
+    if not prefix:
+        return True
+    if candidate == prefix:
+        return True
+    return candidate.startswith(prefix + "\\") or candidate.startswith(prefix + "/")
 
 
 def _make_snippet(text_val: str, query_tokens: Sequence[str], max_len: int = 280) -> str:
@@ -474,7 +487,7 @@ class KnowledgeStore:
                     continue
                 if doc_id_set is not None and doc_row.id not in doc_id_set:
                     continue
-                if norm_prefix and not doc_row.file_path.lower().startswith(norm_prefix):
+                if norm_prefix and not _path_matches_prefix(doc_row.file_path, norm_prefix):
                     continue
 
                 raw_bm25 = rank_by_id.get(cid, 0.0)
@@ -550,7 +563,7 @@ class KnowledgeStore:
 
             scored: list[tuple[float, KnowledgeChunkRow, KnowledgeDocumentRow]] = []
             for chunk_row, doc_row in session.execute(stmt).all():
-                if norm_prefix and not doc_row.file_path.lower().startswith(norm_prefix):
+                if norm_prefix and not _path_matches_prefix(doc_row.file_path, norm_prefix):
                     continue
                 vec = _decode_vector(chunk_row.embedding_blob, chunk_row.embedding_dim)
                 if len(vec) != len(query_vector):

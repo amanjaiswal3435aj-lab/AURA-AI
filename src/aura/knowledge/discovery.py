@@ -184,7 +184,8 @@ def discover_supported_files(
     while pending_dirs:
         current_dir = pending_dirs.pop(0)
         try:
-            entries = sorted(os.scandir(current_dir), key=lambda e: e.name.lower())
+            with os.scandir(current_dir) as scan_it:
+                entries = sorted(scan_it, key=lambda e: e.name.lower())
         except OSError as exc:
             skipped.append(f"Skipped unreadable directory '{current_dir}': {exc}")
             continue

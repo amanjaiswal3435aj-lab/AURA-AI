@@ -477,50 +477,61 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
             "pypdf is not installed; install 'pypdf' to extract PDF documents."
         ) from exc
 
-    try:
-        reader = PdfReader(str(path))
-    except Exception as exc:
-        raise KnowledgeExtractionError(f"Failed to read PDF '{path.name}': {exc}") from exc
-
     warnings: list[str] = []
-    if reader.is_encrypted:
-        warnings.append("pdf_encrypted")
-        try:
-            reader.decrypt("")
-        except Exception as exc:
-            raise KnowledgeExtractionError(
-                f"PDF '{path.name}' is password-protected and cannot be indexed."
-            ) from exc
-
-    meta = reader.metadata
-    raw_title = getattr(meta, "title", None) if meta is not None else None
-    raw_author = getattr(meta, "author", None) if meta is not None else None
-    title, _ = sanitize_document_text(str(raw_title or path.stem), max_chars=240)
-    author_clean, _ = sanitize_document_text(str(raw_author or ""), max_chars=200)
-
     sections: list[DocumentSection] = []
-    for page_idx, page in enumerate(reader.pages, start=1):
-        try:
-            raw_page = page.extract_text() or ""
-        except Exception:
-            warnings.append(f"pdf_page_{page_idx}_extract_error")
-            continue
-        text, sec_warnings = sanitize_document_text(raw_page)
-        if not text:
-            continue
-        warnings.extend(sec_warnings)
-        sections.append(
-            DocumentSection(
-                text=text,
-                locator=ChunkLocator(page_number=page_idx, extraction_method="pypdf"),
-                warnings=sec_warnings,
-            )
-        )
+    try:
+        with path.open("rb") as pdf_fh:
+            try:
+                reader = PdfReader(pdf_fh)
+            except Exception as exc:
+                raise KnowledgeExtractionError(f"Failed to read PDF '{path.name}': {exc}") from exc
+
+            if reader.is_encrypted:
+                warnings.append("pdf_encrypted")
+                try:
+                    decrypted = reader.decrypt("")
+                except Exception as exc:
+                    raise KnowledgeExtractionError(
+                        f"PDF '{path.name}' is password-protected and cannot be indexed."
+                    ) from exc
+                if not decrypted:
+                    raise KnowledgeExtractionError(
+                        f"PDF '{path.name}' is password-protected and cannot be indexed."
+                    )
+
+            meta = reader.metadata
+            raw_title = getattr(meta, "title", None) if meta is not None else None
+            raw_author = getattr(meta, "author", None) if meta is not None else None
+            title, _ = sanitize_document_text(str(raw_title or path.stem), max_chars=240)
+            author_clean, _ = sanitize_document_text(str(raw_author or ""), max_chars=200)
+
+            page_count = len(reader.pages)
+            for page_idx, page in enumerate(reader.pages, start=1):
+                try:
+                    raw_page = page.extract_text() or ""
+                except Exception:
+                    warnings.append(f"pdf_page_{page_idx}_extract_error")
+                    continue
+                text, sec_warnings = sanitize_document_text(raw_page)
+                if not text:
+                    continue
+                warnings.extend(sec_warnings)
+                sections.append(
+                    DocumentSection(
+                        text=text,
+                        locator=ChunkLocator(page_number=page_idx, extraction_method="pypdf"),
+                        warnings=sec_warnings,
+                    )
+                )
+    except KnowledgeExtractionError:
+        raise
+    except OSError as exc:
+        raise KnowledgeExtractionError(f"Failed to read PDF '{path.name}': {exc}") from exc
 
     return ExtractedDocument(
         title=title or path.stem,
         author=author_clean or None,
-        page_count=len(reader.pages),
+        page_count=page_count,
         extraction_method="pypdf",
         sections=tuple(sections),
         warnings=tuple(dict.fromkeys(warnings)),
@@ -536,7 +547,8 @@ def _extract_docx(path: Path) -> ExtractedDocument:
         ) from exc
 
     try:
-        doc = DocxDocument(str(path))
+        with path.open("rb") as docx_fh:
+            doc = DocxDocument(docx_fh)
     except Exception as exc:
         raise KnowledgeExtractionError(f"Failed to read DOCX '{path.name}': {exc}") from exc
 
@@ -734,7 +746,8 @@ def _extract_xlsx(path: Path) -> ExtractedDocument:
 def _read_image_dimensions(path: Path) -> tuple[int, int] | None:
     """Parse PNG, JPEG, BMP, or WEBP image dimensions safely without heavy dependencies."""
     try:
-        header = path.read_bytes()[:65_536]
+        with path.open("rb") as img_fh:
+            header = img_fh.read(65_536)
     except OSError:
         return None
 
