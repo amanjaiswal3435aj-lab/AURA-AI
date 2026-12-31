@@ -1,6 +1,7 @@
 param(
     [string]$Version = "",
     [switch]$RebuildBinary,
+    [switch]$CleanDist,
     [string]$IsccPath = ""
 )
 
@@ -23,8 +24,17 @@ if (-not $Version) {
 
 $DistDir = Join-Path $RepoRoot "dist\AURA-AI"
 $DistExe = Join-Path $DistDir "AURA-AI.exe"
+$EffectiveCleanDist = if ($PSBoundParameters.ContainsKey("CleanDist")) { [bool]$CleanDist } else { $true }
+if (-not $EffectiveCleanDist) {
+    throw "Refusing to package stale dist\AURA-AI bundle when -CleanDist is explicitly disabled."
+}
 if ($RebuildBinary -or -not (Test-Path $DistExe)) {
-    Write-Host "Building PyInstaller bundle via scripts\build_windows.ps1..." -ForegroundColor Cyan
+    Write-Host "Building PyInstaller bundle via scripts\build_windows.ps1 -CleanDist..." -ForegroundColor Cyan
+    & (Join-Path $RepoRoot "scripts\build_windows.ps1") -CleanDist
+} elseif (Test-Path $DistDir) {
+    Write-Host "Enforcing -CleanDist on existing bundle directory: $DistDir" -ForegroundColor Cyan
+    Remove-Item -Recurse -Force -LiteralPath $DistDir
+    Write-Host "Rebuilding fresh PyInstaller bundle via scripts\build_windows.ps1 -CleanDist..." -ForegroundColor Cyan
     & (Join-Path $RepoRoot "scripts\build_windows.ps1") -CleanDist
 }
 

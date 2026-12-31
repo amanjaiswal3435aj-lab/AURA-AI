@@ -467,7 +467,9 @@ class AuraSystemTrayController(QObject):
             try:
                 self._tray_icon.hide()
             except RuntimeError:
-                pass
+                logging.getLogger(__name__).debug(
+                    "Tray icon hide skipped: Qt object deleted", exc_info=True
+                )
             self._tray_icon = None
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:

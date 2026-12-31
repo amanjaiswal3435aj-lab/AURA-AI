@@ -490,7 +490,7 @@ class SystemPromptManager:
             pkg_path = Path(str(pkg_templates))
             candidates.append(pkg_path)
         except Exception:
-            pass
+            logger.debug("Packaged prompt template directory unavailable", exc_info=True)
 
         deduped: list[Path] = []
         seen: set[Path] = set()
