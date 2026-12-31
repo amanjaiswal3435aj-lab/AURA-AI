@@ -21,6 +21,7 @@ from aura.multimodal.privacy import (
     MultimodalPrivacyError,
     load_approved_image_file,
 )
+from aura.multimodal.providers import MultimodalProviderError
 from aura.tools.contracts import (
     StrictToolModel,
     ToolCategory,
@@ -178,6 +179,13 @@ class MultimodalAnalyzeImageTool(_MultimodalToolBase):
                 status="denied",
                 answer=str(exc),
             )
+        except MultimodalProviderError as exc:
+            return MultimodalToolOutput(
+                task_kind=VisualTaskKind.VISUAL_QA.value,
+                allowed=True,
+                status="provider_unavailable",
+                answer=str(exc),
+            )
 
 
 class MultimodalAnalyzeScreenshotTool(_MultimodalToolBase):
@@ -203,6 +211,17 @@ class MultimodalAnalyzeScreenshotTool(_MultimodalToolBase):
 
     async def execute(self, params: AnalyzeScreenshotInput) -> MultimodalToolOutput:
         try:
+            authorized = is_current_execution_approved()
+            if self._engine.config.require_screenshot_authorization and not authorized:
+                res = await self._engine.analyze_screenshot(
+                    prompt=params.prompt,
+                    authorized=False,
+                    screenshot_bytes=None,
+                    window_title=params.window_title,
+                    task_kind=VisualTaskKind.UI_UNDERSTANDING,
+                    prefer_local=params.prefer_local,
+                )
+                return _result_to_output(res)
             raw_bytes: bytes | None = None
             if params.screenshot_path:
                 _, raw_bytes = load_approved_image_file(
@@ -213,7 +232,7 @@ class MultimodalAnalyzeScreenshotTool(_MultimodalToolBase):
                 )
             res = await self._engine.analyze_screenshot(
                 prompt=params.prompt,
-                authorized=is_current_execution_approved(),
+                authorized=authorized,
                 screenshot_bytes=raw_bytes,
                 window_title=params.window_title,
                 task_kind=VisualTaskKind.UI_UNDERSTANDING,
@@ -225,6 +244,13 @@ class MultimodalAnalyzeScreenshotTool(_MultimodalToolBase):
                 task_kind=VisualTaskKind.UI_UNDERSTANDING.value,
                 allowed=False,
                 status="denied",
+                answer=str(exc),
+            )
+        except MultimodalProviderError as exc:
+            return MultimodalToolOutput(
+                task_kind=VisualTaskKind.UI_UNDERSTANDING.value,
+                allowed=True,
+                status="provider_unavailable",
                 answer=str(exc),
             )
 
@@ -268,6 +294,13 @@ class MultimodalAnalyzePdfPageTool(_MultimodalToolBase):
                 status="denied",
                 answer=str(exc),
             )
+        except MultimodalProviderError as exc:
+            return MultimodalToolOutput(
+                task_kind=VisualTaskKind.PDF_PAGE_ANALYSIS.value,
+                allowed=True,
+                status="provider_unavailable",
+                answer=str(exc),
+            )
 
 
 class MultimodalVoiceImageWorkflowTool(_MultimodalToolBase):
@@ -296,6 +329,15 @@ class MultimodalVoiceImageWorkflowTool(_MultimodalToolBase):
             source_kind = (
                 ImageSourceKind.SCREENSHOT if params.is_screenshot else ImageSourceKind.LOCAL_FILE
             )
+            authorized = is_current_execution_approved() if params.is_screenshot else True
+            if (
+                params.is_screenshot
+                and self._engine.config.require_screenshot_authorization
+                and not authorized
+            ):
+                raise MultimodalPrivacyError(
+                    "Screenshot/window capture requires explicit user authorization."
+                )
             _, raw_bytes = load_approved_image_file(
                 params.file_path,
                 approved_directories=self._approved_directories,
@@ -306,7 +348,7 @@ class MultimodalVoiceImageWorkflowTool(_MultimodalToolBase):
                 voice_transcript=params.voice_transcript,
                 image_bytes=raw_bytes,
                 source_kind=source_kind,
-                authorized=is_current_execution_approved() if params.is_screenshot else True,
+                authorized=authorized,
                 window_title=params.window_title,
                 prefer_local=params.prefer_local,
             )
@@ -316,6 +358,13 @@ class MultimodalVoiceImageWorkflowTool(_MultimodalToolBase):
                 task_kind=VisualTaskKind.VOICE_IMAGE_WORKFLOW.value,
                 allowed=False,
                 status="denied",
+                answer=str(exc),
+            )
+        except MultimodalProviderError as exc:
+            return MultimodalToolOutput(
+                task_kind=VisualTaskKind.VOICE_IMAGE_WORKFLOW.value,
+                allowed=True,
+                status="provider_unavailable",
                 answer=str(exc),
             )
 

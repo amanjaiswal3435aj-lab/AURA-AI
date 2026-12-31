@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import ValidationError
 
 from aura.multimodal.contracts import (
     DetectedErrorFinding,
@@ -20,6 +21,35 @@ from aura.multimodal.contracts import (
 from aura.multimodal.router import VisionProviderResponse
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class MultimodalProviderError(RuntimeError):
+    """Raised when a vision provider is unreachable, misconfigured, or missing its model."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        model_missing: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.model_missing = model_missing
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                return str(err.get("message") or err)[:240]
+            if err:
+                return str(err)[:240]
+    except ValueError:
+        pass
+    return (resp.text or resp.reason_phrase or f"HTTP {resp.status_code}").strip()[:240]
 
 
 def validate_local_ollama_url(base_url: str) -> str:
@@ -66,29 +96,51 @@ def _parse_structured_vision_text(
         parsed = None
 
     if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str):
-        ui_items = tuple(
-            DetectedUiElement.model_validate(item)
-            for item in parsed.get("ui_elements", ())
-            if isinstance(item, dict)
-        )
-        err_items = tuple(
-            DetectedErrorFinding.model_validate(item)
-            for item in parsed.get("error_findings", ())
-            if isinstance(item, dict)
-        )
-        fix_items = tuple(
-            ProposedFixAction.model_validate(
-                {
-                    **item,
-                    "action_id": item.get("action_id") or f"fix-{request.request_id}",
-                    "requires_approval": True,
-                    "approved": False,
-                    "executed": False,
-                }
-            )
-            for item in parsed.get("proposed_fixes", ())
-            if isinstance(item, dict)
-        )
+        ui_list: list[DetectedUiElement] = []
+        raw_ui = parsed.get("ui_elements")
+        if isinstance(raw_ui, list):
+            for item in raw_ui:
+                if isinstance(item, dict):
+                    try:
+                        ui_list.append(DetectedUiElement.model_validate(item))
+                    except ValidationError:
+                        continue
+
+        err_list: list[DetectedErrorFinding] = []
+        raw_errs = parsed.get("error_findings")
+        if isinstance(raw_errs, list):
+            for item in raw_errs:
+                if isinstance(item, dict):
+                    try:
+                        err_list.append(DetectedErrorFinding.model_validate(item))
+                    except ValidationError:
+                        continue
+
+        fix_list: list[ProposedFixAction] = []
+        raw_fixes = parsed.get("proposed_fixes")
+        if isinstance(raw_fixes, list):
+            for item in raw_fixes:
+                if isinstance(item, dict):
+                    try:
+                        fix_list.append(
+                            ProposedFixAction.model_validate(
+                                {
+                                    **item,
+                                    "action_id": (
+                                        item.get("action_id") or f"fix-{request.request_id}"
+                                    ),
+                                    "requires_approval": True,
+                                    "approved": False,
+                                    "executed": False,
+                                }
+                            )
+                        )
+                    except ValidationError:
+                        continue
+
+        ui_items = tuple(ui_list)
+        err_items = tuple(err_list)
+        fix_items = tuple(fix_list)
         spoken = parsed.get("spoken_summary")
         return VisionProviderResponse(
             answer=parsed["answer"],
@@ -142,6 +194,11 @@ class OllamaVisionProvider:
         request: VisionAnalysisRequest,
         image_bytes: bytes,
     ) -> VisionProviderResponse:
+        if len(image_bytes) > self._spec.max_image_bytes:
+            raise MultimodalProviderError(
+                f"Image size {len(image_bytes)} bytes exceeds Ollama vision limit "
+                f"({self._spec.max_image_bytes} bytes)."
+            )
         img_b64 = base64.b64encode(image_bytes).decode("ascii")
         payload = {
             "model": self._spec.model_name,
@@ -165,14 +222,44 @@ class OllamaVisionProvider:
             payload["options"] = {"num_ctx": self._num_ctx}
         if self._think is not None:
             payload["think"] = self._think
-        async with httpx.AsyncClient(
-            timeout=self._timeout,
-            follow_redirects=False,
-            transport=self._transport,
-        ) as client:
-            resp = await client.post(f"{self._base_url}/api/chat", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                follow_redirects=False,
+                transport=self._transport,
+            ) as client:
+                resp = await client.post(f"{self._base_url}/api/chat", json=payload)
+                if resp.status_code >= 400:
+                    detail = _extract_http_error_detail(resp)
+                    is_missing = resp.status_code == 404 or "not found" in detail.lower()
+                    if is_missing:
+                        raise MultimodalProviderError(
+                            f"Local Ollama vision model '{self._spec.model_name}' is not "
+                            f"installed ({detail}). Run 'ollama pull {self._spec.model_name}' "
+                            "or configure an installed vision model.",
+                            status_code=resp.status_code,
+                            model_missing=True,
+                        )
+                    raise MultimodalProviderError(
+                        f"Local Ollama vision failed (HTTP {resp.status_code}): {detail}",
+                        status_code=resp.status_code,
+                    )
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise MultimodalProviderError(
+                        "Local Ollama vision returned invalid JSON."
+                    ) from exc
+        except MultimodalProviderError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise MultimodalProviderError(
+                f"Local Ollama vision timed out for model '{self._spec.model_name}'."
+            ) from exc
+        except httpx.RequestError as exc:
+            raise MultimodalProviderError(
+                f"Local Ollama vision service at {self._base_url} is unreachable: {exc}"
+            ) from exc
 
         msg = data.get("message") if isinstance(data, dict) else None
         content = msg.get("content", "") if isinstance(msg, dict) else ""
@@ -237,18 +324,36 @@ class OpenAICompatibleVisionProvider:
             "Authorization": f"Bearer {self._api_key}",
             "Accept": "application/json",
         }
-        async with httpx.AsyncClient(
-            timeout=self._timeout,
-            follow_redirects=False,
-            transport=self._transport,
-        ) as client:
-            resp = await client.post(
-                f"{self._base_url}/chat/completions",
-                json=payload,
-                headers=headers,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                follow_redirects=False,
+                transport=self._transport,
+            ) as client:
+                resp = await client.post(
+                    f"{self._base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
+                if resp.status_code >= 400:
+                    detail = _extract_http_error_detail(resp)
+                    raise MultimodalProviderError(
+                        f"Cloud vision request failed (HTTP {resp.status_code}): {detail}",
+                        status_code=resp.status_code,
+                        model_missing=resp.status_code == 404,
+                    )
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise MultimodalProviderError("Cloud vision returned invalid JSON.") from exc
+        except MultimodalProviderError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise MultimodalProviderError(
+                f"Cloud vision timed out for model '{self._spec.model_name}'."
+            ) from exc
+        except httpx.RequestError as exc:
+            raise MultimodalProviderError(f"Cloud vision endpoint is unreachable: {exc}") from exc
 
         choices = data.get("choices", []) if isinstance(data, dict) else []
         content = ""

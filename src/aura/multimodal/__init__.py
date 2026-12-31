@@ -27,6 +27,7 @@ from aura.multimodal.privacy import (
     validate_image_bytes,
 )
 from aura.multimodal.providers import (
+    MultimodalProviderError,
     OllamaVisionProvider,
     OpenAICompatibleVisionProvider,
     validate_cloud_vision_url,
@@ -51,6 +52,7 @@ __all__ = [
     "MultimodalEngine",
     "MultimodalInputError",
     "MultimodalPrivacyError",
+    "MultimodalProviderError",
     "MultimodalProviderRouter",
     "OllamaVisionProvider",
     "OpenAICompatibleVisionProvider",
