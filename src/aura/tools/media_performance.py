@@ -163,22 +163,33 @@ class LocalPyttsx3Backend:
         except ImportError as exc:
             raise ToolExecutionError("pyttsx3 is not installed.") from exc
 
-        engine = pyttsx3.init()
-        engine.setProperty("rate", rate_wpm)
-        if voice_hint:
-            hint_low = voice_hint.lower()
-            for v in engine.getProperty("voices") or ():
-                if hint_low in str(getattr(v, "name", "")).lower():
-                    engine.setProperty("voice", v.id)
-                    break
-        if output_audio_path is not None:
-            output_audio_path.parent.mkdir(parents=True, exist_ok=True)
-            engine.save_to_file(text, str(output_audio_path))
+        from aura.voice.providers import _co_init_if_available, _co_uninit
+
+        com_mod = None
+        try:
+            com_mod = _co_init_if_available()
+            engine = pyttsx3.init()
+            engine.setProperty("rate", rate_wpm)
+            if voice_hint:
+                hint_low = voice_hint.lower()
+                for v in engine.getProperty("voices") or ():
+                    if hint_low in str(getattr(v, "name", "")).lower():
+                        engine.setProperty("voice", v.id)
+                        break
+            if output_audio_path is not None:
+                output_audio_path.parent.mkdir(parents=True, exist_ok=True)
+                engine.save_to_file(text, str(output_audio_path))
+                engine.runAndWait()
+                return str(output_audio_path)
+            engine.say(text)
             engine.runAndWait()
-            return str(output_audio_path)
-        engine.say(text)
-        engine.runAndWait()
-        return "spoken_aloud"
+            return "spoken_aloud"
+        except ToolExecutionError:
+            raise
+        except Exception as exc:
+            raise ToolExecutionError(f"Local pyttsx3 synthesis failed: {exc}") from exc
+        finally:
+            _co_uninit(com_mod)
 
 
 @runtime_checkable
@@ -1009,8 +1020,11 @@ class ReadAloudTtsTool(BaseTool[ReadAloudTtsInput, ReadAloudTtsOutput]):
             if not src.is_file():
                 raise ToolExecutionError(f"source_path '{src}' is not a file.")
             if src.suffix.lower() == ".pdf":
-                reader = PdfReader(str(src))
-                raw_text = "\n".join((p.extract_text() or "") for p in reader.pages[:20]).strip()
+                with src.open("rb") as pdf_fh:
+                    reader = PdfReader(pdf_fh)
+                    raw_text = "\n".join(
+                        (p.extract_text() or "") for p in reader.pages[:20]
+                    ).strip()
             else:
                 raw_text = src.read_text(encoding="utf-8", errors="ignore").strip()
 

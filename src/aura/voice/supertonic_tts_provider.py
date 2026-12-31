@@ -199,6 +199,8 @@ class SupertonicOfflineTtsProvider:
                 return
             await asyncio.to_thread(self._play_audio, wav, sample_rate, volume)
         except Exception as exc:
+            if self._stop_event.is_set():
+                return
             if self._fallback is not None:
                 logger.warning("Supertonic 3 failed (%s); falling back to local TTS.", exc)
                 await self._fallback.speak(

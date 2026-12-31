@@ -38,6 +38,7 @@ class HybridTtsProvider:
             debounce_failures=debounce_failures,
         )
         self.last_decision: VoiceRouteDecision | None = None
+        self._stop_requested: bool = False
 
     @property
     def mode(self) -> VoiceMode:
@@ -62,6 +63,7 @@ class HybridTtsProvider:
         volume: float = 1.0,
         is_private: bool = False,
     ) -> None:
+        self._stop_requested = False
         decision = self._router.decide(text, is_private=is_private)
         self.last_decision = decision
         if not decision.sanitized_text:
@@ -77,6 +79,8 @@ class HybridTtsProvider:
                 )
                 return
             except Exception as exc:
+                if self._stop_requested:
+                    return
                 logger.warning("Online TTS failed (%s); falling back to offline TTS.", exc)
                 self.last_decision = VoiceRouteDecision(
                     "offline",
@@ -84,6 +88,8 @@ class HybridTtsProvider:
                     decision.sanitized_text,
                 )
 
+        if self._stop_requested:
+            return
         await self._offline.speak(
             decision.sanitized_text,
             voice=voice,
@@ -92,6 +98,7 @@ class HybridTtsProvider:
         )
 
     def stop_speaking(self) -> None:
+        self._stop_requested = True
         if self._online is not None:
             try:
                 self._online.stop_speaking()

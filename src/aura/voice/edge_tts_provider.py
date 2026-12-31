@@ -84,6 +84,8 @@ class EdgeTtsOnlineProvider:
 
             last_err: Exception | None = None
             for attempt in range(1, self._retries + 1):
+                if self._stop_event.is_set():
+                    return
                 try:
                     communicate = edge_tts.Communicate(
                         text=text,
@@ -97,6 +99,8 @@ class EdgeTtsOnlineProvider:
                     last_err = None
                     break
                 except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
                     last_err = exc
                     if attempt < self._retries:
                         await asyncio.sleep(0.25 * attempt)
@@ -170,6 +174,8 @@ class EdgeTtsOnlineProvider:
                 out.write(audio[start : start + block_frames].reshape(-1, 1))
 
     def _play_with_winmm_mci(self, path: str, volume: float) -> None:
+        if os.name != "nt" or not hasattr(ctypes, "windll"):
+            raise RuntimeError("winmm MCI playback is only available on Windows.")
         winmm = ctypes.windll.winmm
         alias = f"aura_tts_{os.getpid()}_{threading.get_ident()}"
 

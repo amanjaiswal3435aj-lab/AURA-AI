@@ -39,6 +39,7 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
 )
 
 _SENTENCE_BOUNDARY_RE = re.compile(r"([.!?।]+|\n+)")
+_INITIALISM_RE = re.compile(r"^(?:[a-z]\.){1,}[a-z]$")
 _OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 
@@ -102,7 +103,7 @@ def _is_real_sentence_end(prefix: str, punct: str) -> bool:
     if token_match is None:
         return True
     token = token_match.group(1).lower().strip(".")
-    if token in _ABBREVIATIONS:
+    if token in _ABBREVIATIONS or _INITIALISM_RE.fullmatch(token):
         return False
     if len(token) == 1 and token.isalpha():
         return False
@@ -171,12 +172,7 @@ class SentenceStreamChunker:
             end_pos = match.end()
             if not force and end_pos == len(self._buffer) and punct == ".":
                 break
-            if (
-                not force
-                and punct == "."
-                and end_pos < len(self._buffer)
-                and self._buffer[end_pos].isdigit()
-            ):
+            if punct == "." and end_pos < len(self._buffer) and self._buffer[end_pos].isalnum():
                 search_from = end_pos
                 continue
             prefix = self._buffer[: match.start()]
@@ -329,12 +325,18 @@ class QueuedTtsStreamer:
         with self._lock:
             self._epoch += 1
             drained = 0
+            saw_sentinel = False
             while True:
                 try:
-                    self._queue.get_nowait()
-                    drained += 1
+                    item = self._queue.get_nowait()
+                    if item is None:
+                        saw_sentinel = True
+                    else:
+                        drained += 1
                 except queue.Empty:
                     break
+            if saw_sentinel and self._closed:
+                self._queue.put(None)
             self._pending = max(0, self._pending - drained)
             was_active = self._speaking or drained > 0
             self._speaking = False

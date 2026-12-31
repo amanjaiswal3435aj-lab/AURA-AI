@@ -57,24 +57,37 @@ class SoundDeviceCaptureAdapter:
                     default_sample_rate=16000.0,
                 ),
             )
-        import sounddevice as sd  # type: ignore[import-not-found]
+        try:
+            import sounddevice as sd  # type: ignore[import-not-found]
 
-        raw_devices = sd.query_devices()
-        default_in = sd.default.device[0] if sd.default.device else -1
-        items: list[AudioInputDevice] = []
-        for idx, dev in enumerate(raw_devices):
-            max_in = int(dev.get("max_input_channels", 0))
-            if max_in > 0:
-                items.append(
-                    AudioInputDevice(
-                        device_id=str(idx),
-                        name=str(dev.get("name", f"Microphone {idx}")),
-                        is_default=(idx == default_in),
-                        max_input_channels=max_in,
-                        default_sample_rate=float(dev.get("default_samplerate", 16000.0)),
+            raw_devices = sd.query_devices()
+            default_in = sd.default.device[0] if sd.default.device else -1
+            items: list[AudioInputDevice] = []
+            for idx, dev in enumerate(raw_devices):
+                max_in = int(dev.get("max_input_channels", 0))
+                if max_in > 0:
+                    items.append(
+                        AudioInputDevice(
+                            device_id=str(idx),
+                            name=str(dev.get("name", f"Microphone {idx}")),
+                            is_default=(idx == default_in),
+                            max_input_channels=max_in,
+                            default_sample_rate=float(dev.get("default_samplerate", 16000.0)),
+                        )
                     )
-                )
-        return tuple(items)
+            if items:
+                return tuple(items)
+        except Exception as exc:
+            logger.warning("sounddevice device enumeration failed (%s); using default.", exc)
+        return (
+            AudioInputDevice(
+                device_id="default",
+                name="System Default Microphone (audio query fallback)",
+                is_default=True,
+                max_input_channels=1,
+                default_sample_rate=16000.0,
+            ),
+        )
 
     def _handle_pcm_chunk(self, pcm_bytes: bytes) -> None:
         if not self._active or not pcm_bytes:
@@ -111,15 +124,21 @@ class SoundDeviceCaptureAdapter:
         if device_id and device_id != "default":
             resolved_device = int(device_id) if device_id.isdigit() else device_id
 
-        stream = sd.RawInputStream(
-            samplerate=sample_rate,
-            channels=channels,
-            dtype="int16",
-            device=resolved_device,
-            callback=_callback,
-        )
-        stream.start()
-        self._stream = stream
+        try:
+            stream = sd.RawInputStream(
+                samplerate=sample_rate,
+                channels=channels,
+                dtype="int16",
+                device=resolved_device,
+                callback=_callback,
+            )
+            stream.start()
+            self._stream = stream
+        except Exception:
+            self._active = False
+            self._stream = None
+            self._on_chunk = None
+            raise
 
     def stop_capture(self) -> bytes:
         self._active = False
@@ -166,13 +185,17 @@ class FasterWhisperSttAdapter:
             return self._model
         if not is_package_available("faster_whisper"):
             return None
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+        try:
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-        self._model = WhisperModel(
-            self._model_size,
-            device=self._device,
-            compute_type=self._compute_type,
-        )
+            self._model = WhisperModel(
+                self._model_size,
+                device=self._device,
+                compute_type=self._compute_type,
+            )
+        except Exception as exc:
+            logger.warning("faster-whisper model load failed (%s); degrading to empty STT.", exc)
+            return None
         return self._model
 
     async def transcribe(self, audio_bytes: bytes, *, language: str = "en") -> TranscriptionResult:
@@ -278,13 +301,22 @@ class LocalTtsAdapter:
         if self._voices and self._voices != ("default", "local-sapi"):
             return self._voices
         if self._use_system_backend and is_package_available("pyttsx3"):
-            import pyttsx3  # type: ignore[import-not-found]
+            com_mod = None
+            try:
+                import pyttsx3  # type: ignore[import-not-found]
 
-            engine = pyttsx3.init()
-            raw_voices = engine.getProperty("voices") or []
-            names = [str(getattr(v, "name", None) or getattr(v, "id", "voice")) for v in raw_voices]
-            if names:
-                return tuple(names)
+                com_mod = _co_init_if_available()
+                engine = pyttsx3.init()
+                raw_voices = engine.getProperty("voices") or []
+                names = [
+                    str(getattr(v, "name", None) or getattr(v, "id", "voice")) for v in raw_voices
+                ]
+                if names:
+                    return tuple(names)
+            except Exception as exc:
+                logger.warning("pyttsx3 voice listing failed (%s); falling back to defaults.", exc)
+            finally:
+                _co_uninit(com_mod)
         return self._voices
 
     @property
