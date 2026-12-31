@@ -313,7 +313,12 @@ class WorkflowEngine(LifecycleComponent):
         if run.status is WorkflowRunStatus.COMPLETED:
             steps = await self._repo.list_steps(run_id)
             ckpt = await self._repo.get_latest_checkpoint(run_id)
-            post = self._verify_postconditions(run.definition, steps, {})
+            completed_outputs = (
+                dict(ckpt.outputs_snapshot)
+                if ckpt is not None
+                else {s.step_id: dict(s.output) for s in steps if s.output is not None}
+            )
+            post = self._verify_postconditions(run.definition, steps, completed_outputs)
             return WorkflowExecutionResult(
                 run_id=run.run_id,
                 workflow_id=run.workflow_id,
@@ -621,10 +626,26 @@ class WorkflowEngine(LifecycleComponent):
             resumed_ids=resumed_from_checkpoint_steps,
             post_results=post_results,
         )
+        run_error: str | None = None
+        if final_status is not WorkflowRunStatus.COMPLETED:
+            error_parts = [
+                f"{r.step_id}: {r.error or r.status.value}"
+                for r in ordered_records
+                if r.status is not WorkflowStepStatus.SUCCEEDED
+            ]
+            if not error_parts:
+                error_parts = [
+                    f"postcondition '{p.check_id}': {p.detail}"
+                    for p in post_results
+                    if not p.passed
+                ]
+            if error_parts:
+                run_error = "; ".join(error_parts)
         await self._repo.update_run_status(
             run.run_id,
             status=final_status,
             summary_text=summary_text,
+            error=run_error,
             completed=(final_status is WorkflowRunStatus.COMPLETED),
         )
         await self._emit(
@@ -717,7 +738,13 @@ class WorkflowEngine(LifecycleComponent):
                 break
 
             if step.retry_delay_seconds > 0:
-                await asyncio.sleep(step.retry_delay_seconds)
+                try:
+                    await asyncio.wait_for(
+                        cancel_event.wait(),
+                        timeout=step.retry_delay_seconds,
+                    )
+                except TimeoutError:
+                    pass
 
         return current.model_copy(
             update={
