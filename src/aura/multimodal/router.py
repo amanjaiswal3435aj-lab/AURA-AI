@@ -182,6 +182,8 @@ class MultimodalProviderRouter:
     def select_provider(
         self,
         request: VisionAnalysisRequest,
+        *,
+        exclude_provider_ids: frozenset[str] = frozenset(),
     ) -> tuple[VisionProvider, tuple[str, ...]]:
         """Choose the best allowed provider for request, or raise MultimodalPrivacyError."""
         notes: list[str] = []
@@ -201,6 +203,8 @@ class MultimodalProviderRouter:
         rejection_reasons: list[str] = []
         for provider in candidates:
             spec = provider.spec
+            if spec.provider_id in exclude_provider_ids:
+                continue
             if request.image.mime_type not in spec.supported_mime_types:
                 rejection_reasons.append(
                     f"{spec.provider_id}: unsupported MIME {request.image.mime_type}"

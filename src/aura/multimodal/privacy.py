@@ -191,6 +191,13 @@ def load_approved_image_file(
     resolved = resolve_approved_path(str(raw_path), roots, must_exist=True)
     if not resolved.is_file():
         raise MultimodalInputError(f"Path is not a file: {resolved.name}")
+    file_size = resolved.stat().st_size
+    if file_size <= 0:
+        raise MultimodalInputError("Image bytes must be non-empty.")
+    if file_size > config.max_image_bytes:
+        raise MultimodalInputError(
+            f"Image size {file_size} bytes exceeds max_image_bytes ({config.max_image_bytes})."
+        )
     raw = resolved.read_bytes()
     record = validate_image_bytes(
         raw,

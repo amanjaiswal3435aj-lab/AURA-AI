@@ -14,6 +14,7 @@ from aura.multimodal.contracts import (
     MultimodalAuditEntry,
     MultimodalConfig,
     ProposedFixAction,
+    ProviderLocality,
     VisionAnalysisRequest,
     VisionAnalysisResult,
     VisualTaskKind,
@@ -24,6 +25,7 @@ from aura.multimodal.privacy import (
     load_approved_image_file,
     validate_image_bytes,
 )
+from aura.multimodal.providers import MultimodalProviderError
 from aura.multimodal.router import (
     LocalHeuristicVisionProvider,
     MultimodalProviderRouter,
@@ -373,7 +375,44 @@ class MultimodalEngine:
             )
             raise
 
-        raw_resp = await provider.analyze(req, image_bytes)
+        try:
+            raw_resp = await provider.analyze(req, image_bytes)
+        except MultimodalProviderError as exc:
+            fallback_provider: VisionProvider | None = None
+            fallback_notes: tuple[str, ...] = ()
+            if provider.spec.locality is ProviderLocality.LOCAL:
+                try:
+                    cand, fb_notes = self._router.select_provider(
+                        req,
+                        exclude_provider_ids=frozenset({provider.spec.provider_id}),
+                    )
+                    if cand.spec.locality is ProviderLocality.LOCAL:
+                        fallback_provider = cand
+                        fallback_notes = fb_notes
+                except MultimodalPrivacyError, RuntimeError:
+                    fallback_provider = None
+
+            if fallback_provider is None:
+                self._record_audit(
+                    task_kind=task_kind,
+                    source_kind=record.source_kind,
+                    image_digest=record.sha256_digest,
+                    provider_id=provider.spec.provider_id,
+                    outcome="provider_error",
+                    detail=str(exc),
+                )
+                raise
+
+            primary_id = provider.spec.provider_id
+            provider = fallback_provider
+            privacy_notes = (
+                *privacy_notes,
+                f"Fallback from {primary_id}: {exc}",
+                *fallback_notes,
+            )
+            raw_resp = await provider.analyze(req, image_bytes)
+            raw_resp.metadata["primary_provider_error"] = str(exc)
+            raw_resp.metadata["fallback_from_provider"] = primary_id
         normalized_fixes = tuple(
             fix.model_copy(update={"requires_approval": True, "executed": False})
             for fix in raw_resp.proposed_fixes
