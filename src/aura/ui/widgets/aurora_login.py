@@ -47,6 +47,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from aura import __version__ as AURA_VERSION
+
 AuthValidator = Callable[[str, str], bool | tuple[bool, str]]
 
 
@@ -176,7 +178,7 @@ class AuroraLoginScreen(QWidget):
         self,
         *,
         auth_validator: AuthValidator | None = None,
-        version_label: str = "AURA AI v1.0.0",
+        version_label: str = f"AURA AI v{AURA_VERSION}",
         backend_label: str = "Powered by Local AI",
         parent: QWidget | None = None,
     ) -> None:
