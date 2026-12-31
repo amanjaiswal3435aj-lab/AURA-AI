@@ -21,13 +21,32 @@ DEFAULT_EDGE_VOICES: tuple[str, ...] = (
     "en-US-AndrewMultilingualNeural",
     "en-US-EmmaMultilingualNeural",
     "en-US-BrianMultilingualNeural",
+    "en-IN-NeerjaExpressiveNeural",
 )
+
+DEFAULT_REGIONAL_EDGE_VOICE = "en-IN-NeerjaExpressiveNeural"
+
+
+def _has_devanagari(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for ch in text)
 
 
 def select_edge_voice(requested_voice: str, text: str) -> str:
-    """Return requested voice or the default MultilingualNeural voice."""
-    if requested_voice and requested_voice != "default":
-        return requested_voice
+    """Return requested voice, regional hint match, or the default MultilingualNeural voice."""
+    cleaned = requested_voice.strip() if requested_voice else ""
+    if cleaned and cleaned != "default":
+        return cleaned
+
+    allow_regional = os.environ.get("AURA_EDGE_ALLOW_REGIONAL", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if allow_regional and _has_devanagari(text):
+        override = os.environ.get("AURA_EDGE_REGIONAL_VOICE", "").strip()
+        return override or DEFAULT_REGIONAL_EDGE_VOICE
+
     return DEFAULT_EDGE_VOICE
 
 
