@@ -242,25 +242,37 @@ class MemoryStore:
         query: str,
         *,
         limit: int = 50,
+        statuses: Sequence[MemoryApprovalStatus] | None = None,
     ) -> dict[str, float]:
         """Query FTS5 index and return normalized [0.0, 1.0] lexical boost scores by memory_id."""
         fts_expr = _build_fts_query(query)
         if not fts_expr:
             return {}
         with self._db.session_scope() as session:
-            rows = (
-                session.execute(
-                    sa.text(
-                        "SELECT memory_id, bm25(memory_items_fts) AS rank "
-                        "FROM memory_items_fts "
-                        "WHERE memory_items_fts MATCH :expr "
-                        "ORDER BY rank LIMIT :lim"
-                    ),
-                    {"expr": fts_expr, "lim": max(1, limit)},
+            if statuses:
+                status_vals = [s.value for s in statuses]
+                stmt = sa.text(
+                    "SELECT f.memory_id AS memory_id, bm25(memory_items_fts) AS rank "
+                    "FROM memory_items_fts AS f "
+                    "JOIN memory_items AS m ON m.id = f.memory_id "
+                    "WHERE memory_items_fts MATCH :expr "
+                    "AND m.approval_status IN :statuses "
+                    "ORDER BY rank LIMIT :lim"
+                ).bindparams(sa.bindparam("statuses", expanding=True))
+                params: dict[str, object] = {
+                    "expr": fts_expr,
+                    "statuses": status_vals,
+                    "lim": max(1, limit),
+                }
+            else:
+                stmt = sa.text(
+                    "SELECT memory_id, bm25(memory_items_fts) AS rank "
+                    "FROM memory_items_fts "
+                    "WHERE memory_items_fts MATCH :expr "
+                    "ORDER BY rank LIMIT :lim"
                 )
-                .mappings()
-                .all()
-            )
+                params = {"expr": fts_expr, "lim": max(1, limit)}
+            rows = session.execute(stmt, params).mappings().all()
         scores: dict[str, float] = {}
         for idx, row in enumerate(rows):
             mid = str(row["memory_id"])

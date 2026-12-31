@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import Field
 
 from aura.memory.contracts import (
+    MemoryApprovalStatus,
     MemoryCategory,
     MemoryError,
     MemoryOrigin,
@@ -27,15 +28,26 @@ _PERSISTENT_MEMORY_CATEGORIES = tuple(
 )
 
 
-def _parse_category(raw: str | None) -> MemoryCategory | None:
+def _parse_category(
+    raw: str | None,
+    *,
+    persistent_only: bool = False,
+) -> MemoryCategory | None:
     if not raw or not raw.strip():
         return None
     normalized = raw.strip().lower()
+    allowed = _PERSISTENT_MEMORY_CATEGORIES if persistent_only else _VALID_MEMORY_CATEGORIES
     try:
-        return MemoryCategory(normalized)
+        parsed = MemoryCategory(normalized)
     except ValueError as exc:
-        valid = ", ".join(_VALID_MEMORY_CATEGORIES)
+        valid = ", ".join(allowed)
         raise ValueError(f"Unknown memory category {raw!r}. Valid categories: {valid}.") from exc
+    if persistent_only and parsed == MemoryCategory.WORKING:
+        valid = ", ".join(_PERSISTENT_MEMORY_CATEGORIES)
+        raise ValueError(
+            f"Use working scratchpad APIs for temporary working memory. Valid categories: {valid}."
+        )
+    return parsed
 
 
 async def memory_search(
@@ -75,6 +87,7 @@ async def memory_search(
             "score": h.score,
             "source_type": h.record.provenance.source_type,
             "source_id": h.record.provenance.source_id,
+            "provenance": h.record.provenance.model_dump(mode="json"),
             "tags": list(h.record.tags),
         }
         for h in hits
@@ -101,9 +114,10 @@ async def memory_propose(
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Stage a memory candidate for user review without silently promoting to permanent."""
-    cat = MemoryCategory(category.strip().lower())
-    if cat == MemoryCategory.WORKING:
-        raise ValueError("Use working scratchpad APIs for temporary working memory.")
+    cat = _parse_category(category, persistent_only=True)
+    if cat is None:
+        valid = ", ".join(_PERSISTENT_MEMORY_CATEGORIES)
+        raise ValueError(f"Memory category is required. Valid categories: {valid}.")
 
     req = MemoryWriteRequest(
         category=cat,
@@ -140,17 +154,55 @@ async def memory_summarize(
 ) -> dict[str, Any]:
     """Summarize approved memories in a category or project scope."""
     cat = _parse_category(category)
+    if cat == MemoryCategory.WORKING:
+        return {
+            "scope_label": MemoryCategory.WORKING.value,
+            "item_count": 0,
+            "approved_count": 0,
+            "category_counts": {},
+            "summary_text": "Working memory is temporary and excluded from persistent summaries.",
+            "highlights": [],
+            "provenance": [],
+            "note": "Working memory is temporary and excluded from persistent summaries.",
+        }
+    target_categories = (
+        (cat,)
+        if cat is not None
+        else tuple(c for c in MemoryCategory if c != MemoryCategory.WORKING)
+    )
     summary = await memory_service.summarize(
         category=cat,
         project_key=project_key,
         include_pending=False,
+        include_working=False,
     )
+    approved_records = await memory_service.list_memories(
+        categories=target_categories,
+        statuses=(MemoryApprovalStatus.APPROVED,),
+        project_key=project_key,
+        limit=300,
+    )
+    provenance_items = [
+        {
+            "memory_id": rec.memory_id,
+            "category": rec.category.value,
+            "title": rec.title,
+            "origin": rec.origin.value,
+            "confidence": rec.confidence,
+            "source_type": rec.provenance.source_type,
+            "source_id": rec.provenance.source_id,
+            "provenance": rec.provenance.model_dump(mode="json"),
+        }
+        for rec in approved_records
+    ]
     return {
         "scope_label": summary.scope_label,
         "item_count": summary.item_count,
         "approved_count": summary.approved_count,
         "category_counts": summary.category_counts,
         "summary_text": summary.summary_text,
+        "highlights": list(summary.highlights),
+        "provenance": provenance_items,
     }
 
 
