@@ -95,14 +95,16 @@ class OfficialApiHttpClient:
 
     def _get_or_create_client(self) -> httpx.AsyncClient:
         running_loop = asyncio.get_running_loop()
-        if self._client is None or self._client.is_closed or self._client_loop is not running_loop:
-            self._client = httpx.AsyncClient(
+        client = self._client
+        if client is None or client.is_closed or self._client_loop is not running_loop:
+            client = httpx.AsyncClient(
                 timeout=self._timeout,
                 follow_redirects=False,
                 transport=self._transport,
             )
+            self._client = client
             self._client_loop = running_loop
-        return self._client
+        return client
 
     async def aclose(self) -> None:
         """Close the pooled httpx.AsyncClient cleanly if open."""
