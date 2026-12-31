@@ -81,7 +81,9 @@ class HybridTtsProvider:
             except Exception as exc:
                 if self._stop_requested:
                     return
-                logger.warning("Online TTS failed (%s); falling back to offline TTS.", exc)
+                logger.warning(
+                    "Online TTS failed (%s); falling back to offline TTS.", exc, exc_info=True
+                )
                 self.last_decision = VoiceRouteDecision(
                     "offline",
                     "online_failed_fallback",
