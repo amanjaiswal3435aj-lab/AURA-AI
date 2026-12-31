@@ -33,6 +33,7 @@ from aura.proactive.contracts import (
     ScheduleSpec,
 )
 from aura.proactive.exceptions import (
+    ProactiveNotFoundError,
     ProactivePermissionError,
     ProactiveStateError,
     ProactiveValidationError,
@@ -513,21 +514,45 @@ class ProactiveService:
                 or f"Automation rule '{rule.name}' matched trigger '{rule.trigger_kind.value}'."
             )
             severity_raw = str(cfg.get("severity", NotificationSeverity.INFO.value))
-            severity = NotificationSeverity(severity_raw)
+            try:
+                severity = NotificationSeverity(severity_raw)
+            except ValueError:
+                logger.warning(
+                    "Invalid notification severity '%s' on rule '%s'; defaulting to info.",
+                    severity_raw,
+                    rule.rule_id,
+                )
+                severity = NotificationSeverity.INFO
+            raw_task_id = context.get("task_id")
+            linked_task_id: str | None = None
+            if isinstance(raw_task_id, str) and raw_task_id:
+                try:
+                    await self._repository.get_task(raw_task_id)
+                    linked_task_id = raw_task_id
+                except ProactiveNotFoundError:
+                    linked_task_id = None
             await self._notifications.notify(
                 kind=NotificationKind.RULE_TRIGGERED,
                 title=title,
                 body=body,
                 severity=severity,
                 rule_id=rule.rule_id,
-                task_id=context.get("task_id"),
+                task_id=linked_task_id,
                 metadata={"context": context},
                 now=now,
             )
         elif rule.action_kind is AutomationActionKind.TRIGGER_TASK:
             target_task_id = cfg.get("target_task_id")
             if isinstance(target_task_id, str) and target_task_id:
-                target = await self._repository.get_task(target_task_id)
+                try:
+                    target = await self._repository.get_task(target_task_id)
+                except ProactiveNotFoundError:
+                    logger.warning(
+                        "Rule '%s' references missing target task '%s'; skipping trigger.",
+                        rule.rule_id,
+                        target_task_id,
+                    )
+                    return
                 if target.status is ProactiveTaskStatus.SCHEDULED:
                     requeued = target.model_copy(update={"next_run_at": now, "updated_at": now})
                     await self._repository.update_task(requeued)
@@ -974,7 +999,11 @@ class ProactiveService:
             raw_start = ev.get("start_at")
             if not isinstance(raw_start, str):
                 continue
-            start_dt = ensure_utc(datetime.fromisoformat(raw_start))
+            try:
+                start_dt = ensure_utc(datetime.fromisoformat(raw_start))
+            except ValueError:
+                logger.warning("Skipping calendar event with invalid start_at: %r", raw_start)
+                continue
             mins_until = (start_dt - now).total_seconds() / 60.0
             if 0.0 <= mins_until <= lead_minutes:
                 ev_title = str(ev.get("title") or "Upcoming calendar event")
@@ -1112,7 +1141,11 @@ class ProactiveService:
             raw_due = item.get("due_at")
             if not isinstance(raw_due, str):
                 continue
-            due_dt = ensure_utc(datetime.fromisoformat(raw_due))
+            try:
+                due_dt = ensure_utc(datetime.fromisoformat(raw_due))
+            except ValueError:
+                logger.warning("Skipping deadline with invalid due_at: %r", raw_due)
+                continue
             hours_left = (due_dt - now).total_seconds() / 3600.0
             if hours_left <= warn_within_hours:
                 item_title = str(item.get("title") or "Deadline")

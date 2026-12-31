@@ -1149,8 +1149,14 @@ class MainWindow(QMainWindow):
         self._notification_manager.notify(title, message)
 
     def _forward_to_tray(self, item: object) -> None:
-        if isinstance(item, NotificationItem):
-            self._tray.show_message(item.title, item.message)
+        if getattr(self, "_force_closing", False):
+            return
+        tray = getattr(self, "_tray", None)
+        if tray is not None and isinstance(item, NotificationItem):
+            try:
+                tray.show_message(item.title, item.message)
+            except RuntimeError:
+                pass
 
     def _on_approval_requested(self, request: object) -> None:
         if not isinstance(request, ApprovalRequest):
@@ -4768,6 +4774,8 @@ class MainWindow(QMainWindow):
         results: Sequence[WatchCheckResult],
     ) -> list[WatchCheckResult]:
         """Process WatchCheckResult items: emit alerts only when should_alert is True."""
+        if getattr(self, "_force_closing", False):
+            return []
         self._web_watcher_last_results = tuple(results)
         alerted: list[WatchCheckResult] = []
         changed_count = 0
@@ -4822,6 +4830,8 @@ class MainWindow(QMainWindow):
         self._web_watcher_in_flight = True
 
         def _on_done(results: Any) -> None:
+            if self._force_closing or self._web_watcher_paused:
+                return
             if isinstance(results, Sequence):
                 self.dispatch_web_watch_results(list(results))
 
