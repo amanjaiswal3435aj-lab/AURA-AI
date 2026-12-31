@@ -387,15 +387,26 @@ class CompileDailyBriefingTool(BaseTool[CompileDailyBriefingInput, CompileDailyB
 
         sys_summary = "System telemetry skipped."
         if params.include_system_status:
-            vm = psutil.virtual_memory()
-            cpu = psutil.cpu_percent(interval=0.05)
-            batt = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
-            batt_state = "charging" if (batt and batt.power_plugged) else "battery"
-            batt_txt = f", battery {round(batt.percent)}% ({batt_state})" if batt else ""
-            sys_summary = (
-                f"{platform.system()} {platform.release()}: CPU {cpu:.0f}%, "
-                f"RAM {vm.percent:.0f}% used{batt_txt}"
-            )
+            try:
+                vm = psutil.virtual_memory()
+                cpu = psutil.cpu_percent(interval=0.05)
+                batt = None
+                if hasattr(psutil, "sensors_battery"):
+                    try:
+                        batt = psutil.sensors_battery()
+                    except Exception:
+                        batt = None
+                batt_state = "charging" if (batt and batt.power_plugged) else "battery"
+                batt_txt = f", battery {round(batt.percent)}% ({batt_state})" if batt else ""
+                sys_summary = (
+                    f"{platform.system()} {platform.release()}: CPU {cpu:.0f}%, "
+                    f"RAM {vm.percent:.0f}% used{batt_txt}"
+                )
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "System telemetry unavailable during daily briefing.", exc_info=True
+                )
+                sys_summary = f"{platform.system()} {platform.release()}: telemetry unavailable"
 
         lines = [
             f"# Daily Briefing ({now_iso})",

@@ -411,7 +411,10 @@ class AuraSystemTrayController(QObject):
 
     def notify(self, title: str, message: str) -> None:
         if self._tray_icon is not None:
-            self._tray_icon.showMessage(title, message, self._icon, 2500)
+            try:
+                self._tray_icon.showMessage(title, message, self._icon, 2500)
+            except RuntimeError:
+                self._tray_icon = None
 
     def notify_health_alert(
         self,
@@ -427,7 +430,10 @@ class AuraSystemTrayController(QObject):
                 else QSystemTrayIcon.MessageIcon.Warning
             )
             duration_ms = 4500 if critical else 3000
-            self._tray_icon.showMessage(title, message, icon, duration_ms)
+            try:
+                self._tray_icon.showMessage(title, message, icon, duration_ms)
+            except RuntimeError:
+                self._tray_icon = None
 
     def notify_web_watch_alert(
         self,
@@ -444,7 +450,10 @@ class AuraSystemTrayController(QObject):
                 else QSystemTrayIcon.MessageIcon.Information
             )
             duration_ms = 4500 if critical else 3000
-            self._tray_icon.showMessage(title, message[:240], icon, duration_ms)
+            try:
+                self._tray_icon.showMessage(title, message[:240], icon, duration_ms)
+            except RuntimeError:
+                self._tray_icon = None
 
     def cleanup(self) -> None:
         """Unregister global hotkey and hide tray icon cleanly on shutdown."""
@@ -455,7 +464,11 @@ class AuraSystemTrayController(QObject):
             self._hotkey_filter.unregister()
             self._hotkey_filter = None
         if self._tray_icon is not None:
-            self._tray_icon.hide()
+            try:
+                self._tray_icon.hide()
+            except RuntimeError:
+                pass
+            self._tray_icon = None
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
